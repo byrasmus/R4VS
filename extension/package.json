@@ -373,6 +373,7 @@
     ]
   },
   "scripts": {
+    "package": "npm run build && node package.cjs",
     "build": "node ../runtime/build.cjs && cargo build --locked --release -p r4vs-workbench --target wasm32-unknown-unknown && wasm-bindgen --target web --no-typescript --out-dir out --out-name r4vs_ui ../target/wasm32-unknown-unknown/release/r4vs_workbench.wasm && tsc",
     "check": "tsc --noEmit",
     "test": "node --test tests/*.test.cjs",

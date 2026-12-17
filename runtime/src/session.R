@@ -1,6 +1,11 @@
 # The runtime sends this file as the first lines on standard input.
 function(input) {
-  if (!requireNamespace("jsonlite", quietly = TRUE)) stop("Install jsonlite in R", call. = FALSE)
+  library_path <- Sys.getenv("R4VS_VIEW_LIBRARY")
+  Sys.unsetenv("R4VS_VIEW_LIBRARY")
+  # Look up the packaged codec without changing the project's library paths.
+  libraries <- c(.libPaths(), file.path(dirname(library_path), "r-library"))
+  if (!requireNamespace("jsonlite", lib.loc = libraries, quietly = TRUE))
+    stop("Cannot load jsonlite. Check the R version and R4VS installation.", call. = FALSE)
   marker <- readLines(input, n = 1L)
   control <- stdout()
   sink(control, type = "message")
@@ -215,8 +220,6 @@ function(input) {
     switch(set, Danish_Denmark = "da-DK", "English_United States" = "en-US", NULL)
   }
 
-  library_path <- Sys.getenv("R4VS_VIEW_LIBRARY")
-  Sys.unsetenv("R4VS_VIEW_LIBRARY")
   native <- cache <- NULL
   routines <- function() {
     if (is.null(native)) {

@@ -37,6 +37,32 @@ try {
 }
 ```
 
+## Test an installed preview
+
+Use the build prerequisites above and Microsoft's [vsce](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#platformspecific-extensions) CLI on PATH (tested with `@vscode/vsce` 4.1.1). Build on the target host with matching Node, Rust, R and jsonlite architecture. Supply a trusted, reviewed, installed jsonlite directory for that R build. Packaging executes its code and includes its native library. Use only a disposable local profile under the [distribution hold](docs/DEPENDENCIES.md#distribution-hold).
+
+```powershell
+$previous = $env:R4VS_INSTALLED
+$preview = [IO.Directory]::CreateTempSubdirectory('r4vs-install-')
+try {
+    $codec = Rscript --vanilla -e "cat(find.package('jsonlite'))"
+    npm --prefix extension run package -- "$codec" "$preview/r4vs.vsix"
+    if ($LASTEXITCODE) { throw 'Packaging failed' }
+    code --user-data-dir "$preview/profile" --extensions-dir "$preview/extensions" --install-extension "$preview/r4vs.vsix"
+    if ($LASTEXITCODE) { throw 'Installation failed' }
+    $installed = @(Get-ChildItem "$preview/extensions" -Directory -Filter 'r4vs-local.r4vs-*')
+    if ($installed.Count -ne 1) { throw 'Expected one installed R4VS preview' }
+    $env:R4VS_INSTALLED = $installed[0].FullName
+    node --test --test-name-pattern "installed preview" extension/tests/session.test.cjs
+    if ($LASTEXITCODE) { throw 'Installed preview check failed' }
+} finally {
+    $env:R4VS_INSTALLED = $previous
+    $preview.Delete($true)
+}
+```
+
+The local identity is `r4vs-local.r4vs`. The owner selects the public publisher before release. The package includes the supervisor, viewer, compiled workbench, terminal assets and a private jsonlite fallback. Installation needs no compiler, npm or changes to the user's R library.
+
 ## Tests
 
 Run the checks that cover your change, for example `npm --prefix extension test` for the Node tests, `cargo test` for Rust and the Extension Host tests for VS Code behavior. The Playwright pixel comparisons in `extension/tests/ui` read reviewed baselines from a local, untracked folder and are a maintainer-only check for now.

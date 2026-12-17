@@ -46,6 +46,23 @@ enum Action<'a> {
         id: usize,
         session: &'a str,
     },
+    #[serde(rename = "plot")]
+    ExportPlot {
+        action: &'static str,
+        id: usize,
+        session: &'a str,
+        format: &'a str,
+        width: u32,
+        height: u32,
+    },
+    #[serde(rename = "plotSize")]
+    PlotSize {
+        view: &'a str,
+        width: u32,
+        height: u32,
+        scale: f64,
+        closed: bool,
+    },
     Detail {
         session: &'a str,
         command: u32,
@@ -301,9 +318,20 @@ enum Message {
     Plot {
         id: Option<usize>,
         png: Option<String>,
+        // The pane when absent. Zoom and the export preview redraw at their own size.
+        view: Option<String>,
+        #[serde(default)]
         shared: bool,
+        #[serde(default)]
+        stale: bool,
+        #[serde(default)]
         page: usize,
+        #[serde(default)]
         total: usize,
+    },
+    #[serde(rename = "plotStatus")]
+    PlotStatus {
+        text: String,
     },
     Packages {
         session: String,
@@ -382,6 +410,8 @@ struct Ui {
     objects: Vec<Binding>,
     expanded: Option<(String, String)>,
     plot_id: Option<usize>,
+    // Width ÷ height kept by the export dialog.
+    aspect: Option<f64>,
     sharing: bool,
     shared: bool,
     packages: Vec<Package>,
@@ -1334,15 +1364,124 @@ impl Ui {
         for button in ["zoom", "export", "clear-plot"] {
             disabled(button, png.is_none());
         }
+        el("plot-status").set_inner_text("");
         if let Some(png) = png {
             el("page").set_inner_text(&format!("{page} / {total}"));
             img.set_attribute("src", &png).unwrap();
         } else {
             img.remove_attribute("src").unwrap();
             el("page").set_inner_text("");
-            el("desk").class_list().remove_1("zoom").unwrap();
+            close_export();
         }
     }
+}
+
+fn export_size() -> Option<(u32, u32)> {
+    let value = |id| {
+        field(id)
+            .value()
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&n| n > 0)
+    };
+    Some((value("plot-width")?, value("plot-height")?))
+}
+
+// R renders the preview at exactly the exported size. The browser only scales it down.
+fn preview_export() {
+    if let Some((width, height)) = export_size() {
+        send(Action::PlotSize {
+            view: "preview",
+            width,
+            height,
+            scale: 1.0,
+            closed: false,
+        });
+    }
+}
+
+fn open_export() {
+    let canvas = el("plot-canvas");
+    field("plot-width").set_value(&canvas.client_width().max(1).to_string());
+    field("plot-height").set_value(&canvas.client_height().max(1).to_string());
+    el("plot-preview").remove_attribute("src").unwrap();
+    canvas.set_hidden(true);
+    el("plot-export").set_hidden(false);
+    UI.with_borrow_mut(|ui| ui.aspect = export_size().map(|(w, h)| f64::from(w) / f64::from(h)));
+    preview_export();
+    focus("plot-format");
+}
+
+fn close_export() {
+    if el("plot-export").hidden() {
+        return;
+    }
+    el("plot-export").set_hidden(true);
+    el("plot-canvas").set_hidden(false);
+    send(Action::PlotSize {
+        view: "preview",
+        width: 0,
+        height: 0,
+        scale: 1.0,
+        closed: true,
+    });
+}
+
+fn keep_aspect(changed: &str) {
+    let ratio = UI.with_borrow(|ui| ui.aspect);
+    if let (true, Some(ratio), Ok(value)) = (
+        field("plot-aspect").checked(),
+        ratio,
+        field(changed).value().trim().parse::<u32>(),
+    ) && value > 0
+    {
+        let (other, size) = if changed == "plot-width" {
+            ("plot-height", f64::from(value) / ratio)
+        } else {
+            ("plot-width", f64::from(value) * ratio)
+        };
+        field(other).set_value(&size.round().max(1.0).to_string());
+    }
+    preview_export();
+}
+
+/// Reports the device-pixel size of the pane or Zoom window so R redraws the plot to fit.
+#[wasm_bindgen]
+pub fn plot_resized(view: &str) {
+    let canvas = el(if view == "zoom" {
+        "zoom-view"
+    } else {
+        "plot-canvas"
+    });
+    let ratio = web_sys::window().unwrap().device_pixel_ratio();
+    let (width, height) = (canvas.client_width(), canvas.client_height());
+    if width < 1 || height < 1 {
+        return; // Hidden. Keep the last image.
+    }
+    send(Action::PlotSize {
+        view,
+        width: (f64::from(width) * ratio).round() as u32,
+        height: (f64::from(height) * ratio).round() as u32,
+        scale: ratio,
+        closed: false,
+    });
+}
+
+/// Plot Zoom shows only the selected plot, redrawn at the window's size.
+#[wasm_bindgen]
+pub fn mount_zoom() {
+    web_sys::window()
+        .unwrap()
+        .document()
+        .unwrap()
+        .body()
+        .unwrap()
+        .set_inner_html(
+            "<main id=zoom-view class=canvas aria-label='Plot Zoom'><img id=image alt='R plot' hidden>\
+             <div class=empty id=empty><strong>No plot selected</strong>\
+             <span>Draw or select a plot in R4VS Plots.</span></div></main>",
+        );
 }
 
 #[wasm_bindgen]
@@ -1681,15 +1820,41 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
         Message::Error { text } => append("error", &text),
         Message::Clear => el("log").set_inner_text(""),
         Message::Plot {
+            view: Some(view),
+            png,
+            stale,
+            ..
+        } => {
+            let image = el(if view == "preview" {
+                "plot-preview"
+            } else {
+                "image"
+            });
+            match png {
+                Some(png) => image.set_attribute("src", &png).unwrap(),
+                None => image.remove_attribute("src").unwrap(),
+            }
+            image
+                .class_list()
+                .toggle_with_force("stale", stale)
+                .unwrap();
+            if view == "zoom" {
+                image.set_hidden(!image.has_attribute("src"));
+                el("empty").set_hidden(image.has_attribute("src"));
+            }
+        }
+        Message::Plot {
             id,
             png,
             page,
             total,
             shared,
+            ..
         } => {
             ui.plot(id, png, page, total, shared);
             show("plots");
         }
+        Message::PlotStatus { text } => el("plot-status").set_inner_text(&text),
         Message::Detail {
             name,
             detail,
@@ -1825,9 +1990,6 @@ fn dispatch(operation: Operation, id: &str) {
         el("expand-data")
             .set_attribute("aria-pressed", "false")
             .unwrap();
-        if !matches!(operation, Operation::Button("plots", _)) {
-            el("desk").class_list().remove_1("zoom").unwrap();
-        }
     }
     match operation {
         Operation::Run { advance } => {
@@ -1908,9 +2070,9 @@ fn keyboard(event: KeyboardEvent) {
                 .unwrap();
             focus("expand-data");
         }
-        (_, "Escape") if el("desk").class_list().contains("zoom") => {
-            el("desk").class_list().remove_1("zoom").unwrap();
-            focus("zoom");
+        (_, "Escape") if !el("plot-export").hidden() => {
+            close_export();
+            focus("export");
         }
         ("filter", "Escape") => {
             field("filter").set_value("");
@@ -2074,7 +2236,7 @@ fn mac_client() -> bool {
         .is_ok_and(|p| p.starts_with("Mac"))
 }
 
-#[wasm_bindgen(start)]
+#[wasm_bindgen]
 pub fn mount() {
     match Keymap::resolve(&[], mac_client()) {
         Ok(map) => UI.with_borrow_mut(|ui| ui.shortcuts = Some(map)),
@@ -2123,7 +2285,7 @@ pub fn mount() {
         UI.with_borrow_mut(Ui::cancel_input);
         focus("input");
     });
-    for action in ["prev", "next", "export", "clear-plot"] {
+    for action in ["prev", "next", "zoom", "clear-plot"] {
         click(action, move || {
             UI.with_borrow(|ui| {
                 if let Some(id) = ui.plot_id {
@@ -2140,12 +2302,39 @@ pub fn mount() {
             })
         });
     }
-    for id in ["zoom", "image"] {
-        click(id, || {
-            el("desk").class_list().toggle("zoom").unwrap();
-            focus("zoom")
-        });
+    click("export", open_export);
+    click("plot-cancel", || {
+        close_export();
+        focus("export");
+    });
+    for id in ["plot-width", "plot-height"] {
+        listen(&el(id), "input", move |_: web_sys::Event| keep_aspect(id));
     }
+    listen(&el("plot-aspect"), "change", |_: web_sys::Event| {
+        UI.with_borrow_mut(|ui| {
+            ui.aspect = export_size().map(|(w, h)| f64::from(w) / f64::from(h))
+        });
+    });
+    listen(&el("plot-export"), "submit", |event: web_sys::Event| {
+        event.prevent_default();
+        let Some((width, height)) = export_size() else {
+            el("plot-status")
+                .set_inner_text("Enter a whole number of pixels for width and height.");
+            return;
+        };
+        UI.with_borrow(|ui| {
+            if let Some(id) = ui.plot_id {
+                send(Action::ExportPlot {
+                    action: "export",
+                    id,
+                    session: &ui.session,
+                    format: &select_box("plot-format").value(),
+                    width,
+                    height,
+                });
+            }
+        });
+    });
     listen(&el("objects"), "click", |e: MouseEvent| {
         if let Some(index) = row_index(&e, "data-index") {
             UI.with_borrow_mut(|ui| ui.view(index));

@@ -15,7 +15,7 @@ const HELPER: &str = include_str!("session.R");
 
 fn launch(
     executable: &Path,
-    plots: &Path,
+    scratch: &Path,
     app: bool,
     callbacks: Option<(io::PipeReader, &str)>,
 ) -> io::Result<Child> {
@@ -42,13 +42,11 @@ fn launch(
     } else {
         "r4vsview.so"
     });
-    child
-        .env("R4VS_VIEW_LIBRARY", library)
-        .env("R4VS_PLOTS", plots);
-    // R creates its tempdir before running the helper. Keep it under the same
-    // cleanup boundary even when the child is killed. R disallows spaces here.
-    if !plots.as_os_str().as_encoded_bytes().contains(&b' ') {
-        child.env("TMPDIR", plots);
+    child.env("R4VS_VIEW_LIBRARY", library);
+    // R creates its tempdir before running the helper. Keep it under the
+    // session's cleanup boundary even when the child is killed. R disallows spaces here.
+    if !scratch.as_os_str().as_encoded_bytes().contains(&b' ') {
+        child.env("TMPDIR", scratch);
     }
     // Windows R rejects the POSIX C.UTF-8 locale and then truncates UTF-8 stdin.
     // Let R use the Windows default for those entries only.
@@ -88,17 +86,17 @@ fn registered_r() -> Option<PathBuf> {
     })
 }
 
-fn start_r(plots: &Path, app: bool) -> io::Result<Child> {
+fn start_r(scratch: &Path, app: bool) -> io::Result<Child> {
     if let Some(selected) = std::env::args_os().nth(if app { 2 } else { 1 }) {
-        return launch(Path::new(&selected), plots, app, None);
+        return launch(Path::new(&selected), scratch, app, None);
     }
     let name = if cfg!(windows) { "Rterm.exe" } else { "R" };
-    let result = launch(Path::new(name), plots, app, None);
+    let result = launch(Path::new(name), scratch, app, None);
     #[cfg(windows)]
     if matches!(&result, Err(error) if error.kind() == io::ErrorKind::NotFound)
         && let Some(path) = registered_r()
     {
-        return launch(&path, plots, app, None);
+        return launch(&path, scratch, app, None);
     }
     result
 }
@@ -114,20 +112,20 @@ fn main() -> io::Result<()> {
     getrandom::fill(&mut nonce).map_err(|_| io::Error::other("Missing system randomness"))?;
     let token: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
     let (session, marker) = token.split_at(32);
-    let plots = std::env::temp_dir().join(format!("r4vs-{session}"));
+    let scratch = std::env::temp_dir().join(format!("r4vs-{session}"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().mode(0o700).create(&plots)?;
+        std::fs::DirBuilder::new().mode(0o700).create(&scratch)?;
     }
     #[cfg(windows)]
-    std::fs::create_dir(&plots)?;
-    let result = run_session(session, marker, &plots);
-    std::fs::remove_dir_all(plots)?;
+    std::fs::create_dir(&scratch)?;
+    let result = run_session(session, marker, &scratch);
+    std::fs::remove_dir_all(scratch)?;
     result
 }
 
-fn run_session(session: &str, marker: &str, plots: &Path) -> io::Result<()> {
+fn run_session(session: &str, marker: &str, scratch: &Path) -> io::Result<()> {
     let app = std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "--shiny");
@@ -142,17 +140,17 @@ fn run_session(session: &str, marker: &str, plots: &Path) -> io::Result<()> {
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes).map_err(|_| io::Error::other("Missing system randomness"))?;
         let prefix: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        let child = launch(Path::new(&host), plots, false, Some((reader, &prefix)))?;
+        let child = launch(Path::new(&host), scratch, false, Some((reader, &prefix)))?;
         (child, Some((writer, prefix)))
     } else {
-        (start_r(plots, app)?, None)
+        (start_r(scratch, app)?, None)
     };
     let input = child.stdin.take().expect("piped stdin");
     let output = child.stdout.take().expect("piped stdout");
     let result = if app {
         shiny::run(input, output, marker)
     } else {
-        session::run(input, output, session, marker, plots, callbacks)
+        session::run(input, output, session, marker, callbacks)
     };
     let _ = child.kill();
     child.wait()?;

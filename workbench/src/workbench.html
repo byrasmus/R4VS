@@ -147,18 +147,32 @@
     </div>
     <div id="plots" class="panel" role="tabpanel" aria-labelledby="tab-plots">
       <div class="toolbar">
-        <button id="export" title="Export selected PNG" aria-label="Export selected PNG" disabled><svg><use href="#i-export"/></svg><span>Export</span></button>
-        <button id="zoom" title="Toggle plot size" aria-label="Toggle plot size" disabled><svg><use href="#i-expand"/></svg><span>Zoom</span></button>
+        <button id="export" title="Save plot as image" aria-label="Save plot as image" disabled><svg><use href="#i-export"/></svg><span>Export</span></button>
+        <button id="zoom" title="Open plot in a new window" aria-label="Open plot in a new window" disabled><svg><use href="#i-expand"/></svg><span>Zoom</span></button>
         <button id="clear-plot" title="Remove selected plot" aria-label="Remove selected plot" disabled><svg><use href="#i-clear"/></svg><span>Clear</span></button>
         <button id="prev" title="Previous plot" aria-label="Previous plot" disabled><svg><use href="#i-arrow"/></svg></button>
         <button id="next" title="Next plot" aria-label="Next plot" disabled><svg><use href="#i-arrow"/></svg></button>
         <span id="page" class="subtle"></span>
+        <span id="plot-status" class="subtle" role="status"></span>
         <span class="space"></span>
         <span id="sharing" role="status" hidden><svg aria-hidden="true"><use href="#i-chat"/></svg><span id="share-label"></span></span>
       </div>
-      <div class="canvas"><img id="image" alt="R plot" hidden>
+      <div class="canvas" id="plot-canvas"><img id="image" alt="R plot" hidden>
         <div class="empty" id="empty"><svg><use href="#i-chart"/></svg><strong>No plots yet</strong><span>Run plot() and the result appears here.</span></div>
       </div>
+      <form id="plot-export" aria-label="Save plot as image" hidden>
+        <div class="fields">
+          <label>Format <select id="plot-format"><option value="png">PNG</option><option value="jpeg">JPEG</option>
+            <option value="tiff">TIFF</option><option value="svg">SVG</option><option value="pdf">PDF</option></select></label>
+          <label>Width <input id="plot-width" type="number" min="1" step="1" required> px</label>
+          <label>Height <input id="plot-height" type="number" min="1" step="1" required> px</label>
+          <label><input id="plot-aspect" type="checkbox" checked> Keep aspect ratio</label>
+          <span class="space"></span>
+          <button type="button" id="plot-cancel">Cancel</button>
+          <button type="submit" id="plot-save" class="primary">Save…</button>
+        </div>
+        <div class="canvas"><img id="plot-preview" alt="Preview at the exported size"></div>
+      </form>
     </div>
     <div id="packages" class="panel" role="tabpanel" aria-labelledby="tab-packages" hidden>
       <div class="toolbar">

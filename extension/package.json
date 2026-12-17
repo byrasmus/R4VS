@@ -238,6 +238,29 @@
         }
       },
       {
+        "name": "r4vs_export_plot",
+        "displayName": "Save R Plot as Image",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "rPlotExport",
+        "icon": "$(save)",
+        "userDescription": "Save the selected plot as PNG, JPEG, TIFF, SVG or PDF at an exact size in the project, after your approval.",
+        "modelDescription": "For 'gem mit plot', 'export the plot as PDF', 'save that chart at 1200x800' or similar. Use session and plot from idle r4vs_session_status. R redraws the selected plot from memory into the file, the same operation as the Plots Export dialog. width and height are output pixels. Vector formats keep the same layout at 96 pixels per inch. path is relative to the project folder. Report the returned path and bytes. To check how it looks, use r4vs_inspect on the plot. Stop on a changed target.",
+        "when": "config.r4vs.agentTools && r4vs.active",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "session": {"type": "string"},
+            "plot": {"type": "integer", "minimum": 1, "description": "Copy plot from idle r4vs_session_status."},
+            "format": {"type": "string", "enum": ["png", "jpeg", "tiff", "svg", "pdf"]},
+            "width": {"type": "integer", "minimum": 1, "maximum": 100000, "description": "Output width in pixels."},
+            "height": {"type": "integer", "minimum": 1, "maximum": 100000, "description": "Output height in pixels."},
+            "path": {"type": "string", "minLength": 1, "description": "File path relative to the project folder, for example figures/mpg.png."}
+          },
+          "required": ["session", "plot", "format", "width", "height", "path"],
+          "additionalProperties": false
+        }
+      },
+      {
         "name": "r4vs_inspect",
         "displayName": "Inspect R Workbench",
         "canBeReferencedInPrompt": true,

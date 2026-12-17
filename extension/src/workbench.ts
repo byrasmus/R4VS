@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import type { Reply } from './reply';
 import { EmbeddedTerminal } from './terminal';
 import { randomBytes } from 'node:crypto';
+import * as path from 'node:path';
 
 type Binding = { name: string; kind: string; rows?: number; cols?: number; preview?: string; sample?: string; length?: number };
 type Detail = {total: number; fields: {name: string; kind: string; preview: string}[]};
@@ -43,7 +44,8 @@ type Table = {
   facet?: object; names: string[]; columns: {name: string; kind: string; cells: (string | null)[]}[];
 };
 export type Query = { packages: object } | { help: { topic: string; package?: string } } | { table: Window }
-  | {object: {name:string; limit?:number}};
+  | {object: {name:string; limit?:number}} | {render: {plot: string} & PlotSize} | {forget: {plot: string}}
+  | {export: {plot: string; format: PlotFormat; path: string} & PlotSize};
 export type ConsoleInput = {owner: number; console: string; continuation?: number} | {owner: number; cancel: number};
 export type ConsoleResponse = {owner:number; execution:number; prompt?:number} &
   ({answer:string} | {interrupt:true});
@@ -53,10 +55,24 @@ type Callback = ConsoleOwner & {
   request?: {prompt:number; kind:'input' | 'code'; question:string};
   sending?: 'answer' | 'interrupt';
 };
-export type Result<Plot = Uint8Array> = {
-  objects?: Binding[]; count: number; attached?: string[]; plot?: Plot; error?: string;
+export type Result = {
+  objects?: Binding[]; count: number; attached?: string[]; plot?: string; error?: string;
   packages?: object[]; help?: object; table?: Table; detail?: Detail;
+  render?: {width: number; height: number}; exported?: {path: string; bytes: number};
 };
+// Device pixels and pixel ratio. Raster exports use scale 1, so pixels equal 96 dpi layout pixels.
+export type PlotSize = {width: number; height: number; scale: number};
+export const plotFormats = {png:'PNG', jpeg:'JPEG', tiff:'TIFF', svg:'SVG', pdf:'PDF'} as const;
+export type PlotFormat = keyof typeof plotFormats;
+type Plot = {id: string; png: Uint8Array; size: PlotSize; command: Command; shared: boolean};
+// Each view shows the selected plot at its own size. Pane images stay with their plot for navigation.
+type PlotView = 'pane' | 'zoom' | 'preview';
+const sameSize = (a: PlotSize, b: PlotSize) => a.width === b.width && a.height === b.height && a.scale === b.scale;
+export function checkPlotSize(size: PlotSize) {
+  if (![size.width, size.height].every(n => Number.isInteger(n) && n >= 1 && n <= 100000) ||
+      !(typeof size.scale === 'number' && size.scale > 0 && size.scale <= 16)) throw new Error('Invalid plot size.');
+  return {width:size.width, height:size.height, scale:size.scale};
+}
 type Command = {
   type: 'command'; id: number; text: string; origin: 'user' | 'agent'; started: string;
   status: 'running' | 'completed' | 'error' | 'rejected'; durationMs?: number;
@@ -129,8 +145,13 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   private count = 0;
   private attached: string[] = [];
   // One session history across source editors, the viewer and native tool approvals.
-  private plots: {png: Uint8Array; command: Command; shared: boolean}[] = [];
+  private plots: Plot[] = [];
   private plotIndex = -1;
+  private plotSizes = new Map<PlotView, PlotSize>();
+  private plotViews = new Map<'zoom' | 'preview', {plot: Plot; png: Uint8Array; size: PlotSize}>();
+  private rendering = false;
+  private renderAgain = false;
+  private zoom?: vscode.WebviewPanel;
   // Local buttons bind to the image. Model approvals also expire on intervening R code.
   private selectionRevision = 0;
   private revision = 0;
@@ -142,7 +163,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   }
   get awaitingInput() { return !!this.waitingFor; }
 
-  callback(target: ConsoleOwner, {id, running, prompt, kind, question}: Reply<string>) {
+  callback(target: ConsoleOwner, {id, running, prompt, kind, question}: Reply) {
     if (running) {
       if (this.active) return false;
       this.active = {...target, id, last:0};
@@ -271,10 +292,114 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       png:plot?.png, shared:plot?.shared ?? false};
   }
 
+  private viewMessage(view: 'zoom' | 'preview') {
+    const shown = this.plotViews.get(view);
+    const current = shown?.plot === this.plots[this.plotIndex];
+    return {type:'plot', view, id:this.plots[this.plotIndex] && this.selectionRevision,
+      png:current ? shown!.png : undefined, stale:!current || !sameSize(shown!.size, this.plotSizes.get(view)!)};
+  }
+
   private selectPlot(index: number) {
     this.plotIndex = Math.min(index, this.plots.length - 1);
     this.selectionRevision = ++this.revision;
     this.broadcast(this.plotMessage());
+    this.showViews();
+    this.renderPlots();
+  }
+
+  private showViews() {
+    if (this.zoom) void this.zoom.webview.postMessage(this.viewMessage('zoom'));
+    if (this.plotSizes.has('preview')) this.broadcast(this.viewMessage('preview'));
+  }
+
+  // R replays the selected plot for each view whose size changed. One render runs at a
+  // time and the latest requested size wins. A busy session keeps the last image.
+  private renderPlots() {
+    if (this.rendering) {
+      this.renderAgain = true;
+      return;
+    }
+    const doc = [...this.panels.values()].find(this.belongs);
+    if (!doc) return;
+    this.rendering = true;
+    void (async () => {
+      try {
+        do {
+          this.renderAgain = false;
+          for (const [view, size] of this.plotSizes) {
+            const plot = this.plots[this.plotIndex];
+            if (!plot) return;
+            const shown = view === 'pane' ? {plot, size:plot.size} : this.plotViews.get(view);
+            if (shown?.plot === plot && sameSize(shown.size, size)) continue;
+            const {image, render, error} = await this.run({render:{plot:plot.id, ...size}}, doc, this.state.session);
+            if (error || !image || render?.width !== size.width || render.height !== size.height)
+              throw new Error(error ?? 'R returned no plot image.');
+            if (view === 'pane') {
+              plot.png = image;
+              plot.size = size;
+              if (plot === this.plots[this.plotIndex]) this.broadcast(this.plotMessage());
+            } else if (this.plotSizes.has(view)) {
+              this.plotViews.set(view, {plot, png:image, size});
+              this.showViews();
+            }
+          }
+        } while (this.renderAgain);
+      } catch (error) {
+        // Execution has priority. The finished run renders again at the latest size.
+        const text = error instanceof Error ? error.message : String(error);
+        if (!/busy/i.test(text)) this.broadcast({type:'plotStatus', text});
+      } finally {
+        this.rendering = false;
+      }
+    })();
+  }
+
+  private resizePlot(view: PlotView, size: PlotSize | undefined) {
+    if (size) this.plotSizes.set(view, checkPlotSize(size));
+    else {
+      this.plotSizes.delete(view);
+      if (view !== 'pane') this.plotViews.delete(view);
+    }
+    if (view !== 'pane') this.showViews();
+    this.renderPlots();
+  }
+
+  // Like RStudio's Zoom: a separate window that redraws the selected plot at its own size.
+  private async openZoom() {
+    if (this.zoom) return this.zoom.reveal();
+    const panel = vscode.window.createWebviewPanel('r4vs.plotZoom', 'Plot Zoom', vscode.ViewColumn.Active,
+      {enableScripts:true, localResourceRoots:['out', 'resources'].map(dir => vscode.Uri.joinPath(this.root, dir))});
+    this.zoom = panel;
+    panel.iconPath = vscode.Uri.joinPath(this.root, 'resources', 'icon.png');
+    panel.onDidDispose(() => {
+      this.zoom = undefined;
+      this.resizePlot('zoom', undefined);
+    });
+    panel.webview.onDidReceiveMessage(message => {
+      if (message?.type === 'ready') return void panel.webview.postMessage(this.viewMessage('zoom'));
+      if (message?.type === 'plotSize' && message.view === 'zoom') this.resizePlot('zoom', message);
+    });
+    panel.webview.html = this.page(panel.webview, 'zoom');
+    await vscode.commands.executeCommand('workbench.action.moveEditorToNewWindow');
+  }
+
+  // The same export runs for the dialog and for the approved Copilot tool.
+  async exportPlot(target: Plot, format: PlotFormat, size: PlotSize, file: vscode.Uri, origin: 'user' | 'agent',
+                   run: (command: Query) => Promise<Result>) {
+    if (!(format in plotFormats)) throw new Error('Unsupported image format.');
+    const {exported, error} = await run({export:{plot:target.id, format, ...checkPlotSize(size), path:file.fsPath}});
+    if (error || !exported) throw new Error(error ?? 'R did not export the plot.');
+    const written = await vscode.workspace.fs.stat(file);
+    if (written.size !== exported.bytes || !written.size) throw new Error('The exported file is missing or incomplete.');
+    const name = path.basename(file.fsPath);
+    this.broadcast({type:'plotStatus', text:`Saved ${name} · ${size.width} × ${size.height} ${plotFormats[format]}`});
+    return {path:file.fsPath, bytes:written.size, format, width:size.width, height:size.height, origin};
+  }
+
+  currentPlot(id?: number) {
+    const plot = this.plots[this.plotIndex];
+    if (!plot || (id !== undefined && id !== this.selectionRevision)) throw new Error('The plot has changed. Select it again.');
+    return plot;
   }
 
   plotTarget(move?: 'previous' | 'next') {
@@ -305,19 +430,28 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     })), image]);
   }
 
-  private async plotAction(action: string, id: number) {
-    const current = this.plots[this.plotIndex];
-    if (!current || id !== this.selectionRevision) throw new Error('The plot has changed. Select it again.');
+  private async plotAction(message: {action: string; id: number; format?: PlotFormat} & Partial<PlotSize>,
+                           doc: vscode.TextDocument) {
+    const current = this.currentPlot(message.id);
+    const {action, id} = message;
+    if (action === 'zoom') return this.openZoom();
     if (action === 'export') {
-      const file = await vscode.window.showSaveDialog({filters:{'PNG image':['png']}, saveLabel:'Export plot'});
+      const format = message.format!;
+      const size = checkPlotSize({width:message.width!, height:message.height!, scale:1});
+      if (!(format in plotFormats)) throw new Error('Unsupported image format.');
+      const folder = vscode.workspace.getWorkspaceFolder(doc.uri)?.uri ?? vscode.Uri.joinPath(doc.uri, '..');
+      const file = await vscode.window.showSaveDialog({defaultUri:vscode.Uri.joinPath(folder, 'Rplot.' + (format === 'jpeg' ? 'jpg' : format)),
+        filters:{[plotFormats[format] + ' image']:format === 'jpeg' ? ['jpg', 'jpeg'] : [format]}, saveLabel:'Save Plot'});
       if (!file) return;
       if (this.selectionRevision !== id || this.plots[this.plotIndex] !== current) throw new Error('Plot changed. Nothing was exported.');
-      await vscode.workspace.fs.writeFile(file, current.png);
+      await this.exportPlot(current, format, size, file, 'user', command => this.run(command, doc, this.state.session));
       return;
     }
     if (action === 'clear') {
       this.plots.splice(this.plotIndex, 1);
       this.selectPlot(this.plotIndex);
+      // Free the recording. A failure leaves only memory behind.
+      void this.run({forget:{plot:current.id}}, doc, this.state.session).catch(() => undefined);
     } else if (action === 'prev' || action === 'next') {
       this.selectPlot(this.plotTarget(action === 'prev' ? 'previous' : 'next').index);
     }
@@ -432,7 +566,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
               private readonly belongs: (doc: vscode.TextDocument) => boolean,
               private readonly start: (doc: vscode.TextDocument) => Promise<void>,
               private readonly run: (command: string | Query | ConsoleInput, doc: vscode.TextDocument, session: string,
-                                     sender?: vscode.WebviewPanel) => Promise<Result>,
+                                     sender?: vscode.WebviewPanel) => Promise<Result & {image?: Uint8Array}>,
               private readonly stopApp: () => Promise<void>,
               private readonly control: (command: ConsoleResponse) => Promise<void>) {}
 
@@ -474,8 +608,6 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     });
     const web = panel.webview;
     const root = vscode.workspace.getWorkspaceFolder(doc.uri)?.uri ?? vscode.Uri.joinPath(doc.uri, '..');
-    const asset = (file: string) => web.asWebviewUri(vscode.Uri.joinPath(this.root, file));
-    const nonce = randomBytes(16).toString('hex');
     web.options = { enableScripts: true, localResourceRoots: ['out', 'resources', 'node_modules/@xterm'].map(dir => vscode.Uri.joinPath(this.root, dir)) };
     const send = (message: object) => void web.postMessage(message);
     const terminal = new EmbeddedTerminal(web, this.root, root);
@@ -593,7 +725,11 @@ export class Workbench implements vscode.CustomTextEditorProvider {
           }
           case 'plot':
             if (!this.belongs(doc) || message.session !== this.state.session) return;
-            await this.plotAction(message.action, message.id);
+            await this.plotAction(message, doc);
+            break;
+          case 'plotSize':
+            if (!this.belongs(doc) || !['pane', 'preview'].includes(message.view)) return;
+            this.resizePlot(message.view, message.closed ? undefined : message);
             break;
           case 'terminal':
             terminal.handle(message, this.connected(panel, doc) && this.state.session !== '' &&
@@ -700,12 +836,20 @@ export class Workbench implements vscode.CustomTextEditorProvider {
         else send(['help', 'table'].includes(message?.type) ? {...message, error: text} : {type:'error', text});
       }
     });
-    web.html = `<!doctype html><html lang="en"><head>
+    web.html = this.page(web, 'workbench');
+  }
+
+  private page(web: vscode.Webview, view: 'workbench' | 'zoom') {
+    const asset = (file: string) => web.asWebviewUri(vscode.Uri.joinPath(this.root, file));
+    const nonce = randomBytes(16).toString('hex');
+    const terminal = view === 'workbench'
+      ? `<link rel="stylesheet" href="${asset('node_modules/@xterm/xterm/css/xterm.css')}">` : '';
+    return `<!doctype html><html lang="en"><head>
       <meta charset="utf-8">
       <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}' 'strict-dynamic' 'wasm-unsafe-eval'; connect-src ${web.cspSource}; style-src ${web.cspSource}; style-src-elem ${web.cspSource} 'unsafe-inline'; img-src blob:; form-action 'none'; base-uri 'none'">
-      <link rel="stylesheet" href="${asset('node_modules/@xterm/xterm/css/xterm.css')}">
+      ${terminal}
       <link rel="stylesheet" href="${asset('resources/workbench.css')}">
-      </head><body><script nonce="${nonce}" type="module" src="${asset('resources/host.js')}"></script></body></html>`;
+      </head><body data-view="${view}"><script nonce="${nonce}" type="module" src="${asset('resources/host.js')}"></script></body></html>`;
   }
 
   private panelState(panel: vscode.WebviewPanel) {
@@ -756,13 +900,14 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     this.broadcast({type:'finished', id:command.id, status, durationMs});
   }
 
-  update({objects, count, attached, plot, help, table}: Result, command: Command, source?: vscode.TextDocument) {
+  update({objects, count, attached, plot, help, table, render}: Result, image: Uint8Array | undefined, command: Command,
+         source?: vscode.TextDocument) {
     if (objects) this.objects = objects;
     if (attached) this.attached = attached;
-    if (plot) {
-      this.plots.push({png:plot, command, shared:false});
+    if (plot && image && render) {
+      this.plots.push({id:plot, png:image, size:{...render, scale:this.plotSizes.get('pane')?.scale ?? 1}, command, shared:false});
       this.selectPlot(this.plots.length - 1);
-    }
+    } else this.renderPlots();
     this.count = count;
     if (objects || attached) this.broadcast({type: 'snapshot', objects, count, attached});
     if (help) this.broadcast({type: 'help', ...help});
@@ -784,6 +929,9 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     this.attached = [];
     this.plots = [];
     this.plotIndex = -1;
+    this.plotViews.clear();
+    this.broadcast(this.plotMessage());
+    this.showViews();
     this.status('off', '', '');
   }
 

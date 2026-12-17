@@ -2,12 +2,12 @@ import type { Result } from './workbench';
 
 export const protocolVersion = 2;
 
-export type Reply<Plot = Uint8Array> = {
+export type Reply = {
   v: number;
   id: number;
   session: string;
   origin?: 'user' | 'agent';
-  ready?: { pid: number; version: string; plots:string };
+  ready?: { pid: number; version: string };
   readCapacity?: number;
   rejected?: string;
   continuation?: boolean;
@@ -21,12 +21,59 @@ export type Reply<Plot = Uint8Array> = {
   turn?: boolean;
   output: string;
   tableText?: string;
-  result: Result<Plot>;
+  imageBytes?: number;
+  // The PNG that Rust wrote after the reply line.
+  image?: Uint8Array;
+  result: Result;
 };
 
-// Only Rust parses the complete table. Readline can emit an unfinished line
-// at EOF, so verify the promised UTF-8 bytes before exposing any of it.
-export function parseReply(line: string): Reply<string> {
+// Split the runtime's stdout into replies. A line that announces imageBytes is
+// followed by exactly that many PNG bytes, which may contain any byte value.
+// An unfinished frame at end of stream is never emitted.
+export async function* readReplies(input: AsyncIterable<Buffer>): AsyncGenerator<Reply> {
+  let chunks: Buffer[] = [];
+  let size = 0;
+  let waiting: Reply | undefined;
+  const take = (length: number) => {
+    const whole = chunks.length === 1 && chunks[0]!.length === length ? chunks[0]! : Buffer.concat(chunks, length);
+    chunks = [];
+    size = 0;
+    return whole;
+  };
+  for await (let data of input) {
+    while (data.length) {
+      if (waiting) {
+        const part = data.subarray(0, waiting.imageBytes! - size);
+        chunks.push(part);
+        size += part.length;
+        data = data.subarray(part.length);
+        if (size < waiting.imageBytes!) break;
+        const reply = waiting;
+        waiting = undefined;
+        const png = take(reply.imageBytes!);
+        // VS Code sends only a plain Uint8Array to a webview as bytes. A Buffer would arrive as JSON.
+        reply.image = new Uint8Array(png.buffer, png.byteOffset, png.length);
+        yield reply;
+        continue;
+      }
+      const end = data.indexOf(10);
+      if (end < 0) {
+        chunks.push(data);
+        size += data.length;
+        break;
+      }
+      chunks.push(data.subarray(0, end));
+      const reply = parseReply(take(size + end).toString('utf8'));
+      data = data.subarray(end + 1);
+      if (reply.imageBytes === undefined) yield reply;
+      else waiting = reply;
+    }
+  }
+}
+
+// Only Rust parses the complete table. Verify the promised UTF-8 bytes before
+// exposing any of it.
+export function parseReply(line: string): Reply {
   const separator = line.indexOf('\x1e');
   const reply = JSON.parse(separator < 0 ? line : line.slice(0, separator));
   if (reply.v !== protocolVersion || typeof reply.session !== 'string' || !/^[0-9a-f]{32}$/.test(reply.session))
@@ -64,5 +111,11 @@ export function parseReply(line: string): Reply<string> {
         reply.result.table !== undefined) throw new Error('Invalid full table frame.');
     reply.tableText = text;
   }
+  if ('imageBytes' in reply) {
+    const render = reply.result?.render;
+    if (!Number.isSafeInteger(reply.imageBytes) || reply.imageBytes < 1 || reply.result.error !== null ||
+        !Number.isSafeInteger(render?.width) || !Number.isSafeInteger(render?.height))
+      throw new Error('Invalid image frame.');
+  } else if (reply.result?.render !== undefined) throw new Error('Missing image frame.');
   return reply;
 }

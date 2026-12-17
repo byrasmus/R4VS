@@ -1,12 +1,11 @@
 import * as vscode from 'vscode';
-import { takePlot } from './plot';
 import { Shiny } from './shiny';
-import { parseReply, protocolVersion, Reply } from './reply';
+import { readReplies, protocolVersion, Reply } from './reply';
 import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
-import { createInterface } from 'node:readline';
 import * as path from 'node:path';
-import { Workbench, ConsoleInput, ConsoleOwner, ConsoleResponse, Query, Selection, tableSelection } from './workbench';
+import { Workbench, ConsoleInput, ConsoleOwner, ConsoleResponse, Query, Selection, tableSelection, PlotFormat, plotFormats,
+  checkPlotSize } from './workbench';
 
 type Execution = { session: string; revision: number; code?: string; source?: number; create?: string };
 
@@ -88,7 +87,8 @@ export function activate(context: vscode.ExtensionContext) {
     const cancel = typeof command === 'object' && 'cancel' in command;
     if (target !== session || (!cancel && !belongsToSession(doc)))
       throw new Error('The active file or session is outside the R project.');
-    return (await run(command, 'user', undefined, doc, sender)).result;
+    const reply = await run(command, 'user', undefined, doc, sender);
+    return {...reply.result, image:reply.image};
   }, () => shiny.stop(), async command => {
     if (pending.get(command.execution)?.target?.owner !== command.owner)
       throw new Error('R execution has ended.');
@@ -161,17 +161,10 @@ export function activate(context: vscode.ExtensionContext) {
       if (runtime === child && session) disconnected();
     }));
     child.once('close', disconnected);
-    let plots: string;
-    createInterface({input: child.stdout}).on('line', async line => {
-      if (runtime !== child) return;
-      let reply: Reply<string>;
-      try { reply = parseReply(line); } catch { return disconnected(); }
+    const receive = (reply: Reply) => {
       if (reply.ready) {
         if (session || !reply.readCapacity) return disconnected();
         readCapacity = reply.readCapacity;
-        plots = reply.ready.plots;
-        if (typeof plots !== 'string' || !path.isAbsolute(plots) || path.basename(plots) !== 'r4vs-' + reply.session)
-          return disconnected();
         session = reply.session;
         label = `${reply.ready.version.split(' (')[0]?.replace('R version', 'R')}  ·  PID ${reply.ready.pid}`;
         ui.status('ready', label, session);
@@ -201,19 +194,22 @@ export function activate(context: vscode.ExtensionContext) {
             (reply.result && reply.origin !== request.origin)) return disconnected();
       }
       if (request.target) ui.endCallback(reply.id);
-      let plot: Uint8Array | undefined;
-      if (reply.result?.plot != null) {
-        if (request.operation !== 'execute') return disconnected();
-        try {
-          plot = await takePlot(plots, reply.result.plot);
-        } catch {
-          reply.result.error = 'R already ran. The PNG could not be loaded. Inspect the result before rerunning.';
-        }
-        if (runtime !== child || pending.get(reply.id) !== request) return;
-      }
+      // A new plot comes only from code. A render belongs to a read.
+      if (reply.result && (reply.result.plot != null) !== (request.operation === 'execute' && !!reply.image))
+        return disconnected();
       pending.delete(reply.id);
-      request.resolve({...reply, result:{...reply.result, plot}});
-    });
+      request.resolve(reply);
+    };
+    void (async () => {
+      try {
+        for await (const reply of readReplies(child.stdout)) {
+          if (runtime !== child) return;
+          receive(reply);
+        }
+      } catch {
+        if (runtime === child) disconnected();
+      }
+    })();
     return startup.promise;
   }
 
@@ -309,7 +305,7 @@ export function activate(context: vscode.ExtensionContext) {
     if (reply.output) ui.log({type:'output', text:reply.output});
     if (reply.result.error) ui.log({type:'error', text:reply.result.error});
     try {
-      ui.update(reply.result, entry, source);
+      ui.update(reply.result, reply.image, entry, source);
     } finally {
       ui.status('ready', label, session);
     }
@@ -383,6 +379,23 @@ export function activate(context: vscode.ExtensionContext) {
     shiny.invalidate();
   }
   type ShinyAction = {session:string; revision:number; action:'start' | 'stop'};
+  type PlotExport = {session:string; plot:number; format:PlotFormat; width:number; height:number; path:string};
+  // Resolve the export inside the open project. The plot must still be the one the user sees.
+  function checkPlotExport(input: PlotExport) {
+    if (input.session !== toolSession() || pending.size || ui.awaitingInput) throw new Error('Busy or stale R session.');
+    checkSharing('plot');
+    if (!ui.plotId || ui.plotId !== input.plot)
+      throw new Error('Missing or changed plot. Refresh session status and confirm the intended target.');
+    if (!(input.format in plotFormats)) throw new Error('Use png, jpeg, tiff, svg or pdf.');
+    const size = checkPlotSize({width:input.width, height:input.height, scale:1});
+    const folder = vscode.workspace.workspaceFolders?.[0]?.uri;
+    if (!folder || typeof input.path !== 'string' || !input.path.trim() || path.isAbsolute(input.path))
+      throw new Error('Give a file path relative to the project folder.');
+    const file = vscode.Uri.joinPath(folder, ...input.path.split(/[\\/]+/));
+    const relative = path.relative(folder.fsPath, file.fsPath);
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('Export inside the project folder.');
+    return {plot:ui.currentPlot(), target:ui.plotTarget(), size, file, relative};
+  }
   function checkApp(input: ShinyAction) {
     if (input.session !== toolSession() || ui.awaitingInput || pending.size)
       throw new Error('Busy or stale Shiny session.');
@@ -451,6 +464,28 @@ export function activate(context: vscode.ExtensionContext) {
         if (approval !== approvalRevision || session !== input.session || token.isCancellationRequested)
           throw new Error('Shiny result withheld. Refresh status before taking any further action.');
         return toolResult({session, action:input.action, phase:shiny.status()?.phase ?? 'idle'});
+      }
+    }),
+    vscode.lm.registerTool<PlotExport>('r4vs_export_plot', {
+      async prepareInvocation({input}) {
+        const {target, size, file, relative} = checkPlotExport(input);
+        const exists = await vscode.workspace.fs.stat(file).then(() => true, () => false);
+        return {confirmationMessages:{
+          title:`Save the selected plot as ${plotFormats[input.format]}?`,
+          message:new vscode.MarkdownString().appendText(`${label} · Plot ${target.page} of ${target.total}\n` +
+            `${size.width} × ${size.height} px → ${relative}${exists ? '\nReplaces the existing file.' : ''}\n` +
+            'R redraws the plot into this file. No image is shared with Copilot.')
+        }};
+      },
+      async invoke({input}, token) {
+        const {plot, size, file, relative} = checkPlotExport(input);
+        if (token.isCancellationRequested) throw new Error('Cancelled.');
+        const approval = approvalRevision;
+        const result = await ui.exportPlot(plot, input.format, size, file, 'agent',
+          async command => (await run(command, 'agent', token)).result);
+        if (approval !== approvalRevision || session !== input.session)
+          throw new Error('The session changed during export. Refresh status before taking any further action.');
+        return toolResult({...result, path:relative});
       }
     }),
     vscode.lm.registerTool<Inspect>('r4vs_inspect', {

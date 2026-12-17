@@ -155,7 +155,7 @@ exports.run = async () => {
     started:'2026-12-14T07:24:00.000Z', status:'running'};
   ui.log(command);
   ui.finish(command, 'completed', 12);
-  ui.update({objects:[{name:'model', kind:'lm'}, {name:'x', kind:'integer', length:1, sample:'42'}], count:3}, command);
+  ui.update({objects:[{name:'model', kind:'lm'}, {name:'x', kind:'integer', length:1, sample:'42'}], count:3}, undefined, command);
   assert.equal(ui.binding('x').sample, '42');
   assert.ok(!('sample' in ui.inspect('environment').objects[1]));
   assert.equal(ui.binding('model').kind, 'lm');
@@ -190,7 +190,7 @@ exports.run = async () => {
   for (const title of ['Før', 'Efter']) {
     const entry = {...command, id:ui.executionRevision, text:'plot(1, main="' + title + '")'};
     ui.log(entry);
-    ui.update({count:0, plot:Buffer.from(title)}, entry);
+    ui.update({count:0, plot:'p' + title, render:{width:1, height:1}}, Buffer.from(title), entry);
   }
   const latest = ui.plotId;
   const before = ui.inspectPlot('previous', true);
@@ -209,7 +209,7 @@ exports.run = async () => {
     assert.throws(() => ui.inspectPlot('previous', true), /no longer shared/);
     assert.equal(ui.plotTarget().page, 2);
     const png = new Uint8Array(1024 * 1024 + 1);
-    ui.update({count:0, plot:png}, command);
+    ui.update({count:0, plot:'large', render:{width:1, height:1}}, png, command);
     const largePlot = ui.plotId;
     const image = ui.inspectPlot(undefined, false).content[1].data;
     assert.ok(image.buffer === png.buffer && image.byteOffset === png.byteOffset && image.byteLength === png.byteLength,

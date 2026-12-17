@@ -1,8 +1,10 @@
-import init, { receive, grid_resized } from '../out/r4vs_ui.js';
+import init, { receive, grid_resized, mount, mount_zoom, plot_resized } from '../out/r4vs_ui.js';
 
 const host = acquireVsCodeApi();
 window.r4vsSend = message => host.postMessage(message);
-let session, terminal, opening, plotUrl;
+let session, terminal, opening;
+// One object URL per plot view. The pane, Zoom and the export preview show different sizes.
+const plotUrls = new Map();
 const info = (message, restart = false) => {
   const bar = document.getElementById('terminal-info');
   bar.hidden = !message;
@@ -80,12 +82,13 @@ function onMessage({data}) {
     }
     return;
   }
-  if (data.type === 'plot' || (data.type === 'state' && session !== data.session)) {
-    if (plotUrl) URL.revokeObjectURL(plotUrl);
-    plotUrl = undefined;
-    if (data.type === 'plot' && data.png) {
-      plotUrl = URL.createObjectURL(new Blob([data.png], {type:'image/png'}));
-      data.png = plotUrl;
+  if (data.type === 'plot') {
+    const view = data.view ?? 'pane';
+    if (plotUrls.has(view)) URL.revokeObjectURL(plotUrls.get(view));
+    plotUrls.delete(view);
+    if (data.png) {
+      plotUrls.set(view, URL.createObjectURL(new Blob([data.png], {type:'image/png'})));
+      data.png = plotUrls.get(view);
     }
   }
   if (data.type === 'state') {
@@ -101,8 +104,15 @@ function onMessage({data}) {
 
 try {
   await init();
-  new ResizeObserver(grid_resized).observe(document.getElementById('grid'));
-  document.getElementById('restart-terminal').onclick = window.r4vsTerminal;
+  if (document.body.dataset.view === 'zoom') {
+    mount_zoom();
+    new ResizeObserver(() => plot_resized('zoom')).observe(document.getElementById('zoom-view'));
+  } else {
+    mount();
+    new ResizeObserver(grid_resized).observe(document.getElementById('grid'));
+    new ResizeObserver(() => plot_resized('pane')).observe(document.getElementById('plot-canvas'));
+    document.getElementById('restart-terminal').onclick = window.r4vsTerminal;
+  }
   window.addEventListener('message', onMessage);
   host.postMessage({ type: 'ready' });
 } catch (error) {

@@ -31,7 +31,7 @@ jobs:
       - name: Put the selected Rterm on PATH
         run: Rscript -e "cat(R.home('bin'), '\n', sep = '')" >> $env:GITHUB_PATH
       - name: Install R packages
-        run: Rscript -e "p <- c('jsonlite', 'ggplot2', 'shiny'); install.packages(p); stopifnot(all(sapply(p, requireNamespace)))"
+        run: Rscript -e "p <- c('jsonlite', 'ragg', 'ggplot2', 'shiny'); install.packages(p); stopifnot(all(sapply(p, requireNamespace)))"
       # Match the local toolchain so a new Rust release cannot fail Clippy on unchanged code.
       - name: Install Rust 1.100.1
         run: rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt --target wasm32-unknown-unknown

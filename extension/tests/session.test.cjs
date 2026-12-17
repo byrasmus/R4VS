@@ -1,11 +1,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
-const { createInterface } = require('node:readline');
 const path = require('node:path');
 const build = process.env.R4VS_TEST_OUT || path.join(__dirname, '../out');
-const {takePlot} = require(path.join(build, 'plot'));
-const {parseReply} = require(path.join(build, 'reply'));
+const {parseReply, readReplies} = require(path.join(build, 'reply'));
 const {once} = require('node:events');
 const {existsSync} = require('node:fs');
 
@@ -14,33 +12,25 @@ const binary = path.join(build, process.platform === 'win32' ? 'r4vs-runtime.exe
 async function start(t, env = process.env, executable = binary) {
   const child = spawn(executable, [], { env, stdio: ['pipe', 'pipe', 'inherit'] });
   const exited = once(child, 'close');
-  let directory;
   t.after(async () => {
     child.stdin.end();
     await exited;
-    if (directory) assert.equal(existsSync(directory), false, 'plot directory removed after R exits');
   });
-  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const replies = readReplies(child.stdout);
   async function read() {
-    const { value } = await lines.next();
-    assert.ok(value, 'Runtime closed unexpectedly. Check R on PATH and jsonlite.');
-    const reply = parseReply(value);
+    const { value: reply } = await replies.next();
+    assert.ok(reply, 'Runtime closed unexpectedly. Check R on PATH and jsonlite.');
     if (reply.tableText) reply.result.table = JSON.parse(reply.tableText);
-    if (reply.result?.plot) {
-      assert.match(reply.result.plot, /^plot[0-9a-f]+\.png$/i);
-      reply.result.plot = await takePlot(directory, reply.result.plot);
-    }
     return reply;
   }
   const { session, ready, v } = await read();
-  directory = ready.plots;
   assert.equal(v, 2);
   assert.ok(ready.pid > 0);
   let id = 0;
   function send(command, origin = 'user', target = session, requestId = ++id) {
     child.stdin.write(JSON.stringify({ v, session: target, command, id: requestId, origin }) + '\n');
   }
-  return { send, read, session, pid: ready.pid, directory, stdout:child.stdout, exited };
+  return { send, read, session, pid: ready.pid, stdout:child.stdout, exited };
 }
 
 // Each case owns its R processes. Leave cores for Shiny, Chromium and the user's editor.
@@ -74,7 +64,7 @@ test('a lost Console reply pipe still cleans up the R session', {timeout:10000},
   await closed;
   r.send({owner:1, console:'sum('});
   assert.equal((await r.exited)[0], 1, 'fallible write must exit without panic');
-  if (!r.directory.includes(' ')) assert.equal(existsSync(tmp), false, 'R scratch storage removed');
+  if (!tmp.includes(' ')) assert.equal(existsSync(tmp), false, 'R scratch storage removed');
 });
 
 test('rejects mismatched protocol versions and ambiguous Console acknowledgements', () => {
@@ -99,22 +89,25 @@ test('a partial full read cannot become a smaller valid table at EOF', () => {
   assert.throws(() => parseReply(JSON.stringify({...identity,tableText:'{}'})), /Unexpected table/);
 });
 
-test('plot loading rejects traversal, incomplete PNGs and linked files', async () => {
-  const fs = require('node:fs/promises');
-  const dir = await fs.mkdtemp(path.join(require('node:os').tmpdir(), 'r4vs-plot-test-'));
-  try {
-    await assert.rejects(takePlot(dir,'../plot1.png'), /Invalid R plot name/);
-    const file = path.join(dir,'plot1.png');
-    await fs.writeFile(file, Uint8Array.of(137,80,78,71,13,10,26,10));
-    await assert.rejects(takePlot(dir,'plot1.png'), /incomplete PNG/);
-    assert.deepEqual(await fs.readdir(dir), []);
-    await fs.writeFile(file,'private');
-    await fs.link(file,path.join(dir,'plot2.png'));
-    await assert.rejects(takePlot(dir,'plot2.png'), /Invalid plot file/);
-    assert.equal(await fs.readFile(file,'utf8'),'private');
-  } finally {
-    await fs.rm(dir,{recursive:true,force:true});
+test('image frames survive any split and never emit an unfinished frame', async () => {
+  const identity = {v:2, session:'a'.repeat(32), id:1, origin:'user', output:''};
+  const png = Buffer.from('\x89PNG\r\n\x1a\n\n\n{"v":2}\n', 'latin1');
+  const header = JSON.stringify({...identity, result:{count:0, error:null, render:{width:2, height:1}}, imageBytes:png.length});
+  const next = JSON.stringify({...identity, id:2, result:{count:0, error:null}});
+  const wire = Buffer.concat([Buffer.from(header + '\n'), png, Buffer.from(next + '\n' + header + '\n'), png.subarray(0, 3)]);
+  for (const step of [1, 7, wire.length]) {
+    const chunks = [];
+    for (let i = 0; i < wire.length; i += step) chunks.push(wire.subarray(i, i + step));
+    const got = [];
+    for await (const reply of readReplies(chunks)) got.push(reply);
+    assert.deepEqual(got.map(reply => reply.id), [1, 2]);
+    assert.deepEqual(Buffer.from(got[0].image), png);
+    assert.equal(got[0].image.constructor, Uint8Array, 'a Buffer would reach the webview as JSON');
   }
+  assert.throws(() => parseReply(JSON.stringify({...identity, result:{count:0, error:null, render:{width:2, height:1}}})),
+    /Missing image frame/);
+  assert.throws(() => parseReply(JSON.stringify({...identity, result:{count:0, error:'x', render:{width:2, height:1}}, imageBytes:3})),
+    /Invalid image frame/);
 });
 
 test('malformed commands cannot execute a prefix or terminate the session', async t => {
@@ -181,9 +174,10 @@ test('user → agent → user retains the same live model and R PID', { timeout:
   assert.equal(fit.result.error, null);
   assert.equal(fit.origin, 'agent');
   assert.deepEqual(fit.result.objects.map(x => x.name).sort(), ['df','model','results']);
-  const png = Buffer.from(fit.result.plot.buffer);
+  assert.equal(fit.result.plot, 'p1');
+  const png = Buffer.from(fit.image);
   assert.equal(png.toString('ascii', 1, 4), 'PNG');
-  assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [1920,1440]);
+  assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [672,504]);
   assert.equal(fit.output, String(r.pid));
   r.send('confint(model); df$y[1] <- 42');
   const reuse = await r.read();
@@ -191,6 +185,41 @@ test('user → agent → user retains the same live model and R PID', { timeout:
   assert.equal(reuse.result.objects, undefined);
   r.send('cat(df$y[1], Sys.getpid())', 'agent');
   assert.equal((await r.read()).output, '42 ' + r.pid);
+});
+
+test('plots stay in R memory and redraw or export at any size without files', async t => {
+  const r = await start(t);
+  const fs = require('node:fs/promises');
+  const dir = await fs.mkdtemp(path.join(require('node:os').tmpdir(), 'r4vs-export-'));
+  t.after(() => fs.rm(dir, {recursive:true, force:true}));
+  r.send('hist(rnorm(50), main = "Ærø")');
+  const drawn = await r.read();
+  assert.equal(drawn.result.plot, 'p1');
+  assert.deepEqual(drawn.result.render, {width:672, height:504});
+  r.send('pdf(NULL); mine <- dev.cur()');
+  assert.equal((await r.read()).result.plot, null, "the user's own device gets no Plots entry");
+  const size = png => [png.readUInt32BE(16), png.readUInt32BE(20)];
+  r.send({render:{plot:'p1', width:1300, height:700, scale:2}});
+  const pane = await r.read();
+  assert.deepEqual(size(Buffer.from(pane.image)), [1300, 700]);
+  r.send('cat(identical(dev.cur(), mine)); invisible(dev.off()); plot(2:1)');
+  const next = await r.read();
+  assert.equal(next.output, 'TRUE', "a render leaves the user's device selected");
+  assert.deepEqual(next.result.render, {width:1300, height:700}, 'new plots draw at the last pane size');
+  const file = path.join(dir, 'plot æ.png');
+  r.send({export:{plot:'p1', format:'png', width:1200, height:800, scale:1, path:file}}, 'agent');
+  const exported = await r.read();
+  assert.equal(exported.result.exported.bytes, (await fs.stat(file)).size);
+  assert.deepEqual(size(await fs.readFile(file)), [1200, 800]);
+  r.send({export:{plot:'p1', format:'svg', width:1200, height:800, scale:1, path:path.join(dir, 'p.svg')}});
+  assert.ifError((await r.read()).result.error);
+  assert.match(await fs.readFile(path.join(dir, 'p.svg'), 'utf8'), /width="900" height="600"/);
+  r.send({forget:{plot:'p1'}});
+  assert.ifError((await r.read()).result.error);
+  r.send({render:{plot:'p1', width:10, height:10, scale:1}});
+  assert.match((await r.read()).result.error, /no longer available/);
+  r.send('cat(dev.cur(), length(list.files(tempdir(), recursive = TRUE)))');
+  assert.equal((await r.read()).output, '1 0', 'no open devices or files remain');
 });
 
 test('a failed ggplot leaves the original data and Console usable', { timeout: 30000 }, async t => {
@@ -232,13 +261,17 @@ test('a broken preview cannot replace the view, replay code or block a large plo
   assert.deepEqual(recovered.objects.map(item => item.name).sort(), ['d', 'n']);
   assert.equal(recovered.attached, undefined);
   // High entropy keeps the PNG larger than the former frame limit after compression.
-  r.send(`set.seed(42); plot.new(); par(usr=c(0,1,0,1))
+  r.send(`set.seed(42); plot.new(); par(mar=c(0,0,0,0), usr=c(0,1,0,1))
     cols <- sprintf("#%06x", sample.int(16777215L,65536))
     rasterImage(matrix(sample(cols,1200*1000,TRUE),1000),0,0,1,1,interpolate=FALSE)`);
   const plotted = await r.read();
   assert.ifError(plotted.result.error);
-  const png = Buffer.from(plotted.result.plot.buffer);
+  r.send({render:{plot:plotted.result.plot, width:2400, height:2000, scale:1}});
+  const large = await r.read();
+  assert.ifError(large.result.error);
+  const png = Buffer.from(large.image);
   assert.ok(png.length > 3 * 1024 * 1024);
+  assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [2400,2000]);
   assert.equal(png.toString('ascii', png.length - 8, png.length - 4), 'IEND');
   r.send({owner:1,console:'cat(Sys.getpid(), n, d$x)'});
   assert.equal((await r.read()).continuation, false);

@@ -40,6 +40,8 @@ test.beforeEach(async ({page}) => {
         } else if (message.type === 'edit') {
           window.edit = message;
           window.postMessage({type:'ack', version:message.version + 1}, location.origin);
+        } else if (message.type === 'plotSize') {
+          window.plotSize = {...window.plotSize, [message.view]:message};
         } else if (['selection','execute','respond','detail','table','stopshiny','shortcuts','plot','help'].includes(message.type)) {
           window[message.type] = message;
         }
@@ -125,11 +127,42 @@ test('Plot shortcuts use enabled toolbar actions and the selected plot identity'
   await page.keyboard.press('F9');
   await expect(page.locator('#expand-data')).toHaveAttribute('aria-pressed', 'false');
   await expect(page.locator('#plots')).toBeVisible();
-  await page.keyboard.press('Alt+Shift+F2');
-  await page.keyboard.press('F8');
-  await expect(page.locator('#desk')).toHaveClass(/zoom/);
+  expect(await page.evaluate(() => window.plot)).toEqual({type:'plot', action:'zoom', id:42, session:'fixture'});
+});
+
+test('Plots reports its device-pixel size and exports at an exact size like RStudio', async ({page}) => {
+  const notify = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
+  const size = view => () => page.evaluate(view => window.plotSize?.[view], view);
+  await notify({type:'plot', id:7, page:1, total:1, shared:false, png:new Uint8Array([0])});
+  const canvas = await page.locator('#plot-canvas').evaluate(node => ({width:node.clientWidth, height:node.clientHeight}));
+  const ratio = await page.evaluate(() => devicePixelRatio);
+  await expect.poll(size('pane')).toMatchObject({view:'pane', scale:ratio, closed:false,
+    width:Math.round(canvas.width * ratio), height:Math.round(canvas.height * ratio)});
+  await page.getByRole('button', {name:'Save plot as image'}).click();
+  const dialog = page.getByRole('form', {name:'Save plot as image'});
+  await expect(dialog).toBeVisible();
+  await expect(page.locator('#plot-format')).toBeFocused();
+  await expect.poll(size('preview')).toMatchObject({view:'preview', scale:1, width:canvas.width, height:canvas.height});
+  await notify({type:'plot', view:'preview', id:7, png:new Uint8Array([1]), stale:false});
+  await expect(page.locator('#plot-preview')).toHaveAttribute('src', /^blob:/);
+  await expect(page.locator('#image')).toHaveAttribute('src', /^blob:/, {message:'the pane keeps its own image'});
+  await page.locator('#plot-width').fill('1200');
+  const height = Math.round(1200 * canvas.height / canvas.width);
+  await expect(page.locator('#plot-height')).toHaveValue(String(height));
+  await page.locator('#plot-aspect').uncheck();
+  await page.locator('#plot-height').fill('800');
+  await expect(page.locator('#plot-width')).toHaveValue('1200');
+  await expect.poll(size('preview')).toMatchObject({view:'preview', width:1200, height:800});
+  await page.locator('#plot-format').selectOption('svg');
+  await page.getByRole('button', {name:'Save…'}).click();
+  expect(await page.evaluate(() => window.plot)).toEqual({type:'plot', action:'export', id:7, session:'fixture',
+    format:'svg', width:1200, height:800});
+  await notify({type:'plotStatus', text:'Saved Rplot.svg · 1200 × 800 SVG'});
+  await expect(page.getByRole('status').filter({hasText:'Saved Rplot.svg'})).toBeVisible();
   await page.keyboard.press('Escape');
-  await expect(page.locator('#desk')).not.toHaveClass(/zoom/);
+  await expect(dialog).toBeHidden();
+  await expect(page.locator('#plot-canvas')).toBeVisible();
+  expect(await size('preview')()).toMatchObject({view:'preview', closed:true});
 });
 
 test('Mapped Help navigation and a custom focus switch keep the Console draft', async ({page}) => {

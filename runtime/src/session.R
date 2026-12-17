@@ -10,10 +10,78 @@ function(input) {
   control <- stdout()
   sink(control, type = "message")
   inspect <- requireNamespace("rlang", quietly = TRUE)
-  plots <- Sys.getenv("R4VS_PLOTS")
-  Sys.unsetenv("R4VS_PLOTS")
   object_count <- 0L
   last_inventory <- last_attached <- NULL
+  # Display lists of shown plots by session plot ID. They stay in R memory so Plots,
+  # Zoom and Export replay them at any size without files.
+  recordings <- list()
+  plot_count <- 0L
+  # Device pixels and pixel ratio of the last rendered view. New plots draw at this size.
+  screen <- list(width = 672L, height = 504L, scale = 1)
+  recorded <- function(name) {
+    plot <- if (is.character(name) && length(name) == 1L) recordings[[name]]
+    if (is.null(plot)) stop("This plot is no longer available. Draw it again.")
+    plot
+  }
+  pixels <- function(value) {
+    if (!is.numeric(value) || length(value) != 1L || !is.finite(value) || value < 1 || value != round(value))
+      stop("Plot size must be a positive whole number of pixels.")
+    as.integer(value)
+  }
+  # One layout pixel is 1/96 inch. The scale is the screen's pixel ratio or the export DPI / 96.
+  scaling <- function(value) {
+    if (!is.numeric(value) || length(value) != 1L || !is.finite(value) || value <= 0)
+      stop("Invalid plot scale.")
+    value
+  }
+  agg <- function(action) {
+    if (!requireNamespace("ragg", quietly = TRUE))
+      stop("Install the ragg package to ", action, ": install.packages(\"ragg\")")
+  }
+  capture_device <- function(width, height, scale) {
+    agg("show plots")
+    ragg::agg_capture(width = width, height = height, units = "px", res = 96 * scale, background = "white")
+  }
+  # Draw on a temporary device, finish it before closing and leave the user's device selected.
+  replay <- function(open, plot, finish = function(opened) NULL) {
+    previous <- grDevices::dev.cur()
+    opened <- open()
+    device <- grDevices::dev.cur()
+    on.exit({
+      grDevices::dev.off(device)
+      if (previous > 1L) grDevices::dev.set(previous)
+    })
+    grDevices::replayPlot(plot)
+    finish(opened)
+  }
+  render_plot <- function(request) {
+    plot <- recorded(request$plot)
+    size <- list(width = pixels(request$width), height = pixels(request$height), scale = scaling(request$scale))
+    raster <- replay(function() capture_device(size$width, size$height, size$scale), plot,
+                     function(capture) capture(native = TRUE))
+    screen <<- size
+    list(raster = raster, width = size$width, height = size$height)
+  }
+  export_plot <- function(request) {
+    plot <- recorded(request$plot)
+    width <- pixels(request$width)
+    height <- pixels(request$height)
+    res <- 96 * scaling(request$scale)
+    path <- request$path
+    if (!is.character(path) || length(path) != 1L || !nzchar(path)) stop("Choose a file to export to.")
+    # Raster files get exactly width × height pixels. Vector files keep the same layout in inches.
+    inches <- c(width, height) / res
+    format <- request$format
+    if (format %in% c("png", "jpeg", "tiff")) agg(paste("export", toupper(format)))
+    replay(function() switch(format,
+      png = ragg::agg_png(path, width, height, units = "px", res = res, background = "white"),
+      jpeg = ragg::agg_jpeg(path, width, height, units = "px", res = res, quality = 95),
+      tiff = ragg::agg_tiff(path, width, height, units = "px", res = res, background = "white"),
+      svg = grDevices::svg(path, inches[1], inches[2]),
+      pdf = grDevices::pdf(path, inches[1], inches[2], useDingbats = FALSE),
+      stop("Unsupported image format.")), plot)
+    list(path = normalizePath(path), bytes = file.size(path))
+  }
 
   # Never dispatch print, format, length or [ methods on user classes.
   atomic_types <- c("integer", "double", "logical", "character", "complex", "raw")
@@ -314,17 +382,14 @@ function(input) {
         if (is.null(more) || more) return(invisible())
       }
     }
-    packages <- detail <- NULL
+    packages <- detail <- rendered <- exported <- NULL
     help <- NULL
     table <- NULL
-    path <- NULL
-    owned <- NULL
+    owned <- capture <- NULL
     old <- options(device = function(...) {
-      if (!is.null(path)) unlink(path)
-      path <<- tempfile(pattern = "plot", tmpdir = plots, fileext = ".png")
-      # Render the 4:3 canvas at twice 72 dpi so labels stay sharp in Zoom and exports.
-      grDevices::png(path, 1920, 1440, pointsize = 24, res = 144,
-                     type = if (capabilities("cairo")) "cairo" else getOption("bitmapType", "windows"))
+      # Draw in memory at the size of the visible Plots pane.
+      capture <<- capture_device(screen$width, screen$height, screen$scale)
+      grDevices::dev.control(displaylist = "enable")
       owned <<- grDevices::dev.cur()
     })
     on.exit(options(old), add = TRUE)
@@ -353,6 +418,9 @@ function(input) {
         packages = packages <- installed(),
         object = detail <- object_detail(command$object),
         help = help <- find_help(command$help$topic, command$help$package),
+        render = rendered <- render_plot(command$render),
+        export = exported <- export_plot(command$export),
+        forget = recordings[[command$forget$plot]] <<- NULL,
         table = {
           table <- window(command$table, line)
           if (isTRUE(command$table$full))
@@ -363,16 +431,24 @@ function(input) {
        finally = if (callbacks) .Call("r4vs_console", FALSE))
 
     if (is.character(command) && !is.null(failure)) view <<- previous
-    if (!is.null(path)) on.exit(if (!is.null(path)) unlink(path), add = TRUE)
     if (is.character(command)) {
       objects <- ls(.GlobalEnv, all.names = TRUE, sorted = FALSE)
       object_count <<- length(objects)
     }
     # Finish any R callbacks before the native writer borrows the display vectors.
     body <- tryCatch({
-      if (!is.null(owned) && identical(owned, grDevices::dev.cur())) grDevices::dev.off()
-      image <- if (is.character(command) && is.null(failure) && !is.null(path) && file.exists(path))
-        basename(path)
+      image <- NULL
+      if (!is.null(owned) && identical(owned, grDevices::dev.cur())) {
+        drawing <- grDevices::recordPlot()
+        # An opened device with an empty display list shows nothing.
+        if (is.null(failure) && length(drawing[[1L]])) {
+          rendered <- c(list(raster = capture(native = TRUE)), screen[c("width", "height")])
+          plot_count <<- plot_count + 1L
+          image <- paste0("p", plot_count)
+          recordings[[image]] <<- drawing
+        }
+        grDevices::dev.off()
+      }
       if (is.character(command)) {
         current <- inventory(objects)
         attached <- I(.packages())
@@ -389,7 +465,8 @@ function(input) {
                   count = object_count,
                   attached = if (is.character(command) && !identical(attached, last_attached)) attached,
                   packages = packages, detail = detail, help = help,
-                  table = table))
+                  table = table, exported = exported,
+                  render = if (!is.null(rendered)) rendered[c("width", "height")]))
     }, error = identity)
     if (inherits(body, "error")) {
       if (is.character(command)) {
@@ -402,10 +479,21 @@ function(input) {
         problem <- paste(problem, "Code may have changed objects. Inspect before rerunning.")
       # Never serialize the offending values again. Keep creation checks fail-closed.
       body <- encode(list(error = problem, count = object_count, objects = if (is.character(command)) list()))
+      rendered <- NULL
     } else if (is.character(command)) {
-      if (!is.null(image)) path <- NULL # The host now owns the completed PNG.
       last_inventory <<- current
       last_attached <<- attached
+    }
+    if (!is.null(rendered)) {
+      # Rust encodes the raster in place and writes it after this JSON body. It writes
+      # nothing when encoding fails, so the reply below is still the only frame.
+      flush(control)
+      status <- tryCatch(.Call(routines()$image, marker, body, rendered$raster, rendered$width, rendered$height),
+                         error = function(e) 0L)
+      if (status != 0L) return(invisible(status > 0L))
+      # Resend the Environment next time because this reply cannot carry it.
+      if (is.character(command)) last_inventory <<- NULL
+      body <- encode(list(error = "R ran, but the plot could not be encoded.", count = object_count))
     }
     send(body)
   }

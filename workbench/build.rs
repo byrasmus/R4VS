@@ -3,6 +3,7 @@ use std::{env, fs, path::PathBuf, process::Command};
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=reference.R");
+    println!("cargo:rerun-if-changed=../runtime/src/reference.R");
     println!("cargo:rerun-if-env-changed=R_HOME");
     let bin = if cfg!(windows) {
         "Rscript.exe"

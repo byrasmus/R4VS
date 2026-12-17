@@ -9,6 +9,7 @@ pub(super) struct Hints {
     hover: Option<usize>,
     composing: bool,
     viewport: Viewport,
+    pending: Option<(String, String)>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -53,6 +54,56 @@ pub(super) fn selection() -> (u32, u32) {
 }
 
 impl Ui {
+    pub(super) fn reset_reference(&mut self, snapshot: u32) {
+        self.snapshot = snapshot;
+        self.hints.pending = None;
+        if !self.source.libraries.is_empty() {
+            self.source.libraries.clear();
+            self.hints.dismiss();
+            self.draw_source();
+        }
+    }
+
+    pub(super) fn refresh_card(&mut self) {
+        if self.hints.selected.is_some()
+            || !self
+                .hints
+                .card
+                .as_ref()
+                .is_some_and(|c| c.request.is_some() || c.retry.is_some())
+        {
+            return;
+        }
+        if let Some(byte) = self.hints.hover {
+            self.show_card(byte, true);
+        } else if let Some((start, end)) = self.hints.cursor
+            && start == end
+        {
+            self.show_card(self.source.byte(start), false);
+        }
+    }
+
+    pub(super) fn receive_reference(
+        &mut self,
+        package: String,
+        topic: String,
+        result: Result<crate::source::reference::Page, String>,
+    ) {
+        if !self
+            .hints
+            .pending
+            .as_ref()
+            .is_some_and(|(p, t)| *p == package && *t == topic)
+        {
+            return;
+        }
+        self.hints.pending = None;
+        self.source.install_page(package, &topic, result);
+        self.draw_source();
+        self.refresh_card();
+        self.feedback(false, selection());
+    }
+
     pub(super) fn live_functions(&mut self) {
         self.source.live = self
             .objects
@@ -173,9 +224,37 @@ impl Ui {
         if self.hints.composing || !el("conflict").hidden() {
             return;
         }
-        let Some(card) = self.source.inspect(byte, hover) else {
+        let Some(mut card) = self.source.inspect(byte, hover) else {
             return;
         };
+        if card.request.is_none()
+            && card.retry.is_none()
+            && !card.warning
+            && card
+                .topic
+                .as_deref()
+                .is_none_or(|t| !self.source.text[..byte].ends_with(t))
+        {
+            card.request = self.source.next_library().and_then(|c| c.request);
+        }
+        if let Some((package, topic)) = &card.request {
+            if self.ready && self.hints.pending.is_none() {
+                send(Action::Reference {
+                    session: &self.session,
+                    snapshot: self.snapshot,
+                    package,
+                    topic,
+                });
+                self.hints.pending = Some((package.clone(), topic.clone()));
+            }
+            if card.detail.is_empty() {
+                card.detail = if self.ready {
+                    format!("Reading {package} documentation…")
+                } else {
+                    "Package reference available when R is ready.".into()
+                };
+            }
+        }
         let view = self.hints.viewport;
         let h = view.line;
         let row = self.source.row(byte);
@@ -195,18 +274,18 @@ impl Ui {
             escape(&card.title)
         )
         .unwrap();
-        if let Some(version) = card.reference {
-            write!(html, "<span class='subtle'>R {}</span>", escape(version)).unwrap();
+        if let Some(version) = &card.reference {
+            write!(html, "<span class='subtle'>{}</span>", escape(version)).unwrap();
         }
-        if card.topic.is_some() {
+        if card.retry.is_some() {
+            html.push_str("<button id='retry-reference'>Retry</button>");
+        } else if card.topic.is_some() {
             html.push_str("<button id='open-topic'>Open Help ↗</button>");
         }
         html.push_str("</div>");
         if !card.choices.is_empty() {
-            html.push_str("<div class='choices'>");
-            for (i, (value, label)) in card.choices.iter().enumerate() {
-                write!(html,"<button id='choice-{i}' data-choice='{i}'><code>{}</code><span>{}</span></button>",escape(value),escape(label)).unwrap();
-            }
+            html.push_str("<div class='choices' id='choices'>");
+            html.push_str(&choices(&card, 0));
             html.push_str("</div>");
         }
         html.push_str("<div class='summary'>");
@@ -289,6 +368,40 @@ impl Ui {
     }
 }
 
+// Four scroll heights per page. The keyboard traverses the full list.
+const PAGE: usize = 12;
+
+fn choices(card: &Card, start: usize) -> String {
+    let mut html = String::new();
+    if start > 0 {
+        write!(
+            html,
+            "<button data-page='{}'>Previous suggestions</button>",
+            start - PAGE
+        )
+        .unwrap();
+    }
+    for (i, (value, label)) in card.choices.iter().enumerate().skip(start).take(PAGE) {
+        write!(
+            html,
+            "<button id='choice-{i}' data-choice='{i}'><code>{}</code><span>{}</span></button>",
+            escape(value),
+            escape(label)
+        )
+        .unwrap();
+    }
+    if start + PAGE < card.choices.len() {
+        write!(
+            html,
+            "<button data-page='{}'>More suggestions · {} total</button>",
+            start + PAGE,
+            card.choices.len()
+        )
+        .unwrap();
+    }
+    html
+}
+
 fn accept(index: usize) {
     let edit = UI.with_borrow_mut(|ui| {
         let card = ui.hints.card.as_ref()?;
@@ -358,6 +471,13 @@ pub(super) fn key(key: &str, profile: bool) -> bool {
         };
         ui.hints.selected = Some(i);
         let id = format!("choice-{i}");
+        if el("choices")
+            .query_selector(&format!("#{id}"))
+            .unwrap()
+            .is_none()
+        {
+            el("choices").set_inner_html(&choices(card, i / PAGE * PAGE));
+        }
         let choice = el(&id);
         choice.set_attribute("aria-current", "true").unwrap();
         el("script")
@@ -460,6 +580,24 @@ pub(super) fn mount() {
     listen(&el("hints"), "click", |e: MouseEvent| {
         if let Some(i) = row_index(&e, "data-choice") {
             accept(i);
+        } else if let Some(start) = row_index(&e, "data-page") {
+            UI.with_borrow_mut(|ui| {
+                if let Some(card) = &ui.hints.card {
+                    ui.hints.selected = None;
+                    el("script")
+                        .remove_attribute("aria-activedescendant")
+                        .unwrap();
+                    el("choices").set_inner_html(&choices(card, start));
+                    el("choices").set_scroll_top(0);
+                }
+            });
+        } else if e.target().unwrap().unchecked_into::<HtmlElement>().id() == "retry-reference" {
+            UI.with_borrow_mut(|ui| {
+                if let Some(package) = ui.hints.card.as_ref().and_then(|c| c.retry.as_ref()) {
+                    ui.source.libraries.retain(|l| l.name != *package);
+                    ui.refresh_card();
+                }
+            });
         } else if e.target().unwrap().unchecked_into::<HtmlElement>().id() == "open-topic" {
             let topic = UI.with_borrow_mut(|ui| {
                 let topic = ui.hints.card.as_mut()?.topic.take();

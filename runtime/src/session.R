@@ -177,6 +177,33 @@ function(input) {
                title = gsub("[[:space:]]+", " ", found[, "Title"]), row.names = NULL)
   }
 
+  # Installed documentation only. Never resolve bindings or run dynamic help.
+  reference <- function(package, topic) {
+    if (!grepl("^[A-Za-z][A-Za-z0-9.]*$", package) ||
+        !grepl("^[[:alnum:]_.]*$", topic)) stop("Invalid reference name.")
+    home <- if (isNamespaceLoaded(package)) getNamespaceInfo(package, "path") else
+      find.package(package, lib.loc = .libPaths())
+    meta <- readRDS(file.path(home, "Meta", "Rd.rds"))
+    version <- readRDS(file.path(home, "Meta", "package.rds"))$DESCRIPTION[["Version"]]
+    if (!nzchar(topic)) {
+      ns <- readRDS(file.path(home, "Meta", "nsInfo.rds"))
+      aliases <- unlist(meta$Aliases, use.names = FALSE)
+      exports <- ns$exports
+      for (pattern in ns$exportPatterns) exports <- c(exports, grep(pattern, aliases, value = TRUE))
+      return(list(version = version, exports = I(intersect(aliases, exports))))
+    }
+    id <- match(TRUE, vapply(meta$Aliases, function(a) topic %in% a, TRUE))
+    if (is.na(id)) stop("No installed documentation for this topic.")
+    key <- sub("\\.Rd$", "", meta$File[id])
+    pages <- new.env(parent = emptyenv())
+    lazyLoad(file.path(home, "help", package), pages, function(name) name == key)
+    page <- pages[[key]]
+    docs <- arguments(page)
+    list(version = version, title = meta$Title[id], example = example(page, topic),
+         usage = paste(unlist(section(page, "\\usage"), use.names = FALSE), collapse = ""),
+         docs = lapply(names(docs), function(name) c(name, docs[[name]])))
+  }
+
   help_index <- function(package) {
     topics <- readRDS(system.file("Meta", "Rd.rds", package = package, mustWork = TRUE))
     html <- function(text) gsub("<", "&lt;", gsub("&", "&amp;", text, fixed = TRUE), fixed = TRUE)
@@ -387,7 +414,7 @@ function(input) {
         if (is.null(more) || more) return(invisible())
       }
     }
-    packages <- detail <- rendered <- exported <- NULL
+    packages <- detail <- rendered <- exported <- hint <- NULL
     help <- NULL
     table <- NULL
     owned <- capture <- NULL
@@ -421,6 +448,7 @@ function(input) {
         }
       } else switch(names(command),
         packages = packages <- installed(),
+        reference = hint <- reference(command$reference$package, command$reference$topic),
         object = detail <- object_detail(command$object),
         help = help <- find_help(command$help$topic, command$help$package),
         render = rendered <- render_plot(command$render),
@@ -469,7 +497,7 @@ function(input) {
                   objects = if (is.character(command) && !identical(current, last_inventory)) current,
                   count = object_count,
                   attached = if (is.character(command) && !identical(attached, last_attached)) attached,
-                  packages = packages, detail = detail, help = help,
+                  packages = packages, detail = detail, help = help, reference = hint,
                   table = table, exported = exported,
                   render = if (!is.null(rendered)) rendered[c("width", "height")]))
     }, error = identity)

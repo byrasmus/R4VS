@@ -1,4 +1,4 @@
-mod reference;
+pub mod reference;
 use super::{Lexeme, byte_at_utf16, lex, paint_tokens, split_topic};
 use std::ops::Range;
 use std::sync::LazyLock;
@@ -33,6 +33,8 @@ pub struct Source {
     pub issues: Vec<Issue>,
     functions: Vec<(usize, Function)>,
     pub live: Vec<Function>,
+    pub libraries: Vec<reference::Library>,
+    pub attached: Vec<String>,
 }
 
 fn closer(open: char) -> char {
@@ -239,7 +241,13 @@ fn common(a: &[u8], b: &[u8], reverse: bool) -> usize {
 #[derive(Default, Debug, PartialEq)]
 pub struct Function {
     pub extra: Vec<String>,
-    pub docs: Vec<(&'static str, &'static str)>,
+    pub docs: Vec<(
+        std::borrow::Cow<'static, str>,
+        std::borrow::Cow<'static, str>,
+    )>,
+    pub version: Option<String>,
+    pub needs_page: bool,
+    pub failed: bool,
     pub name: String,
     pub origin: String,
     pub summary: String,
@@ -260,6 +268,16 @@ fn definition(before: &str, after: &str) -> Option<Function> {
     {
         return None;
     }
+    Some(Function {
+        name: name.into(),
+        origin: "Source".into(),
+        summary: "Function in this script".into(),
+        args: parameters(after)?,
+        ..Function::default()
+    })
+}
+
+fn parameters(after: &str) -> Option<Vec<String>> {
     let body = after.trim_start().strip_prefix('(')?;
     let mut args = Vec::new();
     let mut start = 0;
@@ -273,14 +291,7 @@ fn definition(before: &str, after: &str) -> Option<Function> {
                     args.push(arg.to_owned());
                 }
                 if k == Lexeme::Close {
-                    return Some(Function {
-                        name: name.into(),
-                        origin: "Source".into(),
-                        summary: "Function in this script".into(),
-                        args,
-                        example: String::new(),
-                        ..Function::default()
-                    });
+                    return Some(args);
                 }
                 start = r.end;
             }
@@ -299,7 +310,8 @@ fn formal(arg: &str) -> &str {
 
 impl Function {
     fn unmatched(&self, arg: &str) -> bool {
-        !self.parameters().any(|n| n == arg)
+        !(self.version.is_some() && self.args.is_empty())
+            && !self.parameters().any(|n| n == arg)
             && self
                 .args
                 .iter()
@@ -329,7 +341,9 @@ impl Function {
 #[derive(Default, Debug)]
 pub struct Card {
     pub environment: bool,
-    pub reference: Option<&'static str>,
+    pub reference: Option<String>,
+    pub request: Option<(String, String)>,
+    pub retry: Option<String>,
     pub title: String,
     pub detail: String,
     pub signature: Vec<String>,
@@ -343,12 +357,18 @@ pub struct Card {
 
 impl Card {
     fn describe(&mut self, f: &Function, arg: &str) {
+        self.retry = f.failed.then(|| f.origin.clone());
         self.environment = f.origin == "Environment";
-        self.title = if matches!(f.origin.as_str(), "Source" | "Environment") {
+        self.title = if f.version.is_none() && matches!(f.origin.as_str(), "Source" | "Environment")
+        {
             format!("{} · {}", f.name, f.origin)
         } else {
             let topic = format!("{}::{}", f.origin, f.name);
-            self.reference = Some(reference::version());
+            self.reference = Some(f.version.as_ref().map_or_else(
+                || format!("R {}", reference::version()),
+                |v| format!("{} {v}", f.origin),
+            ));
+            self.request = f.needs_page.then(|| (f.origin.clone(), f.name.clone()));
             self.topic = Some(topic.clone());
             topic
         };
@@ -360,8 +380,8 @@ impl Card {
 
     pub fn evidence(&self) -> String {
         let mut lines = vec![self.title.clone()];
-        if let Some(version) = self.reference {
-            lines.push(format!("R {version} reference"));
+        if let Some(version) = &self.reference {
+            lines.push(format!("{version} reference"));
         }
         if !self.signature.is_empty() {
             lines.push(format!("({})", self.signature.join(", ")));
@@ -417,7 +437,15 @@ fn nearby(a: &str, b: &str) -> bool {
 }
 
 impl Source {
-    fn candidates(&self, at: usize, prefix: &str) -> impl Iterator<Item = &Function> {
+    fn candidates<'a, 'b>(
+        &'a self,
+        at: usize,
+        prefix: &'b str,
+        package: Option<&'b str>,
+    ) -> impl Iterator<Item = &'a Function> + 'b
+    where
+        'a: 'b,
+    {
         let first = REFERENCE.partition_point(|f| f.name.as_str() < prefix);
         let matches = REFERENCE[first..].partition_point(|f| f.name.starts_with(prefix));
         self.functions
@@ -426,14 +454,20 @@ impl Source {
             .filter(move |(pos, _)| *pos < at)
             .map(|(_, f)| f)
             .chain(&self.live)
-            .filter(move |f| f.name.starts_with(prefix))
+            .filter(move |f| package.is_none() && f.name.starts_with(prefix))
+            .chain(
+                self.libraries
+                    .iter()
+                    .filter(move |lib| package.map_or(lib.attached, |p| lib.name == p))
+                    .flat_map(move |lib| lib.matching(prefix)),
+            )
             .chain(&REFERENCE[first..first + matches])
+            .filter(move |f| package.is_none_or(|p| f.origin == p))
     }
 
     fn lookup(&self, name: &str, at: usize) -> Option<&Function> {
         let (package, name) = split_topic(name);
-        self.candidates(at, name)
-            .find(|f| f.name == name && package.is_none_or(|p| f.origin == p))
+        self.candidates(at, name, package).find(|f| f.name == name)
     }
 
     fn fix(&self, issue: &Issue) -> Card {
@@ -528,6 +562,14 @@ impl Source {
         let prefix = &text[word.start..byte];
         let token = &text[word.clone()];
         let after = text[word.end..].trim_start();
+        let (package, _) = split_topic(qualified(text, word.clone()));
+        if package.is_none()
+            && let Some(call) = calls.last()
+            && let (Some(pkg), _) = split_topic(call.name)
+            && let Some(hint) = self.package_hint(pkg)
+        {
+            return Some(hint);
+        }
         let mut card = Card {
             replace: word.clone(),
             ..Card::default()
@@ -542,9 +584,14 @@ impl Source {
                 return self.unknown(name, word);
             }
         }
-        if let Some(call) = calls.last()
+        if package.is_none()
+            && let Some(call) = calls.last()
             && let Some(f) = self.lookup(call.name, byte)
         {
+            if f.needs_page || f.failed {
+                card.describe(f, "");
+                return Some(card);
+            }
             let named = call.named.clone().or_else(|| {
                 (after.starts_with('=')
                     && !after.starts_with("==")
@@ -626,33 +673,56 @@ impl Source {
             let end = text[..call.end].trim_end().len();
             return self.unknown(call.name, end - call.name.len()..end);
         }
-        if !prefix.is_empty() && !text[..word.start].ends_with(['$', '@']) {
-            let (package, _) = split_topic(qualified(text, word.clone()));
+        if (package.is_some() || !prefix.is_empty()) && !text[..word.start].ends_with(['$', '@']) {
+            if let Some(pkg) = package
+                && let Some(hint) = self.package_hint(pkg)
+            {
+                return Some(hint);
+            }
+            let mut seen = std::collections::HashSet::new();
             for f in self
-                .candidates(byte, prefix)
-                .filter(|f| package.is_none_or(|p| p == f.origin))
+                .candidates(byte, prefix, package)
+                .filter(|f| seen.insert(&f.name))
             {
                 let insert = if after.starts_with('(') {
                     f.name.clone()
                 } else {
                     format!("{}(", f.name)
                 };
-                if !card.choices.iter().any(|(s, _)| *s == insert) {
-                    if card.choices.is_empty() {
-                        card.describe(f, "");
-                    }
-                    card.choices
-                        .push((insert, format!("{} · {}", f.origin, f.summary)));
+                if card.choices.is_empty() {
+                    card.describe(f, "");
                 }
+                let label = if f.summary.is_empty() {
+                    f.origin.clone()
+                } else {
+                    format!("{} · {}", f.origin, f.summary)
+                };
+                card.choices.push((insert, label));
             }
+            if package.is_none() && card.title.is_empty() {
+                return self.next_library();
+            }
+        }
+        if card.choices.len() > 1 {
+            card.request = None;
         }
         (!card.title.is_empty()).then_some(card)
     }
 
     fn unknown(&self, name: &str, range: Range<usize>) -> Option<Card> {
         let (package, word) = split_topic(name);
+        if let Some(pkg) = package
+            && let Some(hint) = self.package_hint(pkg)
+        {
+            return Some(hint);
+        }
         if reserved(word) || name.is_empty() {
             return None;
+        }
+        if package.is_none()
+            && let Some(hint) = self.next_library()
+        {
+            return Some(hint);
         }
         let mut card = Card {
             title: format!("‘{name}’ is not indexed"),
@@ -661,8 +731,8 @@ impl Source {
             ..Card::default()
         };
         for f in self
-            .candidates(range.start, "")
-            .filter(|f| package.is_none_or(|p| p == f.origin) && nearby(word, &f.name))
+            .candidates(range.start, "", package)
+            .filter(|f| nearby(word, &f.name))
         {
             card.environment |= f.origin == "Environment";
             card.choices
@@ -786,6 +856,55 @@ fn qualified(text: &str, name: Range<usize>) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn installed_usage_is_qualified_and_respects_the_search_path() {
+        let mut s = Source::default();
+        let read = |s: &mut Source, text: &str| {
+            s.update(text.into());
+            s.inspect(text.len(), false)
+        };
+        assert_eq!(read(&mut s, "pkg::").unwrap().request.unwrap().0, "pkg");
+        assert_eq!(read(&mut s, "sum(pkg::").unwrap().request.unwrap().0, "pkg");
+        s.install_page(
+            "pkg".into(),
+            "",
+            Ok(reference::Page {
+                version: "1.2".into(),
+                exports: Some(vec!["customFunc".into(), "bad)".into()]),
+                ..Default::default()
+            }),
+        );
+        assert!(read(&mut s, "customFu").is_none());
+        assert_eq!(
+            read(&mut s, "pkg::cus").unwrap().choices[0].0,
+            "customFunc("
+        );
+        assert_eq!(
+            read(&mut s, "pkg::customFunc(wi")
+                .unwrap()
+                .request
+                .unwrap()
+                .1,
+            "customFunc"
+        );
+        s.install_page(
+            "pkg".into(),
+            "customFunc",
+            Ok(reference::Page {
+                version: "1.2".into(),
+                usage: Some("other(x)\ncustomFunc(\n width = c(1,2), ...)".into()),
+                docs: Some(vec![("width".into(), "Width in cm".into())]),
+                ..Default::default()
+            }),
+        );
+        let hint = read(&mut s, "pkg::customFunc(wi").unwrap();
+        assert_eq!(hint.detail, "Width in cm");
+        assert!(hint.evidence().contains("pkg 1.2"));
+        assert_eq!(hint.choices[0].0, "width = ");
+        s.libraries[0].attached = true;
+        assert_eq!(read(&mut s, "customFunc(").unwrap().detail, "Width in cm");
+    }
+
     #[test]
     fn reuses_only_unchanged_top_level_suffixes() {
         let mut s = Source::default();

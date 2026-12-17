@@ -93,6 +93,7 @@ type Table = {
 };
 export type Query =
   | {packages: object}
+  | {reference: {package: string; topic: string}}
   | {help: {topic: string; package?: string}}
   | {table: Window}
   | {object: {name: string; limit?: number}}
@@ -118,6 +119,7 @@ export type Result = {
   plot?: string;
   error?: string;
   packages?: object[];
+  reference?: object;
   help?: object;
   table?: Table;
   detail?: Detail;
@@ -1145,6 +1147,21 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             }
             break;
           }
+          case 'reference': {
+            const {package: name, topic, session, snapshot} = message;
+            if (viewer || session !== this.state.session || snapshot !== this.snapshot) return;
+            if (
+              typeof name !== 'string' ||
+              typeof topic !== 'string' ||
+              !/^[a-z][a-z0-9.]*$/i.test(name) ||
+              !/^[\p{L}\p{N}._]*$/u.test(topic)
+            )
+              throw new Error('Invalid reference name.');
+            const {reference} = await this.run({reference: {package: name, topic}}, doc, session, panel);
+            if (session === this.state.session && snapshot === this.snapshot)
+              send({type: 'reference', package: name, topic, session, snapshot, reference});
+            break;
+          }
           case 'packages': {
             if (message.session !== this.state.session) return;
             const {packages} = await this.run({packages: {}}, doc, message.session, panel);
@@ -1201,7 +1218,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             }
             if (Number.isSafeInteger(caret) && caret >= 0 && (evidence == null || typeof evidence === 'string')) {
               const environment = message.environment !== false;
-              if (environment && message.snapshot !== this.snapshot) break;
+              if (message.snapshot !== this.snapshot) break;
               this.feedback.set(panel, {
                 version,
                 environment,
@@ -1254,7 +1271,10 @@ export class Workbench implements vscode.CustomTextEditorProvider {
         if (message?.type === 'edit' && !viewer) sync();
         const text = error instanceof Error ? error.message : String(error);
         if (message?.type === 'packages') send({type: 'packages', session: message.session, error: text});
-        else send(['help', 'table'].includes(message?.type) ? {...message, error: text} : {type: 'error', text});
+        else
+          send(
+            ['help', 'table', 'reference'].includes(message?.type) ? {...message, error: text} : {type: 'error', text}
+          );
       }
     });
     web.html = this.page(web, 'workbench');
@@ -1274,6 +1294,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   }
 
   private panelState(panel: vscode.WebviewPanel) {
+    const state = {...this.state, snapshot: this.snapshot};
     const active = this.active;
     if (active) {
       const phase =
@@ -1285,10 +1306,10 @@ export class Workbench implements vscode.CustomTextEditorProvider {
               ? 'waiting'
               : 'busy';
       if (panel === active.panel && !active.sending)
-        return {...this.state, phase, execution: active.id, request: active.request};
-      return {...this.state, phase};
+        return {...state, phase, execution: active.id, request: active.request};
+      return {...state, phase};
     }
-    return this.prompt?.panel === panel ? {...this.state, continuation: this.prompt.id} : this.state;
+    return this.prompt?.panel === panel ? {...state, continuation: this.prompt.id} : state;
   }
 
   status(phase: string, label: string, session: string, prompt?: {panel: vscode.WebviewPanel; id: number}) {

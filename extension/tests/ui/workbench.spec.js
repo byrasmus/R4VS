@@ -54,9 +54,18 @@ test.beforeEach(async ({page}) => {
         } else if (message.type === 'plotSize') {
           window.plotSize = {...window.plotSize, [message.view]: message};
         } else if (
-          ['selection', 'execute', 'respond', 'detail', 'table', 'stopshiny', 'shortcuts', 'plot', 'help'].includes(
-            message.type
-          )
+          [
+            'selection',
+            'execute',
+            'respond',
+            'detail',
+            'table',
+            'stopshiny',
+            'shortcuts',
+            'plot',
+            'help',
+            'reference'
+          ].includes(message.type)
         ) {
           window[message.type] = message;
         }
@@ -559,6 +568,51 @@ test('Source checks and fixes calls locally, even before the host acknowledges a
   await script.press('Backspace');
   await expect(wave).toHaveCount(0);
   await expect(hints).toContainText('base::sum');
+});
+
+test('Source uses the current package hint and never revives a dismissed card', async ({page}) => {
+  const script = page.locator('#script');
+  const hints = page.locator('#hints');
+  const reply = data =>
+    page.evaluate(reference => window.postMessage({...window.reference, reference}, location.origin), data);
+  await script.fill('jsonlite::fro');
+  await expect(hints).toContainText('Reading jsonlite');
+  await expect.poll(() => page.evaluate(() => window.reference?.package)).toBe('jsonlite');
+  await reply({version: '1.8.9', exports: ['fromJSON', 'fromJSONExtra', 'toJSON']});
+  await expect(hints.locator('.choices button')).toHaveCount(2);
+  await script.press('ArrowDown');
+  await script.press('Enter');
+  await expect(script).toHaveValue('jsonlite::fromJSON(');
+  await expect.poll(() => page.evaluate(() => window.reference.topic)).toBe('fromJSON');
+  await script.press('Escape');
+  await reply({
+    version: '1.8.9',
+    title: 'Read JSON',
+    usage: 'fromJSON(txt, flatten = FALSE)',
+    docs: [['flatten', 'Flatten nested data frames.']]
+  });
+  await script.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
+  await expect(hints).toBeHidden();
+  await script.pressSequentially('x, fl');
+  await expect(hints).toContainText('Flatten nested data frames.');
+  await expect(hints).toContainText('jsonlite 1.8.9');
+  await script.press('ArrowDown');
+  await script.press('Tab');
+  await expect(script).toHaveValue('jsonlite::fromJSON(x, flatten = ');
+  await script.fill('other::');
+  await expect.poll(() => page.evaluate(() => window.reference.package)).toBe('other');
+  await page.evaluate(() => {
+    window.postMessage({...window.reference, error: 'Library unavailable'}, location.origin);
+    window.reference = undefined;
+  });
+  await hints.getByText('Retry').click();
+  await expect.poll(() => page.evaluate(() => window.reference?.package)).toBe('other');
+  await reply({version: '1', exports: Array.from({length: 50}, (_, i) => 'foo' + i)});
+  await hints.getByText(/More suggestions/).click();
+  await expect(hints.getByText('Previous suggestions')).toBeVisible();
+  await script.press('ArrowUp');
+  await script.press('Tab');
+  await expect(script).toHaveValue('other::foo9(');
 });
 
 test('Source publishes only the UTF-16 range used by Run Selection', async ({page}) => {

@@ -52,6 +52,10 @@ enum Command {
 #[serde(rename_all = "lowercase")]
 enum Query {
     Packages {},
+    Reference {
+        package: String,
+        topic: String,
+    },
     Object {
         name: String,
         limit: Option<usize>,
@@ -156,6 +160,8 @@ struct Snapshot<'a> {
     plot: Option<EncodedText<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     packages: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reference: Option<&'a RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     help: Option<&'a RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]

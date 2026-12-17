@@ -11,7 +11,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::{self, Child, Stdio};
 
-const HELPER: &str = include_str!("session.R");
+const HELPER: &str = concat!(include_str!("reference.R"), "\n", include_str!("session.R"));
 
 fn launch(
     executable: &Path,

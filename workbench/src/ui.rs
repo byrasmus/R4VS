@@ -78,6 +78,12 @@ enum Action<'a> {
     Packages {
         session: &'a str,
     },
+    Reference {
+        session: &'a str,
+        snapshot: u32,
+        package: &'a str,
+        topic: &'a str,
+    },
     Csv {
         text: &'a str,
     },
@@ -304,6 +310,8 @@ enum Message {
     },
     State {
         phase: String,
+        #[serde(default)]
+        snapshot: u32,
         label: String,
         session: String,
         continuation: Option<u32>,
@@ -318,6 +326,14 @@ enum Message {
         objects: Option<Vec<Binding>>,
         count: usize,
         attached: Option<Vec<String>>,
+    },
+    Reference {
+        session: String,
+        snapshot: u32,
+        package: String,
+        topic: String,
+        reference: Option<crate::source::reference::Page>,
+        error: Option<String>,
     },
     Detail {
         name: Option<String>,
@@ -426,7 +442,6 @@ struct Ui {
     sharing: bool,
     shared: bool,
     packages: Vec<Package>,
-    attached: Vec<String>,
     package_load: PackageLoad,
     visited: Vec<(String, Option<String>)>,
     place: usize,
@@ -1039,7 +1054,7 @@ impl Ui {
         let Some(Package { name, .. }) = self.packages.get(index) else {
             return;
         };
-        let code = if self.attached.contains(name) {
+        let code = if self.source.attached.contains(name) {
             format!("detach(\"package:{name}\", unload = TRUE)")
         } else {
             format!("library({name})")
@@ -1092,7 +1107,7 @@ impl Ui {
         for i in 0..boxes.length() {
             let item: HtmlElement = boxes.item(i).unwrap().unchecked_into();
             let index: usize = item.get_attribute("data-package").unwrap().parse().unwrap();
-            let on = self.attached.contains(&self.packages[index].name);
+            let on = self.source.attached.contains(&self.packages[index].name);
             item.set_attribute("aria-checked", if on { "true" } else { "false" })
                 .unwrap();
         }
@@ -1547,6 +1562,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
         }
         Message::State {
             phase,
+            snapshot,
             label,
             session,
             continuation,
@@ -1585,6 +1601,9 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 disabled("send-answer", false);
             }
             let off = phase == "off";
+            if ui.session != session || ui.snapshot != snapshot {
+                ui.reset_reference(snapshot);
+            }
             ui.ready = phase == "ready";
             if continuation.is_some() && continuation != ui.continuation {
                 if let Some(mut sent) = ui.submitted.take()
@@ -1607,6 +1626,9 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             el("prompt-mark").set_inner_text(if continuation.is_some() { "+" } else { ">" });
             el("cancel-input").set_hidden(continuation.is_none());
             ui.session = session;
+            if ui.ready {
+                ui.refresh_card();
+            }
             if ui.ready && ui.version > 0 {
                 ui.feedback(false, assistance::selection());
             }
@@ -1666,7 +1688,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 if !el("packages").hidden() {
                     ui.load_packages();
                 }
-                ui.attached.clear();
+                ui.source.attached.clear();
                 ui.visited.clear();
                 ui.place = 0;
                 ui.library();
@@ -1867,18 +1889,37 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             });
             ui.environment();
         }
+        Message::Reference {
+            session,
+            snapshot,
+            package,
+            topic,
+            reference,
+            error,
+        } => {
+            if session == ui.session && snapshot == ui.snapshot {
+                ui.receive_reference(
+                    package,
+                    topic,
+                    reference
+                        .ok_or_else(|| error.unwrap_or_else(|| "Reference unavailable.".into())),
+                );
+            }
+        }
         Message::Snapshot {
             snapshot,
             objects,
             count,
             attached,
         } => {
+            if ui.snapshot != snapshot {
+                ui.reset_reference(snapshot);
+            }
             if let Some(names) = attached {
-                ui.attached = names;
+                ui.source.attached = names;
                 ui.check_attached();
             }
             if let Some(mut rows) = objects {
-                ui.snapshot = snapshot;
                 rows.sort_unstable_by(|a, b| a.name.cmp(&b.name));
                 ui.objects = rows;
                 ui.live_functions();

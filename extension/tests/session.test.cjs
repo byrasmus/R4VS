@@ -496,6 +496,29 @@ test.suite('R sessions', {concurrency}, () => {
     assert.deepEqual(list.fields[1], {name: '[[2]]', kind: 'trap', preview: ''});
   });
 
+  test('installed references use static Rd and preserve the original session', async t => {
+    const r = await start(t);
+    r.send('before <- loadedNamespaces()');
+    await r.read();
+    const reference = async (packageName, topic) => {
+      r.send({reference: {package: packageName, topic}});
+      return (await r.read()).result;
+    };
+    const index = await reference('ggplot2', '');
+    assert.equal(index.error, null);
+    assert.ok(index.reference.exports.includes('ggplot'));
+    const help = (await reference('ggplot2', 'ggplot')).reference;
+    assert.equal(help.version, index.reference.version);
+    assert.match(help.usage, /ggplot\(/);
+    assert.ok(help.docs.some(([name, text]) => name === 'mapping' && text.length > 0));
+    assert.match((await reference('../other', '')).error, /Invalid reference/);
+    assert.match((await reference('splines', 'ns')).reference.usage, /intercept = FALSE/);
+    r.send('stopifnot(identical(before, loadedNamespaces()), identical(ls(), "before")); cat(Sys.getpid())');
+    const after = await r.read();
+    assert.equal(after.result.error, null);
+    assert.equal(after.output, String(r.pid));
+  });
+
   test('workbench queries read packages and help without touching the workspace', {timeout: 60000}, async t => {
     const r = await start(t);
     r.send('x <- 1');

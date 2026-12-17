@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { spawn } = require('node:child_process');
+const {spawn} = require('node:child_process');
 const path = require('node:path');
 const build = process.env.R4VS_TEST_OUT || path.join(__dirname, '../out');
 const {parseReply, readReplies} = require(path.join(build, 'reply'));
@@ -10,7 +10,7 @@ const {existsSync} = require('node:fs');
 const binary = path.join(build, process.platform === 'win32' ? 'r4vs-runtime.exe' : 'r4vs-runtime');
 
 async function start(t, env = process.env, executable = binary) {
-  const child = spawn(executable, [], { env, stdio: ['pipe', 'pipe', 'inherit'] });
+  const child = spawn(executable, [], {env, stdio: ['pipe', 'pipe', 'inherit']});
   const exited = once(child, 'close');
   t.after(async () => {
     child.stdin.end();
@@ -18,125 +18,171 @@ async function start(t, env = process.env, executable = binary) {
   });
   const replies = readReplies(child.stdout);
   async function read() {
-    const { value: reply } = await replies.next();
+    const {value: reply} = await replies.next();
     assert.ok(reply, 'Runtime closed unexpectedly. Check R on PATH and jsonlite.');
     if (reply.tableText) reply.result.table = JSON.parse(reply.tableText);
     return reply;
   }
-  const { session, ready, v } = await read();
+  const {session, ready, v} = await read();
   assert.equal(v, 2);
   assert.ok(ready.pid > 0);
   let id = 0;
   function send(command, origin = 'user', target = session, requestId = ++id) {
-    child.stdin.write(JSON.stringify({ v, session: target, command, id: requestId, origin }) + '\n');
+    child.stdin.write(JSON.stringify({v, session: target, command, id: requestId, origin}) + '\n');
   }
-  return { send, read, session, pid: ready.pid, stdout:child.stdout, exited };
+  return {send, read, session, pid: ready.pid, stdout: child.stdout, exited};
 }
 
 // Each case owns its R processes. Leave cores for Shiny, Chromium and the user's editor.
 const concurrency = Math.min(4, Math.ceil(require('node:os').availableParallelism() / 2));
 test.suite('R sessions', {concurrency}, () => {
-
-if (process.env.R4VS_INSTALLED) test('installed preview starts with base R and keeps its helper private', async t => {
-  const out = path.join(process.env.R4VS_INSTALLED, 'out');
-  const r = await start(t, {...process.env, R_LIBS:'NULL', R_LIBS_USER:'NULL', R_LIBS_SITE:'NULL'},
-    path.join(out, path.basename(binary)));
-  r.send(`lib <- dirname(getNamespaceInfo("jsonlite", "path"))
+  if (process.env.R4VS_INSTALLED)
+    test('installed preview starts with base R and keeps its helper private', async t => {
+      const out = path.join(process.env.R4VS_INSTALLED, 'out');
+      const r = await start(
+        t,
+        {...process.env, R_LIBS: 'NULL', R_LIBS_USER: 'NULL', R_LIBS_SITE: 'NULL'},
+        path.join(out, path.basename(binary))
+      );
+      r.send(`lib <- dirname(getNamespaceInfo("jsonlite", "path"))
     stopifnot(!lib %in% .libPaths(), !"package:jsonlite" %in% search())
     cat(normalizePath(lib))
     View(data.frame(x = 1:4))`);
-  const first = await r.read();
-  assert.equal(first.result.error, null);
-  assert.equal(path.resolve(first.output), path.resolve(out, 'r-library'));
-  r.send({table:{row:0,col:0,down:false,search:'',filters:[],full:true}}, 'agent');
-  assert.deepEqual((await r.read()).result.table.columns[0].cells, ['1','2','3','4']);
-  r.send('cat(mean(1:4), Sys.getpid())');
-  assert.equal((await r.read()).output, '2.5 ' + r.pid);
-});
+      const first = await r.read();
+      assert.equal(first.result.error, null);
+      assert.equal(path.resolve(first.output), path.resolve(out, 'r-library'));
+      r.send({table: {row: 0, col: 0, down: false, search: '', filters: [], full: true}}, 'agent');
+      assert.deepEqual((await r.read()).result.table.columns[0].cells, ['1', '2', '3', '4']);
+      r.send('cat(mean(1:4), Sys.getpid())');
+      assert.equal((await r.read()).output, '2.5 ' + r.pid);
+    });
 
-test('a lost Console reply pipe still cleans up the R session', {timeout:10000}, async t => {
-  const r = await start(t);
-  r.send('cat(tempdir())');
-  const tmp = (await r.read()).output;
-  assert.ok(existsSync(tmp));
-  const closed = once(r.stdout, 'close');
-  r.stdout.destroy();
-  await closed;
-  r.send({owner:1, console:'sum('});
-  assert.equal((await r.exited)[0], 1, 'fallible write must exit without panic');
-  if (!tmp.includes(' ')) assert.equal(existsSync(tmp), false, 'R scratch storage removed');
-});
+  test('a lost Console reply pipe still cleans up the R session', {timeout: 10000}, async t => {
+    const r = await start(t);
+    r.send('cat(tempdir())');
+    const tmp = (await r.read()).output;
+    assert.ok(existsSync(tmp));
+    const closed = once(r.stdout, 'close');
+    r.stdout.destroy();
+    await closed;
+    r.send({owner: 1, console: 'sum('});
+    assert.equal((await r.exited)[0], 1, 'fallible write must exit without panic');
+    if (!tmp.includes(' ')) assert.equal(existsSync(tmp), false, 'R scratch storage removed');
+  });
 
-test('rejects mismatched protocol versions and ambiguous Console acknowledgements', () => {
-  const frame = {v:2, session:'a'.repeat(32), id:1, continuation:false};
-  const prompt = {...frame, continuation:undefined, owner:3, prompt:1, kind:'input', question:''};
-  assert.equal(parseReply(JSON.stringify(prompt)).prompt,1);
-  for (const change of [{owner:0}, {prompt:-1}, {kind:'output'}, {question:null}, {running:true},
-    {prompt:undefined, accepted:true}, {prompt:undefined, running:true}])
-    assert.throws(() => parseReply(JSON.stringify({...prompt,...change})), /Invalid/);
-  for (const change of [{v:1}, {session:''}, {id:0}, {continuation:0}, {cancelled:true}, {rejected:'stale'}])
-    assert.throws(() => parseReply(JSON.stringify({...frame, ...change})), /Invalid/);
-  for (const result of [true, [], {count:-1,error:null}, {count:0,error:42}])
-    assert.throws(() => parseReply(JSON.stringify({...frame, continuation:undefined,
-      output:'', origin:'user', result})), /Invalid R snapshot/);
-});
+  test('rejects mismatched protocol versions and ambiguous Console acknowledgements', () => {
+    const frame = {v: 2, session: 'a'.repeat(32), id: 1, continuation: false};
+    const prompt = {...frame, continuation: undefined, owner: 3, prompt: 1, kind: 'input', question: ''};
+    assert.equal(parseReply(JSON.stringify(prompt)).prompt, 1);
+    for (const change of [
+      {owner: 0},
+      {prompt: -1},
+      {kind: 'output'},
+      {question: null},
+      {running: true},
+      {prompt: undefined, accepted: true},
+      {prompt: undefined, running: true}
+    ])
+      assert.throws(() => parseReply(JSON.stringify({...prompt, ...change})), /Invalid/);
+    for (const change of [{v: 1}, {session: ''}, {id: 0}, {continuation: 0}, {cancelled: true}, {rejected: 'stale'}])
+      assert.throws(() => parseReply(JSON.stringify({...frame, ...change})), /Invalid/);
+    for (const result of [true, [], {count: -1, error: null}, {count: 0, error: 42}])
+      assert.throws(
+        () => parseReply(JSON.stringify({...frame, continuation: undefined, output: '', origin: 'user', result})),
+        /Invalid R snapshot/
+      );
+  });
 
-test('a partial full read cannot become a smaller valid table at EOF', () => {
-  const identity = {v:2, session:'a'.repeat(32), id:1};
-  const header = JSON.stringify({...identity,origin:'agent',output:'',result:{count:0,error:null},tableBytes:3});
-  assert.throws(() => parseReply(header + '\x1e{}'), /Invalid full table/);
-  assert.throws(() => parseReply(header), /Invalid full table/);
-  assert.throws(() => parseReply(JSON.stringify({...identity,tableText:'{}'})), /Unexpected table/);
-});
+  test('a partial full read cannot become a smaller valid table at EOF', () => {
+    const identity = {v: 2, session: 'a'.repeat(32), id: 1};
+    const header = JSON.stringify({
+      ...identity,
+      origin: 'agent',
+      output: '',
+      result: {count: 0, error: null},
+      tableBytes: 3
+    });
+    assert.throws(() => parseReply(header + '\x1e{}'), /Invalid full table/);
+    assert.throws(() => parseReply(header), /Invalid full table/);
+    assert.throws(() => parseReply(JSON.stringify({...identity, tableText: '{}'})), /Unexpected table/);
+  });
 
-test('image frames survive any split and never emit an unfinished frame', async () => {
-  const identity = {v:2, session:'a'.repeat(32), id:1, origin:'user', output:''};
-  const png = Buffer.from('\x89PNG\r\n\x1a\n\n\n{"v":2}\n', 'latin1');
-  const header = JSON.stringify({...identity, result:{count:0, error:null, render:{width:2, height:1}}, imageBytes:png.length});
-  const next = JSON.stringify({...identity, id:2, result:{count:0, error:null}});
-  const wire = Buffer.concat([Buffer.from(header + '\n'), png, Buffer.from(next + '\n' + header + '\n'), png.subarray(0, 3)]);
-  for (const step of [1, 7, wire.length]) {
-    const chunks = [];
-    for (let i = 0; i < wire.length; i += step) chunks.push(wire.subarray(i, i + step));
-    const got = [];
-    for await (const reply of readReplies(chunks)) got.push(reply);
-    assert.deepEqual(got.map(reply => reply.id), [1, 2]);
-    assert.deepEqual(Buffer.from(got[0].image), png);
-    assert.equal(got[0].image.constructor, Uint8Array, 'a Buffer would reach the webview as JSON');
-  }
-  assert.throws(() => parseReply(JSON.stringify({...identity, result:{count:0, error:null, render:{width:2, height:1}}})),
-    /Missing image frame/);
-  assert.throws(() => parseReply(JSON.stringify({...identity, result:{count:0, error:'x', render:{width:2, height:1}}, imageBytes:3})),
-    /Invalid image frame/);
-});
+  test('image frames survive any split and never emit an unfinished frame', async () => {
+    const identity = {v: 2, session: 'a'.repeat(32), id: 1, origin: 'user', output: ''};
+    const png = Buffer.from('\x89PNG\r\n\x1a\n\n\n{"v":2}\n', 'latin1');
+    const header = JSON.stringify({
+      ...identity,
+      result: {count: 0, error: null, render: {width: 2, height: 1}},
+      imageBytes: png.length
+    });
+    const next = JSON.stringify({...identity, id: 2, result: {count: 0, error: null}});
+    const wire = Buffer.concat([
+      Buffer.from(header + '\n'),
+      png,
+      Buffer.from(next + '\n' + header + '\n'),
+      png.subarray(0, 3)
+    ]);
+    for (const step of [1, 7, wire.length]) {
+      const chunks = [];
+      for (let i = 0; i < wire.length; i += step) chunks.push(wire.subarray(i, i + step));
+      const got = [];
+      for await (const reply of readReplies(chunks)) got.push(reply);
+      assert.deepEqual(
+        got.map(reply => reply.id),
+        [1, 2]
+      );
+      assert.deepEqual(Buffer.from(got[0].image), png);
+      assert.equal(got[0].image.constructor, Uint8Array, 'a Buffer would reach the webview as JSON');
+    }
+    assert.throws(
+      () => parseReply(JSON.stringify({...identity, result: {count: 0, error: null, render: {width: 2, height: 1}}})),
+      /Missing image frame/
+    );
+    assert.throws(
+      () =>
+        parseReply(
+          JSON.stringify({...identity, result: {count: 0, error: 'x', render: {width: 2, height: 1}}, imageBytes: 3})
+        ),
+      /Invalid image frame/
+    );
+  });
 
-test('malformed commands cannot execute a prefix or terminate the session', async t => {
-  const r = await start(t);
-  for (const invalid of [['foo',null], 'bad <- TRUE\u0000x', {owner:1,console:'bad <- TRUE\ud800'},
-    {owner:1,console:42}, {owner:1,console:'bad <- TRUE',wait:true}, 'bad <- TRUE\udc00',
-    {console:'bad <- TRUE'}, {owner:0,console:'bad <- TRUE'}]) {
-    r.send(invalid);
-    assert.ok((await r.read()).rejected);
-  }
-  r.send('cat(Sys.getpid(), exists("bad", .GlobalEnv, inherits=FALSE))');
-  assert.equal((await r.read()).output, r.pid + ' FALSE');
-});
+  test('malformed commands cannot execute a prefix or terminate the session', async t => {
+    const r = await start(t);
+    for (const invalid of [
+      ['foo', null],
+      'bad <- TRUE\u0000x',
+      {owner: 1, console: 'bad <- TRUE\ud800'},
+      {owner: 1, console: 42},
+      {owner: 1, console: 'bad <- TRUE', wait: true},
+      'bad <- TRUE\udc00',
+      {console: 'bad <- TRUE'},
+      {owner: 0, console: 'bad <- TRUE'}
+    ]) {
+      r.send(invalid);
+      assert.ok((await r.read()).rejected);
+    }
+    r.send('cat(Sys.getpid(), exists("bad", .GlobalEnv, inherits=FALSE))');
+    assert.equal((await r.read()).output, r.pid + ' FALSE');
+  });
 
-test('full reads refuse changing bindings before invoking them', async t => {
-  const r = await start(t);
-  r.send('reads <- 0L; makeActiveBinding("dynamic", function() {reads <<- reads + 1L; data.frame(id=reads)}, .GlobalEnv); View(dynamic)');
-  const before = (await r.read()).result.table.columns[0].cells[0];
-  r.send({table:{row:0,col:0,down:false,search:'',filters:[],full:true}}, 'agent');
-  const denied = (await r.read()).result;
-  assert.match(denied.error, /active binding/);
-  assert.ok(!denied.table);
-  r.send('cat(reads)');
-  assert.equal((await r.read()).output, before);
-});
+  test('full reads refuse changing bindings before invoking them', async t => {
+    const r = await start(t);
+    r.send(
+      'reads <- 0L; makeActiveBinding("dynamic", function() {reads <<- reads + 1L; data.frame(id=reads)}, .GlobalEnv); View(dynamic)'
+    );
+    const before = (await r.read()).result.table.columns[0].cells[0];
+    r.send({table: {row: 0, col: 0, down: false, search: '', filters: [], full: true}}, 'agent');
+    const denied = (await r.read()).result;
+    assert.match(denied.error, /active binding/);
+    assert.ok(!denied.table);
+    r.send('cat(reads)');
+    assert.equal((await r.read()).output, before);
+  });
 
-test('full reads reuse the displayed conversion until execution invalidates it', async t => {
-  const r = await start(t);
-  r.send(`calls <- 0L
+  test('full reads reuse the displayed conversion until execution invalidates it', async t => {
+    const r = await start(t);
+    r.send(`calls <- 0L
     as.data.frame.changing <- function(x, ...) {
       calls <<- calls + 1L
       data.frame(id=c(calls,0L))
@@ -144,612 +190,696 @@ test('full reads reuse the displayed conversion until execution invalidates it',
     registerS3method("as.data.frame", "changing", as.data.frame.changing, envir=asNamespace("base"))
     d <- structure(data.frame(id=0L),class=c("changing","data.frame"))
     View(d)`);
-  assert.deepEqual((await r.read()).result.table.columns[0].cells, ['1','0']);
-  const table = {row:0,col:0,down:false,sort:0,search:'',filters:[]};
-  r.send({table});
-  assert.deepEqual((await r.read()).result.table.columns[0].cells,['0','1']);
-  r.send({table:{...table,full:true}}, 'agent');
-  assert.deepEqual((await r.read()).result.table.columns[0].cells,['0','1']);
-  r.send('invisible(NULL)');
-  await r.read();
-  r.send({table:{...table,full:true}}, 'agent');
-  assert.match((await r.read()).result.error, /Refresh/);
-  r.send({table});
-  assert.deepEqual((await r.read()).result.table.columns[0].cells,['0','2']);
-});
+    assert.deepEqual((await r.read()).result.table.columns[0].cells, ['1', '0']);
+    const table = {row: 0, col: 0, down: false, sort: 0, search: '', filters: []};
+    r.send({table});
+    assert.deepEqual((await r.read()).result.table.columns[0].cells, ['0', '1']);
+    r.send({table: {...table, full: true}}, 'agent');
+    assert.deepEqual((await r.read()).result.table.columns[0].cells, ['0', '1']);
+    r.send('invisible(NULL)');
+    await r.read();
+    r.send({table: {...table, full: true}}, 'agent');
+    assert.match((await r.read()).result.error, /Refresh/);
+    r.send({table});
+    assert.deepEqual((await r.read()).result.table.columns[0].cells, ['0', '2']);
+  });
 
-test('user → agent → user retains the same live model and R PID', { timeout: 10000 }, async t => {
-  const r = await start(t);
-  r.send('df <- data.frame(x=1:4, y=c(3,5,4,8))\ncat(Sys.getpid())');
-  const first = await r.read();
-  assert.equal(first.output, String(r.pid));
-  assert.equal(first.result.objects[0].name, 'df');
-  if (first.result.objects[0].kind === 'data.frame') {
-    assert.equal(first.result.objects[0].rows, 4);
-    assert.equal(first.result.objects[0].cols, 2);
-    assert.equal(first.result.objects[0].preview, 'x, y');
-  }
-  r.send('model <- lm(y~x, df); results <- summary(model); plot(df); cat(Sys.getpid())', 'agent');
-  const fit = await r.read();
-  assert.equal(fit.result.error, null);
-  assert.equal(fit.origin, 'agent');
-  assert.deepEqual(fit.result.objects.map(x => x.name).sort(), ['df','model','results']);
-  assert.equal(fit.result.plot, 'p1');
-  const png = Buffer.from(fit.image);
-  assert.equal(png.toString('ascii', 1, 4), 'PNG');
-  assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [672,504]);
-  assert.equal(fit.output, String(r.pid));
-  r.send('confint(model); df$y[1] <- 42');
-  const reuse = await r.read();
-  assert.match(reuse.output, /Intercept/);
-  assert.equal(reuse.result.objects, undefined);
-  r.send('cat(df$y[1], Sys.getpid())', 'agent');
-  assert.equal((await r.read()).output, '42 ' + r.pid);
-});
+  test('user → agent → user retains the same live model and R PID', {timeout: 10000}, async t => {
+    const r = await start(t);
+    r.send('df <- data.frame(x=1:4, y=c(3,5,4,8))\ncat(Sys.getpid())');
+    const first = await r.read();
+    assert.equal(first.output, String(r.pid));
+    assert.equal(first.result.objects[0].name, 'df');
+    if (first.result.objects[0].kind === 'data.frame') {
+      assert.equal(first.result.objects[0].rows, 4);
+      assert.equal(first.result.objects[0].cols, 2);
+      assert.equal(first.result.objects[0].preview, 'x, y');
+    }
+    r.send('model <- lm(y~x, df); results <- summary(model); plot(df); cat(Sys.getpid())', 'agent');
+    const fit = await r.read();
+    assert.equal(fit.result.error, null);
+    assert.equal(fit.origin, 'agent');
+    assert.deepEqual(fit.result.objects.map(x => x.name).sort(), ['df', 'model', 'results']);
+    assert.equal(fit.result.plot, 'p1');
+    const png = Buffer.from(fit.image);
+    assert.equal(png.toString('ascii', 1, 4), 'PNG');
+    assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [672, 504]);
+    assert.equal(fit.output, String(r.pid));
+    r.send('confint(model); df$y[1] <- 42');
+    const reuse = await r.read();
+    assert.match(reuse.output, /Intercept/);
+    assert.equal(reuse.result.objects, undefined);
+    r.send('cat(df$y[1], Sys.getpid())', 'agent');
+    assert.equal((await r.read()).output, '42 ' + r.pid);
+  });
 
-test('plots stay in R memory and redraw or export at any size without files', async t => {
-  const r = await start(t);
-  const fs = require('node:fs/promises');
-  const dir = await fs.mkdtemp(path.join(require('node:os').tmpdir(), 'r4vs-export-'));
-  t.after(() => fs.rm(dir, {recursive:true, force:true}));
-  r.send('hist(rnorm(50), main = "Ærø")');
-  const drawn = await r.read();
-  assert.equal(drawn.result.plot, 'p1');
-  assert.deepEqual(drawn.result.render, {width:672, height:504});
-  r.send('pdf(NULL); mine <- dev.cur()');
-  assert.equal((await r.read()).result.plot, null, "the user's own device gets no Plots entry");
-  const size = png => [png.readUInt32BE(16), png.readUInt32BE(20)];
-  r.send({render:{plot:'p1', width:1300, height:700, scale:2}});
-  const pane = await r.read();
-  assert.deepEqual(size(Buffer.from(pane.image)), [1300, 700]);
-  r.send('cat(identical(dev.cur(), mine)); invisible(dev.off()); plot(2:1)');
-  const next = await r.read();
-  assert.equal(next.output, 'TRUE', "a render leaves the user's device selected");
-  assert.deepEqual(next.result.render, {width:1300, height:700}, 'new plots draw at the last pane size');
-  const file = path.join(dir, 'plot æ.png');
-  r.send({export:{plot:'p1', format:'png', width:1200, height:800, scale:1, path:file}}, 'agent');
-  const exported = await r.read();
-  assert.equal(exported.result.exported.bytes, (await fs.stat(file)).size);
-  assert.deepEqual(size(await fs.readFile(file)), [1200, 800]);
-  r.send({export:{plot:'p1', format:'svg', width:1200, height:800, scale:1, path:path.join(dir, 'p.svg')}});
-  assert.ifError((await r.read()).result.error);
-  assert.match(await fs.readFile(path.join(dir, 'p.svg'), 'utf8'), /width="900" height="600"/);
-  r.send({forget:{plot:'p1'}});
-  assert.ifError((await r.read()).result.error);
-  r.send({render:{plot:'p1', width:10, height:10, scale:1}});
-  assert.match((await r.read()).result.error, /no longer available/);
-  r.send('cat(dev.cur(), length(list.files(tempdir(), recursive = TRUE)))');
-  assert.equal((await r.read()).output, '1 0', 'no open devices or files remain');
-});
+  test('plots stay in R memory and redraw or export at any size without files', async t => {
+    const r = await start(t);
+    const fs = require('node:fs/promises');
+    const dir = await fs.mkdtemp(path.join(require('node:os').tmpdir(), 'r4vs-export-'));
+    t.after(() => fs.rm(dir, {recursive: true, force: true}));
+    r.send('hist(rnorm(50), main = "Ærø")');
+    const drawn = await r.read();
+    assert.equal(drawn.result.plot, 'p1');
+    assert.deepEqual(drawn.result.render, {width: 672, height: 504});
+    r.send('pdf(NULL); mine <- dev.cur()');
+    assert.equal((await r.read()).result.plot, null, "the user's own device gets no Plots entry");
+    const size = png => [png.readUInt32BE(16), png.readUInt32BE(20)];
+    r.send({render: {plot: 'p1', width: 1300, height: 700, scale: 2, pane: true}});
+    const pane = await r.read();
+    assert.deepEqual(size(Buffer.from(pane.image)), [1300, 700]);
+    r.send({render: {plot: 'p1', width: 4000, height: 3000, scale: 1, pane: false}});
+    assert.deepEqual(size(Buffer.from((await r.read()).image)), [4000, 3000]);
+    r.send('cat(identical(dev.cur(), mine)); invisible(dev.off()); plot(2:1)');
+    const next = await r.read();
+    assert.equal(next.output, 'TRUE', "a render leaves the user's device selected");
+    assert.deepEqual(next.result.render, {width: 1300, height: 700}, 'only a pane render sets the next plot size');
+    const file = path.join(dir, 'plot æ.png');
+    r.send({export: {plot: 'p1', format: 'png', width: 1200, height: 800, scale: 1, path: file}}, 'agent');
+    const exported = await r.read();
+    assert.equal(exported.result.exported.bytes, (await fs.stat(file)).size);
+    assert.deepEqual(size(await fs.readFile(file)), [1200, 800]);
+    r.send({export: {plot: 'p1', format: 'svg', width: 1200, height: 800, scale: 1, path: path.join(dir, 'p.svg')}});
+    assert.ifError((await r.read()).result.error);
+    assert.match(await fs.readFile(path.join(dir, 'p.svg'), 'utf8'), /width="900" height="600"/);
+    r.send({forget: {plot: 'p1'}});
+    assert.ifError((await r.read()).result.error);
+    r.send({render: {plot: 'p1', width: 10, height: 10, scale: 1}});
+    assert.match((await r.read()).result.error, /no longer available/);
+    r.send('cat(dev.cur(), length(list.files(tempdir(), recursive = TRUE)))');
+    assert.equal((await r.read()).output, '1 0', 'no open devices or files remain');
+  });
 
-test('a failed ggplot leaves the original data and Console usable', { timeout: 30000 }, async t => {
-  const r = await start(t);
-  r.send('d <- data.frame(d=1:5, l=LETTERS[1:5]); View(d); plot(mtcars$cyl, mtcars$hp); cat(requireNamespace("ggplot2", quietly=TRUE))');
-  const before = await r.read();
-  assert.ifError(before.result.error);
-  if (before.output === 'FALSE') return t.skip('ggplot2 unavailable');
-  r.send(`library(ggplot2)
+  test('a failed ggplot leaves the original data and Console usable', {timeout: 30000}, async t => {
+    const r = await start(t);
+    r.send(
+      'd <- data.frame(d=1:5, l=LETTERS[1:5]); View(d); plot(mtcars$cyl, mtcars$hp); cat(requireNamespace("ggplot2", quietly=TRUE))'
+    );
+    const before = await r.read();
+    assert.ifError(before.result.error);
+    if (before.output === 'FALSE') return t.skip('ggplot2 unavailable');
+    r.send(
+      `library(ggplot2)
     ggplot(mtcars, aes(factor(cyl), hp)) + geom_boxplot(outlier.shape=NA) +
-      geom_jitter(width=0.12) + labs(title="Hestekræfter") + theme_minimal()`, 'agent');
-  const plotted = await r.read();
-  assert.ifError(plotted.result.error);
-  assert.ok(plotted.result.plot);
-  r.send('ggplot(d, aes(d, missing_column)) + geom_point()', 'agent');
-  const failed = await r.read();
-  assert.match(failed.result.error, /missing_column/);
-  assert.ok(!failed.result.plot);
-  r.send({owner:1,console:'cat(Sys.getpid(), sum(d$d))'});
-  assert.equal((await r.read()).continuation, false);
-  assert.equal((await r.read()).output, r.pid + ' 15');
-});
+      geom_jitter(width=0.12) + labs(title="Hestekræfter") + theme_minimal()`,
+      'agent'
+    );
+    const plotted = await r.read();
+    assert.ifError(plotted.result.error);
+    assert.ok(plotted.result.plot);
+    r.send('ggplot(d, aes(d, missing_column)) + geom_point()', 'agent');
+    const failed = await r.read();
+    assert.match(failed.result.error, /missing_column/);
+    assert.ok(!failed.result.plot);
+    r.send({owner: 1, console: 'cat(Sys.getpid(), sum(d$d))'});
+    assert.equal((await r.read()).continuation, false);
+    assert.equal((await r.read()).output, r.pid + ' 15');
+  });
 
-test('a broken preview cannot replace the view, replay code or block a large plot', { timeout: 30000 }, async t => {
-  const r = await start(t);
-  r.send('n <- 0L; d <- data.frame(x=42); View(d)');
-  assert.ifError((await r.read()).result.error);
-  r.send(`n <- n + 1L; label <- rawToChar(as.raw(255)); Encoding(label) <- "bytes"
-    bad <- list(1); names(bad) <- label; View(data.frame(y=n), title=label); rm(label)`, 'agent');
-  const failed = await r.read();
-  assert.match(failed.result.error, /preview/);
-  assert.equal(failed.result.table, undefined);
-  assert.deepEqual(failed.result.objects, []);
-  assert.equal(failed.result.count, 3);
-  assert.equal((await viewer(r)({})).table.title, 'd');
-  r.send('stopifnot(n == 1L, length(bad) == 1L); rm(bad); n <- 0L');
-  const recovered = (await r.read()).result;
-  assert.ifError(recovered.error);
-  assert.deepEqual(recovered.objects.map(item => item.name).sort(), ['d', 'n']);
-  assert.equal(recovered.attached, undefined);
-  // High entropy keeps the PNG larger than the former frame limit after compression.
-  r.send(`set.seed(42); plot.new(); par(mar=c(0,0,0,0), usr=c(0,1,0,1))
+  test('a broken preview cannot replace the view, replay code or block a large plot', {timeout: 30000}, async t => {
+    const r = await start(t);
+    r.send('n <- 0L; d <- data.frame(x=42); View(d)');
+    assert.ifError((await r.read()).result.error);
+    r.send(
+      `n <- n + 1L; label <- rawToChar(as.raw(255)); Encoding(label) <- "bytes"
+    bad <- list(1); names(bad) <- label; View(data.frame(y=n), title=label); rm(label)`,
+      'agent'
+    );
+    const failed = await r.read();
+    assert.match(failed.result.error, /preview/);
+    assert.equal(failed.result.table, undefined);
+    assert.deepEqual(failed.result.objects, []);
+    assert.equal(failed.result.count, 3);
+    assert.equal((await viewer(r)({})).table.title, 'd');
+    r.send('stopifnot(n == 1L, length(bad) == 1L); rm(bad); n <- 0L');
+    const recovered = (await r.read()).result;
+    assert.ifError(recovered.error);
+    assert.deepEqual(recovered.objects.map(item => item.name).sort(), ['d', 'n']);
+    assert.equal(recovered.attached, undefined);
+    // High entropy keeps the PNG larger than the former frame limit after compression.
+    r.send(`set.seed(42); plot.new(); par(mar=c(0,0,0,0), usr=c(0,1,0,1))
     cols <- sprintf("#%06x", sample.int(16777215L,65536))
     rasterImage(matrix(sample(cols,1200*1000,TRUE),1000),0,0,1,1,interpolate=FALSE)`);
-  const plotted = await r.read();
-  assert.ifError(plotted.result.error);
-  r.send({render:{plot:plotted.result.plot, width:2400, height:2000, scale:1}});
-  const large = await r.read();
-  assert.ifError(large.result.error);
-  const png = Buffer.from(large.image);
-  assert.ok(png.length > 3 * 1024 * 1024);
-  assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [2400,2000]);
-  assert.equal(png.toString('ascii', png.length - 8, png.length - 4), 'IEND');
-  r.send({owner:1,console:'cat(Sys.getpid(), n, d$x)'});
-  assert.equal((await r.read()).continuation, false);
-  assert.equal((await r.read()).output, r.pid + ' 0 42');
-});
-
-test('Environment retains every binding beyond the former inventory limit', async t => {
-  const r = await start(t);
-  r.send('invisible(list2env(setNames(as.list(1:257), paste0("x", 1:257)), .GlobalEnv))');
-  const before = (await r.read()).result;
-  assert.equal(before.count, 257);
-  assert.equal(before.objects.length, 257);
-  r.send('rm(list=ls(.GlobalEnv, all.names=TRUE, sorted=FALSE)[257])', 'agent');
-  const after = (await r.read()).result;
-  assert.equal(after.count, 256);
-  assert.deepEqual(after.objects, before.objects.slice(0,256));
-});
-
-test('rejects foreign targets without mutation', { timeout: 10000 }, async t => {
-  const a = await start(t);
-  const b = await start(t);
-  a.send('leak <- TRUE', 'agent', b.session);
-  const refusal = await a.read();
-  assert.ok(refusal.rejected);
-  assert.equal(refusal.session, a.session);
-  a.send('x <- 1');
-  assert.deepEqual((await a.read()).result.objects.map(x => x.name), ['x']);
-  b.send('ls()');
-  assert.deepEqual((await b.read()).result.objects, []);
-});
-
-test('a missing native parser refuses the draft without executing or losing R', async t => {
-  const fs = require('node:fs/promises');
-  const dir = await fs.mkdtemp(path.join(require('node:os').tmpdir(), 'r4vs-parser-'));
-  const executable = path.join(dir, path.basename(binary));
-  try {
-    await fs.copyFile(binary, executable);
-    const r = await start(t, process.env, executable);
-    r.send({owner:1, console:'unexpected <- TRUE; sum('});
-    assert.match((await r.read()).rejected, /native library/);
-    r.send({owner:1, console:'cat(Sys.getpid(), exists("unexpected", .GlobalEnv, inherits=FALSE))'});
+    const plotted = await r.read();
+    assert.ifError(plotted.result.error);
+    r.send({render: {plot: plotted.result.plot, width: 2400, height: 2000, scale: 1}});
+    const large = await r.read();
+    assert.ifError(large.result.error);
+    const png = Buffer.from(large.image);
+    assert.ok(png.length > 3 * 1024 * 1024);
+    assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [2400, 2000]);
+    assert.equal(png.toString('ascii', png.length - 8, png.length - 4), 'IEND');
+    r.send({owner: 1, console: 'cat(Sys.getpid(), n, d$x)'});
     assert.equal((await r.read()).continuation, false);
-    assert.equal((await r.read()).output, r.pid + ' FALSE');
-  } finally {
-    t.after(() => fs.rm(dir, {recursive:true, force:true}));
-  }
-});
+    assert.equal((await r.read()).output, r.pid + ' 0 42');
+  });
 
-test('only the submitting Console can finish or cancel an incomplete expression', {timeout: 10000}, async t => {
-  const r = await start(t, {...process.env, LANGUAGE:'en'});
-  const owner = 17;
-  const prompt = async (console, continuation) => {
-    r.send({owner, console, continuation});
-    const reply = await r.read();
-    assert.equal(reply.continuation, true);
-    assert.equal(reply.output, undefined);
-    assert.equal(reply.result, undefined);
-    return reply.id;
-  };
-  const prefix = 'n <- n + 1L; værdi <- sum(';
-  // R can change its diagnostic language without changing the session.
-  r.send('n <- 0L; Sys.setenv(LANGUAGE="fr")');
-  assert.equal((await r.read()).result.error, null);
-  const first = await prompt(prefix);
-  const current = await prompt(prefix + '\n1,', first);
-  r.send({owner, cancel:current}, 'user', r.session, current);
-  assert.match((await r.read()).rejected, /sequence/);
-  r.send({owner, cancel:current, console:'n <- 99L', continuation:current});
-  assert.equal((await r.read()).rejected, 'Invalid query');
-  r.send({owner, console:'n <- 99L\u0000', continuation:current});
-  assert.match((await r.read()).rejected, /unsupported R string/);
-  for (const [command, origin] of [
-    ['n <- 100L', 'agent'], ['n <- 200L', 'user'], [{owner, console:'n <- 300L'}, 'user'],
-    [{owner, console:'n <- 400L', continuation:current}, 'agent'], [{owner, cancel:current}, 'agent'],
-    [{owner, console:'n <- 500L', continuation:first}, 'user'], [{owner, cancel:first}, 'user'],
-    [{owner:18, console:'n <- 600L', continuation:current}, 'user'], [{owner:18, cancel:current}, 'user']
-  ]) {
-    r.send(command, origin);
-    assert.match((await r.read()).rejected, /Console/);
-  }
-  r.send({owner, console:prefix + '\n1,\n2); cat(n, værdi, Sys.getpid())', continuation:current});
-  assert.equal((await r.read()).continuation, false);
-  assert.equal((await r.read()).output, '1 3 ' + r.pid);
-  const quoted = await prompt('n <- 600L; "ø');
-  r.send({owner, cancel:quoted});
-  assert.equal((await r.read()).cancelled, true);
-  r.send({owner, console:'n <- 700L', continuation:quoted});
-  assert.match((await r.read()).rejected, /Stale/);
-  for (const console of ['n <- )', 'n <- "\\q"', 'stop("unexpected end of input")']) {
-    r.send({owner, console});
+  test('Environment retains every binding beyond the former inventory limit', async t => {
+    const r = await start(t);
+    r.send('invisible(list2env(setNames(as.list(1:257), paste0("x", 1:257)), .GlobalEnv))');
+    const before = (await r.read()).result;
+    assert.equal(before.count, 257);
+    assert.equal(before.objects.length, 257);
+    r.send('rm(list=ls(.GlobalEnv, all.names=TRUE, sorted=FALSE)[257])', 'agent');
+    const after = (await r.read()).result;
+    assert.equal(after.count, 256);
+    assert.deepEqual(after.objects, before.objects.slice(0, 256));
+  });
+
+  test('rejects foreign targets without mutation', {timeout: 10000}, async t => {
+    const a = await start(t);
+    const b = await start(t);
+    a.send('leak <- TRUE', 'agent', b.session);
+    const refusal = await a.read();
+    assert.ok(refusal.rejected);
+    assert.equal(refusal.session, a.session);
+    a.send('x <- 1');
+    assert.deepEqual(
+      (await a.read()).result.objects.map(x => x.name),
+      ['x']
+    );
+    b.send('ls()');
+    assert.deepEqual((await b.read()).result.objects, []);
+  });
+
+  test('a missing native parser refuses the draft without executing or losing R', async t => {
+    const fs = require('node:fs/promises');
+    const dir = await fs.mkdtemp(path.join(require('node:os').tmpdir(), 'r4vs-parser-'));
+    const executable = path.join(dir, path.basename(binary));
+    try {
+      await fs.copyFile(binary, executable);
+      const r = await start(t, process.env, executable);
+      r.send({owner: 1, console: 'unexpected <- TRUE; sum('});
+      assert.match((await r.read()).rejected, /native library/);
+      r.send({owner: 1, console: 'cat(Sys.getpid(), exists("unexpected", .GlobalEnv, inherits=FALSE))'});
+      assert.equal((await r.read()).continuation, false);
+      assert.equal((await r.read()).output, r.pid + ' FALSE');
+    } finally {
+      t.after(() => fs.rm(dir, {recursive: true, force: true}));
+    }
+  });
+
+  test('only the submitting Console can finish or cancel an incomplete expression', {timeout: 10000}, async t => {
+    const r = await start(t, {...process.env, LANGUAGE: 'en'});
+    const owner = 17;
+    const prompt = async (console, continuation) => {
+      r.send({owner, console, continuation});
+      const reply = await r.read();
+      assert.equal(reply.continuation, true);
+      assert.equal(reply.output, undefined);
+      assert.equal(reply.result, undefined);
+      return reply.id;
+    };
+    const prefix = 'n <- n + 1L; værdi <- sum(';
+    // R can change its diagnostic language without changing the session.
+    r.send('n <- 0L; Sys.setenv(LANGUAGE="fr")');
+    assert.equal((await r.read()).result.error, null);
+    const first = await prompt(prefix);
+    const current = await prompt(prefix + '\n1,', first);
+    r.send({owner, cancel: current}, 'user', r.session, current);
+    assert.match((await r.read()).rejected, /sequence/);
+    r.send({owner, cancel: current, console: 'n <- 99L', continuation: current});
+    assert.equal((await r.read()).rejected, 'Invalid query');
+    r.send({owner, console: 'n <- 99L\u0000', continuation: current});
+    assert.match((await r.read()).rejected, /unsupported R string/);
+    for (const [command, origin] of [
+      ['n <- 100L', 'agent'],
+      ['n <- 200L', 'user'],
+      [{owner, console: 'n <- 300L'}, 'user'],
+      [{owner, console: 'n <- 400L', continuation: current}, 'agent'],
+      [{owner, cancel: current}, 'agent'],
+      [{owner, console: 'n <- 500L', continuation: first}, 'user'],
+      [{owner, cancel: first}, 'user'],
+      [{owner: 18, console: 'n <- 600L', continuation: current}, 'user'],
+      [{owner: 18, cancel: current}, 'user']
+    ]) {
+      r.send(command, origin);
+      assert.match((await r.read()).rejected, /Console/);
+    }
+    r.send({owner, console: prefix + '\n1,\n2); cat(n, værdi, Sys.getpid())', continuation: current});
     assert.equal((await r.read()).continuation, false);
+    assert.equal((await r.read()).output, '1 3 ' + r.pid);
+    const quoted = await prompt('n <- 600L; "ø');
+    r.send({owner, cancel: quoted});
+    assert.equal((await r.read()).cancelled, true);
+    r.send({owner, console: 'n <- 700L', continuation: quoted});
+    assert.match((await r.read()).rejected, /Stale/);
+    for (const console of ['n <- )', 'n <- "\\q"', 'stop("unexpected end of input")']) {
+      r.send({owner, console});
+      assert.equal((await r.read()).continuation, false);
+      assert.ok((await r.read()).result.error);
+    }
+    r.send('sum(', 'agent');
     assert.ok((await r.read()).result.error);
-  }
-  r.send('sum(', 'agent');
-  assert.ok((await r.read()).result.error);
-  r.send('cat(n, værdi, Sys.getpid())', 'agent');
-  assert.equal((await r.read()).output, '1 3 ' + r.pid);
-});
+    r.send('cat(n, værdi, Sys.getpid())', 'agent');
+    assert.equal((await r.read()).output, '1 3 ' + r.pid);
+  });
 
-test('passive names, errors, Unicode and complete large frames leave R usable', { timeout: 10000 }, async t => {
-  const r = await start(t);
-  r.send('makeActiveBinding("trap",function() stop("forced"),.GlobalEnv); delayedAssign("lazy",stop("forced")); stop("øvelse")');
-  const failure = await r.read();
-  assert.equal(failure.result.error, 'øvelse');
-  assert.deepEqual(failure.result.objects.map(x => x.name).sort(), ['lazy','trap']);
-  for (const name of ['lazy','trap']) {
-    r.send({object:{name, limit:4}});
-    assert.match((await r.read()).result.error, /cannot be inspected safely/);
-  }
-  r.send('cat(strrep("a", 1000000))');
-  assert.equal((await r.read()).output, 'a'.repeat(1000000));
-  r.send('cat("' + 'ø'.repeat(70000) + ' \\t\\n\\n")', 'agent');
-  assert.equal((await r.read()).output.replaceAll('\r\n','\n'), 'ø'.repeat(70000) + ' \t\n\n');
-  r.send('sink(tempfile())');
-  assert.equal((await r.read()).result.error, null);
-  r.send('sink()');
-  assert.equal((await r.read()).result.error, null);
-  r.send('cat("trailing\\r")');
-  assert.equal((await r.read()).output, 'trailing\r');
-  r.send('cat("rødgrød")');
-  assert.equal((await r.read()).output, 'rødgrød');
-});
+  test('passive names, errors, Unicode and complete large frames leave R usable', {timeout: 10000}, async t => {
+    const r = await start(t);
+    r.send(
+      'makeActiveBinding("trap",function() stop("forced"),.GlobalEnv); delayedAssign("lazy",stop("forced")); stop("øvelse")'
+    );
+    const failure = await r.read();
+    assert.equal(failure.result.error, 'øvelse');
+    assert.deepEqual(failure.result.objects.map(x => x.name).sort(), ['lazy', 'trap']);
+    for (const name of ['lazy', 'trap']) {
+      r.send({object: {name, limit: 4}});
+      assert.match((await r.read()).result.error, /cannot be inspected safely/);
+    }
+    r.send('cat(strrep("a", 1000000))');
+    assert.equal((await r.read()).output, 'a'.repeat(1000000));
+    r.send('cat("' + 'ø'.repeat(70000) + ' \\t\\n\\n")', 'agent');
+    assert.equal((await r.read()).output.replaceAll('\r\n', '\n'), 'ø'.repeat(70000) + ' \t\n\n');
+    r.send('sink(tempfile())');
+    assert.equal((await r.read()).result.error, null);
+    r.send('sink()');
+    assert.equal((await r.read()).result.error, null);
+    r.send('cat("trailing\\r")');
+    assert.equal((await r.read()).output, 'trailing\r');
+    r.send('cat("rødgrød")');
+    assert.equal((await r.read()).output, 'rødgrød');
+  });
 
-test('Environment expands bounded values without calling object methods', { timeout: 10000 }, async t => {
-  const r = await start(t, process.platform === 'win32'
-    ? {...process.env, LANG:'C.UTF-8', LC_ALL:'C.UTF-8', LC_CTYPE:'C.UTF-8'} : process.env);
-  r.send(`format.trap <- length.trap <- function(...) stop("dispatched")
+  test('Environment expands bounded values without calling object methods', {timeout: 10000}, async t => {
+    const r = await start(
+      t,
+      process.platform === 'win32'
+        ? {...process.env, LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8', LC_CTYPE: 'C.UTF-8'}
+        : process.env
+    );
+    r.send(`format.trap <- length.trap <- function(...) stop("dispatched")
     df <- data.frame(id=1:1000000, amount=rep(4.5, 1000000))
     x <- 1:1000000
     bad <- rawToChar(as.raw(255))
     Encoding(bad) <- "UTF-8"
     result <- list(names=c("Æble", NA_character_, "NA", "<b>", "last"), structure(1, class="trap"))
     names(result)[2] <- NA_character_`);
-  const snapshot = (await r.read()).result;
-  assert.equal(snapshot.error, null);
-  if (snapshot.objects.find(item => item.name === 'df').kind === 'object') return t.skip('rlang unavailable');
-  assert.equal(snapshot.objects.find(item => item.name === 'x').sample, '1, 2, 3, 4, …');
-  r.send({object:{name:'df',limit:1}}, 'agent');
-  const read = (await r.read()).result;
-  assert.equal(read.objects, undefined);
-  assert.deepEqual(read.detail, {total:2,fields:[{name:'id', kind:'integer', preview:'1, …'}]});
-  r.send({object:{name:'result',limit:24}});
-  const list = (await r.read()).result.detail;
-  assert.equal(list.fields[0].preview, '"Æble", NA, "NA", "<b>", …');
-  assert.deepEqual(list.fields[1], {name:'[[2]]', kind:'trap', preview:''});
-});
+    const snapshot = (await r.read()).result;
+    assert.equal(snapshot.error, null);
+    if (snapshot.objects.find(item => item.name === 'df').kind === 'object') return t.skip('rlang unavailable');
+    assert.equal(snapshot.objects.find(item => item.name === 'x').sample, '1, 2, 3, 4, …');
+    r.send({object: {name: 'df', limit: 1}}, 'agent');
+    const read = (await r.read()).result;
+    assert.equal(read.objects, undefined);
+    assert.deepEqual(read.detail, {total: 2, fields: [{name: 'id', kind: 'integer', preview: '1, …'}]});
+    r.send({object: {name: 'result', limit: 24}});
+    const list = (await r.read()).result.detail;
+    assert.equal(list.fields[0].preview, '"Æble", NA, "NA", "<b>", …');
+    assert.deepEqual(list.fields[1], {name: '[[2]]', kind: 'trap', preview: ''});
+  });
 
-test('workbench queries read packages and help without touching the workspace', { timeout: 60000 }, async t => {
-  const r = await start(t);
-  r.send('x <- 1');
-  assert.ok((await r.read()).result.attached.includes('stats'));
-  r.send({ packages: {} });
-  r.send({ help: { topic: 'lm', package: 'stats' } });
-  r.send({ wait:true });
-  const listed = await r.read();
-  const stats = listed.result.packages.find(p => p.name === 'stats');
-  assert.match(stats.version, /^\d/);
-  assert.equal(listed.result.objects, undefined);
-  assert.equal(listed.result.attached, undefined);
-  const page = (await r.read()).result.help;
-  assert.equal(page.package, 'stats');
-  assert.match(page.html, /Fitting Linear Models/);
-  assert.deepEqual(await r.read(), {v:2, session:r.session, id:4, turn:true});
-  r.send({ help: { topic: 'png', package: 'grDevices' } });
-  assert.match((await r.read()).result.help.html, /PNG/);
-  r.send({ help: { topic: '', package: 'stats' } });
-  assert.match((await r.read()).result.help.html, /stats\/help\/lm"/);
-  r.send({ help: { topic: 'no_such_topic_r4vs' } });
-  assert.equal((await r.read()).result.help.html, undefined);
-  r.send({ help: { topic: '', package: 'no_such_package_r4vs' } });
-  assert.ok((await r.read()).result.error);
-  r.send('?`[.data.frame`');
-  const typed = await r.read();
-  assert.equal(typed.output, '');
-  assert.equal(typed.result.objects, undefined, 'queries preserve the previous Environment snapshot');
-  assert.equal(typed.result.attached, undefined);
-  assert.equal(typed.result.help.package, 'base');
-  r.send('library(splines)');
-  assert.ok((await r.read()).result.attached.includes('splines'));
-  r.send('cat(x)');
-  assert.equal((await r.read()).output, '1');
-});
+  test('workbench queries read packages and help without touching the workspace', {timeout: 60000}, async t => {
+    const r = await start(t);
+    r.send('x <- 1');
+    assert.ok((await r.read()).result.attached.includes('stats'));
+    r.send({packages: {}});
+    r.send({help: {topic: 'lm', package: 'stats'}});
+    r.send({wait: true});
+    const listed = await r.read();
+    const stats = listed.result.packages.find(p => p.name === 'stats');
+    assert.match(stats.version, /^\d/);
+    assert.equal(listed.result.objects, undefined);
+    assert.equal(listed.result.attached, undefined);
+    const page = (await r.read()).result.help;
+    assert.equal(page.package, 'stats');
+    assert.match(page.html, /Fitting Linear Models/);
+    assert.deepEqual(await r.read(), {v: 2, session: r.session, id: 4, turn: true});
+    r.send({help: {topic: 'png', package: 'grDevices'}});
+    assert.match((await r.read()).result.help.html, /PNG/);
+    r.send({help: {topic: '', package: 'stats'}});
+    assert.match((await r.read()).result.help.html, /stats\/help\/lm"/);
+    r.send({help: {topic: 'no_such_topic_r4vs'}});
+    assert.equal((await r.read()).result.help.html, undefined);
+    r.send({help: {topic: '', package: 'no_such_package_r4vs'}});
+    assert.ok((await r.read()).result.error);
+    r.send('?`[.data.frame`');
+    const typed = await r.read();
+    assert.equal(typed.output, '');
+    assert.equal(typed.result.objects, undefined, 'queries preserve the previous Environment snapshot');
+    assert.equal(typed.result.attached, undefined);
+    assert.equal(typed.result.help.package, 'base');
+    r.send('library(splines)');
+    assert.ok((await r.read()).result.attached.includes('splines'));
+    r.send('cat(x)');
+    assert.equal((await r.read()).output, '1');
+  });
 
-// Asks for one window and one column's counts, as the workbench does.
-const viewer = r => async window => {
-  r.send({ table: { row: 0, col: 0, down: false, search: '', ...window,
-    filters: (window.filters ?? []).map(filter => ({ text: '', values: [], ...filter })) } });
-  return (await r.read()).result;
-};
+  // Asks for one window and one column's counts, as the workbench does.
+  const viewer = r => async window => {
+    r.send({
+      table: {
+        row: 0,
+        col: 0,
+        down: false,
+        search: '',
+        ...window,
+        filters: (window.filters ?? []).map(filter => ({text: '', values: [], ...filter}))
+      }
+    });
+    return (await r.read()).result;
+  };
 
-test('full summaries preserve long labels and all distinct values across viewport changes', async t => {
-  const r = await start(t);
-  r.send(`labels <- paste0(sprintf("%03d",1:130), strrep("ø",5000))
+  test('full summaries preserve long labels and all distinct values across viewport changes', async t => {
+    const r = await start(t);
+    r.send(`labels <- paste0(sprintf("%03d",1:130), strrep("ø",5000))
     d <- data.frame(x=c(NA,labels,labels[130]), f=factor(c(NA,labels,labels[130]), levels=rev(labels)))
     View(d)`);
-  assert.ifError((await r.read()).result.error);
-  for (const facet of [0,1]) {
-    const table = {row:0,col:0,down:false,search:'',filters:[],facet};
-    for (const full of [false,true,false]) {
-      r.send({table:{...table,full}}, full ? 'agent' : 'user');
-      const {result} = await r.read();
-      assert.ifError(result.error);
-      const summary = result.table.facet;
-      assert.deepEqual([summary.distinct,summary.missing], [130,1]);
-      const suffix = "ø".repeat(5000);
-      assert.deepEqual(summary.values, Array.from({length:full ? 130 : 100}, (_, i) =>
-        [String(i || 130).padStart(3, '0') + suffix, i ? 1 : 2]));
+    assert.ifError((await r.read()).result.error);
+    for (const facet of [0, 1]) {
+      const table = {row: 0, col: 0, down: false, search: '', filters: [], facet};
+      for (const full of [false, true, false]) {
+        r.send({table: {...table, full}}, full ? 'agent' : 'user');
+        const {result} = await r.read();
+        assert.ifError(result.error);
+        const summary = result.table.facet;
+        assert.deepEqual([summary.distinct, summary.missing], [130, 1]);
+        const suffix = 'ø'.repeat(5000);
+        assert.deepEqual(
+          summary.values,
+          Array.from({length: full ? 130 : 100}, (_, i) => [String(i || 130).padStart(3, '0') + suffix, i ? 1 : 2])
+        );
+      }
     }
-  }
-  const filters = [{col:0, name:'x', text:'130', values:[]}];
-  const query = {row:0,col:0,sort:1,down:false,search:'',filters,facet:0,full:true};
-  r.send({table:query}, 'agent');
-  const filtered = (await r.read()).result.table;
-  assert.equal(filtered.rows, 2);
-  assert.equal(filtered.facet.values.length, 130);
-  assert.ok(filtered.facet.values[0][0].startsWith('130'));
-  const name = 'forkert-"'.repeat(10000) + 'slut';
-  r.send({table:{...query,facet:null,filters:[{...filters[0],name}]}}, 'agent');
-  assert.equal((await r.read()).result.error, 'Column ' + name + ' changed. Clear its filter to continue.');
-  r.send('cat(Sys.getpid())');
-  assert.equal((await r.read()).output, String(r.pid));
-});
+    const filters = [{col: 0, name: 'x', text: '130', values: []}];
+    const query = {row: 0, col: 0, sort: 1, down: false, search: '', filters, facet: 0, full: true};
+    r.send({table: query}, 'agent');
+    const filtered = (await r.read()).result.table;
+    assert.equal(filtered.rows, 2);
+    assert.equal(filtered.facet.values.length, 130);
+    assert.ok(filtered.facet.values[0][0].startsWith('130'));
+    const name = 'forkert-"'.repeat(10000) + 'slut';
+    r.send({table: {...query, facet: null, filters: [{...filters[0], name}]}}, 'agent');
+    assert.equal((await r.read()).result.error, 'Column ' + name + ' changed. Clear its filter to continue.');
+    r.send('cat(Sys.getpid())');
+    assert.equal((await r.read()).output, String(r.pid));
+  });
 
-test('approved full reads preserve off-screen rows, columns, long text and active order', async t => {
-  const r = await start(t);
-  r.send('d <- as.data.frame(matrix(1:3100, nrow=100)); d$long <- strrep("å", 300); d <- rbind(d, d); View(d)');
-  const shown = (await r.read()).result.table;
-  assert.equal(shown.columns.length, 30);
-  const request = {row:0,col:0,sort:0,down:true,search:'',filters:[{col:0,name:'V1',min:10,text:'',values:[]}]};
-  r.send({table:request});
-  const visible = (await r.read()).result.table;
-  r.send({table:{...request,full:true}}, 'agent');
-  const reply = await r.read();
-  assert.ok(reply.tableText);
-  const full = reply.result.table;
-  assert.equal(full.full, true);
-  assert.equal(full.sort, 0);
-  assert.equal(full.down, true);
-  assert.equal(full.filters[0].min, 10);
-  assert.deepEqual(full.filters[0].values, []);
-  assert.ok(!('objects' in full || 'output' in full || 'session' in full));
-  assert.equal(full.columns.length, 32);
-  assert.deepEqual(full.names.slice(0,100), visible.names);
-  assert.equal(full.columns[0].cells.length, 182);
-  assert.equal(full.columns[0].cells.at(-1), '10');
-  assert.equal(full.columns[31].cells.at(-1), 'å'.repeat(300));
-  r.send({object:{name:'d'}},'agent');
-  const result = (await r.read()).result;
-  if (!result.error) {
-    assert.equal(result.detail.fields.length, 32);
-    assert.equal(result.detail.fields[31].preview, Array(200).fill('"' + 'å'.repeat(300) + '"').join(', '));
-  } else assert.match(result.error, /cannot be inspected safely/);
-});
+  test('approved full reads preserve off-screen rows, columns, long text and active order', async t => {
+    const r = await start(t);
+    r.send('d <- as.data.frame(matrix(1:3100, nrow=100)); d$long <- strrep("å", 300); d <- rbind(d, d); View(d)');
+    const shown = (await r.read()).result.table;
+    assert.equal(shown.columns.length, 30);
+    const request = {
+      row: 0,
+      col: 0,
+      sort: 0,
+      down: true,
+      search: '',
+      filters: [{col: 0, name: 'V1', min: 10, text: '', values: []}]
+    };
+    r.send({table: request});
+    const visible = (await r.read()).result.table;
+    r.send({table: {...request, full: true}}, 'agent');
+    const reply = await r.read();
+    assert.ok(reply.tableText);
+    const full = reply.result.table;
+    assert.equal(full.full, true);
+    assert.equal(full.sort, 0);
+    assert.equal(full.down, true);
+    assert.equal(full.filters[0].min, 10);
+    assert.deepEqual(full.filters[0].values, []);
+    assert.ok(!('objects' in full || 'output' in full || 'session' in full));
+    assert.equal(full.columns.length, 32);
+    assert.deepEqual(full.names.slice(0, 100), visible.names);
+    assert.equal(full.columns[0].cells.length, 182);
+    assert.equal(full.columns[0].cells.at(-1), '10');
+    assert.equal(full.columns[31].cells.at(-1), 'å'.repeat(300));
+    r.send({object: {name: 'd'}}, 'agent');
+    const result = (await r.read()).result;
+    if (!result.error) {
+      assert.equal(result.detail.fields.length, 32);
+      assert.equal(
+        result.detail.fields[31].preview,
+        Array(200)
+          .fill('"' + 'å'.repeat(300) + '"')
+          .join(', ')
+      );
+    } else assert.match(result.error, /cannot be inspected safely/);
+  });
 
-test('full reads preserve indexed columns, custom names and recovery before output', async t => {
-  const r = await start(t);
-  const table = viewer(r);
-  r.send(`d <- data.frame(key=c(2L,3L,1L), i=c(-7L,42L,NA_integer_),
+  test('full reads preserve indexed columns, custom names and recovery before output', async t => {
+    const r = await start(t);
+    const table = viewer(r);
+    r.send(`d <- data.frame(key=c(2L,3L,1L), i=c(-7L,42L,NA_integer_),
     x=c("rød", "hidden", NA), score=c(1.25, 2, NaN), row.names=c("to", "tre", "én"))
     names(d)[2] <- NA_character_
     View(d)`);
-  assert.ifError((await r.read()).result.error);
-  const request = {full:true, sort:0, filters:[{col:0,name:'key',max:2}]};
-  const sorted = await table(request);
-  assert.ifError(sorted.error);
-  assert.deepEqual(sorted.table.names, ['én','to']);
-  assert.equal(sorted.table.columns[1].name, null);
-  assert.deepEqual(sorted.table.columns.map(c => c.cells),
-    [['1','2'],[null,'-7'],[null,'rød'],['NaN','1.25']]);
-  const empty = await table({...request, search:'absent'});
-  assert.ifError(empty.error);
-  assert.deepEqual(empty.table.names, []);
-  assert.ok(empty.table.columns.every(c => c.cells.length === 0));
-  r.send('d <- structure(list(x=1:2), class="data.frame", row.names=c("a","b","c")); View(d)');
-  assert.ifError((await r.read()).result.error);
-  assert.match((await table({full:true})).error, /Incomplete display column/);
-  r.send('d$x <- 1:3; View(d); cat(Sys.getpid())');
-  assert.equal((await r.read()).output, String(r.pid));
-  assert.deepEqual((await table({full:true})).table.columns[0].cells, ['1','2','3']);
-});
+    assert.ifError((await r.read()).result.error);
+    const request = {full: true, sort: 0, filters: [{col: 0, name: 'key', max: 2}]};
+    const sorted = await table(request);
+    assert.ifError(sorted.error);
+    assert.deepEqual(sorted.table.names, ['én', 'to']);
+    assert.equal(sorted.table.columns[1].name, null);
+    assert.deepEqual(
+      sorted.table.columns.map(c => c.cells),
+      [
+        ['1', '2'],
+        [null, '-7'],
+        [null, 'rød'],
+        ['NaN', '1.25']
+      ]
+    );
+    const empty = await table({...request, search: 'absent'});
+    assert.ifError(empty.error);
+    assert.deepEqual(empty.table.names, []);
+    assert.ok(empty.table.columns.every(c => c.cells.length === 0));
+    r.send('d <- structure(list(x=1:2), class="data.frame", row.names=c("a","b","c")); View(d)');
+    assert.ifError((await r.read()).result.error);
+    assert.match((await table({full: true})).error, /Incomplete display column/);
+    r.send('d$x <- 1:3; View(d); cat(Sys.getpid())');
+    assert.equal((await r.read()).output, String(r.pid));
+    assert.deepEqual((await table({full: true})).table.columns[0].cells, ['1', '2', '3']);
+  });
 
-test('View reads bounded windows and never changes the data', { timeout: 60000 }, async t => {
-  const r = await start(t);
-  const table = viewer(r);
-  r.send(`big <- data.frame(id = 1:1e6, v = rev(seq_len(1e6)) / 2)
+  test('View reads bounded windows and never changes the data', {timeout: 60000}, async t => {
+    const r = await start(t);
+    const table = viewer(r);
+    r.send(`big <- data.frame(id = 1:1e6, v = rev(seq_len(1e6)) / 2)
     odd <- data.frame(n = c(1.5, NA, NaN, Inf), s = c("a", NA, "NA", "Ø"), f = factor(c("y","x",NA,"y")),
       d = as.Date("2026-01-02") + 0:3, row.names = c("r1","r2","r3","r4"))
     odd$l <- list(1:3, "b", NULL, mean); View(odd)`);
-  const opened = (await r.read()).result;
-  assert.equal(opened.error, null);
-  const { open, title, total, names, columns } = opened.table;
-  assert.deepEqual([open, title, total, names], [true, 'odd', 4, ['r1', 'r2', 'r3', 'r4']]);
-  assert.deepEqual(columns.map(c => c.kind), ['numeric', 'character', 'factor', 'Date', 'list']);
-  assert.deepEqual(columns[0].cells, ['1.5', null, 'NaN', 'Inf']);
-  assert.deepEqual(columns[1].cells, ['a', null, 'NA', 'Ø']);
-  assert.equal(columns[3].cells[0], '2026-01-02');
-  assert.equal(columns[4].cells[0], '<integer [3]>');
-  const searched = await table({ search: 'ø' });
-  assert.ifError(searched.error);
-  assert.deepEqual(searched.table.names, ['r4']);
-  const descending = await table({ sort: 0, down: true });
-  assert.ifError(descending.error);
-  assert.deepEqual(descending.table.names, ['r4', 'r1', 'r2', 'r3']);
-  r.send('names(odd)[1] <- strrep("æ", 10000); attr(odd, "row.names") <- c("r1","r2")');
-  assert.ifError((await r.read()).result.error);
-  assert.equal((await table({sort: 0})).error, 'R sent column ' + 'æ'.repeat(10000) + ' incomplete.');
-  r.send('names(odd)[1] <- "n"; attr(odd, "row.names") <- paste0("r", 1:4)');
-  assert.ifError((await r.read()).result.error);
-  assert.deepEqual((await table({sort: 0, down: true})).table.names, descending.table.names);
-  r.send('View(big); stop("aborted")');
-  assert.match((await r.read()).result.error, /aborted/);
-  assert.equal((await table({})).table.title, 'odd');
-  r.send('odd$n[1] <- 99');
-  await r.read();
-  assert.equal((await table({})).table.columns[0].cells[0], '99');
-  r.send('View(big)');
-  await r.read();
-  const last = (await table({ row: 999950, sort: 1 })).table;
-  assert.deepEqual([last.rows, last.names.length, last.names[49]], [1000000, 50, '1']);
-  r.send('View(subset(big, id < 3)); rm(big)');
-  assert.equal((await r.read()).result.table.total, 2);
-  r.send('View(odd); rm(odd)');
-  assert.match((await r.read()).result.error, /odd/);
-  r.send('search()[2]; ls()');
-  assert.match((await r.read()).output, /tools:r4vs[^]*character\(0\)/);
-});
+    const opened = (await r.read()).result;
+    assert.equal(opened.error, null);
+    const {open, title, total, names, columns} = opened.table;
+    assert.deepEqual([open, title, total, names], [true, 'odd', 4, ['r1', 'r2', 'r3', 'r4']]);
+    assert.deepEqual(
+      columns.map(c => c.kind),
+      ['numeric', 'character', 'factor', 'Date', 'list']
+    );
+    assert.deepEqual(columns[0].cells, ['1.5', null, 'NaN', 'Inf']);
+    assert.deepEqual(columns[1].cells, ['a', null, 'NA', 'Ø']);
+    assert.equal(columns[3].cells[0], '2026-01-02');
+    assert.equal(columns[4].cells[0], '<integer [3]>');
+    const searched = await table({search: 'ø'});
+    assert.ifError(searched.error);
+    assert.deepEqual(searched.table.names, ['r4']);
+    const descending = await table({sort: 0, down: true});
+    assert.ifError(descending.error);
+    assert.deepEqual(descending.table.names, ['r4', 'r1', 'r2', 'r3']);
+    r.send('names(odd)[1] <- strrep("æ", 10000); attr(odd, "row.names") <- c("r1","r2")');
+    assert.ifError((await r.read()).result.error);
+    assert.equal((await table({sort: 0})).error, 'R sent column ' + 'æ'.repeat(10000) + ' incomplete.');
+    r.send('names(odd)[1] <- "n"; attr(odd, "row.names") <- paste0("r", 1:4)');
+    assert.ifError((await r.read()).result.error);
+    assert.deepEqual((await table({sort: 0, down: true})).table.names, descending.table.names);
+    r.send('View(big); stop("aborted")');
+    assert.match((await r.read()).result.error, /aborted/);
+    assert.equal((await table({})).table.title, 'odd');
+    r.send('odd$n[1] <- 99');
+    await r.read();
+    assert.equal((await table({})).table.columns[0].cells[0], '99');
+    r.send('View(big)');
+    await r.read();
+    const last = (await table({row: 999950, sort: 1})).table;
+    assert.deepEqual([last.rows, last.names.length, last.names[49]], [1000000, 50, '1']);
+    r.send('View(subset(big, id < 3)); rm(big)');
+    assert.equal((await r.read()).result.table.total, 2);
+    r.send('View(odd); rm(odd)');
+    assert.match((await r.read()).result.error, /odd/);
+    r.send('search()[2]; ls()');
+    assert.match((await r.read()).output, /tools:r4vs[^]*character\(0\)/);
+  });
 
-test('viewer reads resident vectors without exporting or duplicating a column', {timeout:30000}, async t => {
-  const r = await start(t);
-  const table = viewer(r);
-  r.send(`set.seed(42)
+  test('viewer reads resident vectors without exporting or duplicating a column', {timeout: 30000}, async t => {
+    const r = await start(t);
+    const table = viewer(r);
+    r.send(`set.seed(42)
     d <- data.frame(x=runif(1e6), id=seq_len(1e6))
     d$x[1] <- 2
     View(d)
     trace("writeBin", where=baseenv(), tracer=quote(stop("unexpected column export")), print=FALSE)
     if (capabilities("profmem")) invisible(tracemem(d$x))`);
-  assert.ifError((await r.read()).result.error);
-  const request = {sort:0, down:true, filters:[{col:0,name:'x',min:1}]};
-  r.send({table:{row:0,col:0,search:'',...request,filters:[{...request.filters[0],text:'',values:[]}]}}, 'agent');
-  const read = await r.read();
-  assert.ifError(read.result.error);
-  assert.doesNotMatch(read.output, /tracemem/);
-  assert.deepEqual(read.result.table.names, ['1']);
-  r.send('d$x[1] <- 0; d$x[2] <- 3; invisible(gc()); cat(Sys.getpid())');
-  assert.ok((await r.read()).output.endsWith(String(r.pid)));
-  assert.deepEqual((await table(request)).table.names, ['2']);
-  r.send('untrace("writeBin", where=baseenv()); d <- d[0, ]');
-  assert.ifError((await r.read()).result.error);
-  assert.equal((await table(request)).table.rows, 0);
-  r.send(`d <- data.frame(x = rep(c("rød", NA_character_, "NA", "", 'a"\\x1eb'), 1000))
+    assert.ifError((await r.read()).result.error);
+    const request = {sort: 0, down: true, filters: [{col: 0, name: 'x', min: 1}]};
+    r.send(
+      {table: {row: 0, col: 0, search: '', ...request, filters: [{...request.filters[0], text: '', values: []}]}},
+      'agent'
+    );
+    const read = await r.read();
+    assert.ifError(read.result.error);
+    assert.doesNotMatch(read.output, /tracemem/);
+    assert.deepEqual(read.result.table.names, ['1']);
+    r.send('d$x[1] <- 0; d$x[2] <- 3; invisible(gc()); cat(Sys.getpid())');
+    assert.ok((await r.read()).output.endsWith(String(r.pid)));
+    assert.deepEqual((await table(request)).table.names, ['2']);
+    r.send('untrace("writeBin", where=baseenv()); d <- d[0, ]');
+    assert.ifError((await r.read()).result.error);
+    assert.equal((await table(request)).table.rows, 0);
+    r.send(`d <- data.frame(x = rep(c("rød", NA_character_, "NA", "", 'a"\\x1eb'), 1000))
     View(d)
     if (capabilities("profmem")) invisible(tracemem(d$x))`);
-  assert.ifError((await r.read()).result.error);
-  r.send({table:{row:0,col:0,full:true,down:false,search:'',filters:[]}}, 'agent');
-  const full = await r.read();
-  assert.ifError(full.result.error);
-  assert.doesNotMatch(full.output, /tracemem/);
-  assert.deepEqual(full.result.table.columns[0].cells, Array(1000).fill(['rød',null,'NA','','a"\x1eb']).flat());
-});
+    assert.ifError((await r.read()).result.error);
+    r.send({table: {row: 0, col: 0, full: true, down: false, search: '', filters: []}}, 'agent');
+    const full = await r.read();
+    assert.ifError(full.result.error);
+    assert.doesNotMatch(full.output, /tracemem/);
+    assert.deepEqual(full.result.table.columns[0].cells, Array(1000).fill(['rød', null, 'NA', '', 'a"\x1eb']).flat());
+  });
 
-test('byte-marked labels retain UTF-8 and invalid bytes remain visible', async t => {
-  const r = await start(t);
-  r.send(`x <- c(rawToChar(as.raw(c(0xc3,0xb8))), rawToChar(as.raw(255)), NA)
+  test('byte-marked labels retain UTF-8 and invalid bytes remain visible', async t => {
+    const r = await start(t);
+    r.send(`x <- c(rawToChar(as.raw(c(0xc3,0xb8))), rawToChar(as.raw(255)), NA)
     Encoding(x) <- "bytes"
     d <- data.frame(valid=x[c(1,1,3)], mixed=x)
     View(d)`);
-  assert.ifError((await r.read()).result.error);
-  const read = await viewer(r)({facet:0,full:true});
-  assert.ifError(read.error);
-  assert.deepEqual(read.table.columns[1].cells, ['ø','<ff>',null]);
-  assert.deepEqual(read.table.facet.values, [['ø',2]]);
-  assert.match((await viewer(r)({facet:1,full:true})).error, /utf-8/i);
-  r.send('cat(Sys.getpid())');
-  assert.equal((await r.read()).output, String(r.pid));
-});
+    assert.ifError((await r.read()).result.error);
+    const read = await viewer(r)({facet: 0, full: true});
+    assert.ifError(read.error);
+    assert.deepEqual(read.table.columns[1].cells, ['ø', '<ff>', null]);
+    assert.deepEqual(read.table.facet.values, [['ø', 2]]);
+    assert.match((await viewer(r)({facet: 1, full: true})).error, /utf-8/i);
+    r.send('cat(Sys.getpid())');
+    assert.equal((await r.read()).output, String(r.pid));
+  });
 
-test('deferred columns, integer NA and histogram boundaries retain R semantics', async t => {
-  const r = await start(t);
-  const table = viewer(r);
-  r.send('d <- data.frame(i=c(NA_integer_,2L,1L), s=as.character(1:3), x=c(0.1234567890123456,1,2)); View(d)');
-  assert.ifError((await r.read()).result.error);
-  assert.equal((await table({search:'nan'})).table.rows, 0);
-  assert.deepEqual((await table({sort:1,down:true})).table.names, ['3','2','1']);
-  const {min,max} = (await table({facet:2})).table.facet.bins[0];
-  assert.equal(min, 0.1234567890123456);
-  assert.deepEqual((await table({filters:[{col:2,name:'x',min,max}]})).table.names, ['1']);
-  r.send('d <- d[,FALSE,drop=FALSE]');
-  assert.ifError((await r.read()).result.error);
-  assert.equal((await table({search:'x'})).table.rows, 0);
-});
+  test('deferred columns, integer NA and histogram boundaries retain R semantics', async t => {
+    const r = await start(t);
+    const table = viewer(r);
+    r.send('d <- data.frame(i=c(NA_integer_,2L,1L), s=as.character(1:3), x=c(0.1234567890123456,1,2)); View(d)');
+    assert.ifError((await r.read()).result.error);
+    assert.equal((await table({search: 'nan'})).table.rows, 0);
+    assert.deepEqual((await table({sort: 1, down: true})).table.names, ['3', '2', '1']);
+    const {min, max} = (await table({facet: 2})).table.facet.bins[0];
+    assert.equal(min, 0.1234567890123456);
+    assert.deepEqual((await table({filters: [{col: 2, name: 'x', min, max}]})).table.names, ['1']);
+    r.send('d <- d[,FALSE,drop=FALSE]');
+    assert.ifError((await r.read()).result.error);
+    assert.equal((await table({search: 'x'})).table.rows, 0);
+  });
 
-test('an explicit NA factor level keeps its rank apart from missing codes', async t => {
-  const r = await start(t);
-  const table = viewer(r);
-  r.send(`d <- data.frame(f=structure(c(NA_integer_,2L,1L,3L), levels=c("a",NA,"z"), class="factor"))
+  test('an explicit NA factor level keeps its rank apart from missing codes', async t => {
+    const r = await start(t);
+    const table = viewer(r);
+    r.send(`d <- data.frame(f=structure(c(NA_integer_,2L,1L,3L), levels=c("a",NA,"z"), class="factor"))
     View(d); cat(order(d$f, decreasing=TRUE))`);
-  const opened = await r.read();
-  assert.deepEqual(opened.result.table.columns[0].cells, [null,null,'a','z']);
-  const sorted = (await table({sort:0,down:true,facet:0})).table;
-  assert.deepEqual(sorted.names, opened.output.split(' '));
-  assert.equal(sorted.facet.missing, 2);
-  assert.deepEqual((await table({filters:[{col:0,name:'f',missing:true}]})).table.names, ['1','2']);
-});
+    const opened = await r.read();
+    assert.deepEqual(opened.result.table.columns[0].cells, [null, null, 'a', 'z']);
+    const sorted = (await table({sort: 0, down: true, facet: 0})).table;
+    assert.deepEqual(sorted.names, opened.output.split(' '));
+    assert.equal(sorted.facet.missing, 2);
+    assert.deepEqual((await table({filters: [{col: 0, name: 'f', missing: true}]})).table.names, ['1', '2']);
+  });
 
-test('filters, order and counts in the viewer agree with R', { timeout: 60000 }, async t => {
-  const r = await start(t);
-  const table = viewer(r);
-  const names = async window => (await table(window)).table.names.map(Number);
-  // R is the reference for every expected result.
-  const expected = async code => {
-    r.send(`cat(${code})`);
-    return (await r.read()).output.split(' ').filter(Boolean).map(Number);
-  };
-  r.send(`set.seed(4); n <- 60
+  test('filters, order and counts in the viewer agree with R', {timeout: 60000}, async t => {
+    const r = await start(t);
+    const table = viewer(r);
+    const names = async window => (await table(window)).table.names.map(Number);
+    // R is the reference for every expected result.
+    const expected = async code => {
+      r.send(`cat(${code})`);
+      return (await r.read()).output.split(' ').filter(Boolean).map(Number);
+    };
+    r.send(`set.seed(4); n <- 60
     d <- data.frame(num = c(round(rnorm(n - 3), 1), NA, NaN, Inf),
       word = sample(c("Åse","åse","aase","Aase","Ærø","Øl","øl","Zebra","zebra","Abe","abe","é","ez","", NA), n, TRUE),
       level = factor(sample(c("low","mid","high",NA), n, TRUE), c("low","mid","high")),
       day = as.Date("2026-03-28") + sample(0:5, n, TRUE),
       time = as.POSIXct("2026-03-28 23:30", tz = "Europe/Copenhagen") + 1800 * (n:1))
     View(d)`);
-  const { columns } = (await r.read()).result.table;
-  assert.deepEqual(columns.map(c => c.shape), ['number', 'text', 'text', 'date', 'time']);
+    const {columns} = (await r.read()).result.table;
+    assert.deepEqual(
+      columns.map(c => c.shape),
+      ['number', 'text', 'text', 'date', 'time']
+    );
 
-  for (const [col, name] of ['num', 'word', 'level', 'day', 'time'].entries()) {
-    for (const down of [false, true]) {
-      const order = await expected(`order(d$${name}, decreasing = ${down ? 'TRUE' : 'FALSE'})`);
-      assert.deepEqual(await names({ sort: col, down }), order, `${name} ${down}`);
+    for (const [col, name] of ['num', 'word', 'level', 'day', 'time'].entries()) {
+      for (const down of [false, true]) {
+        const order = await expected(`order(d$${name}, decreasing = ${down ? 'TRUE' : 'FALSE'})`);
+        assert.deepEqual(await names({sort: col, down}), order, `${name} ${down}`);
+      }
     }
-  }
-  const both = [{ col: 0, name: 'num', min: -0.5, max: 1 }, { col: 2, name: 'level', values: ['low', 'high'] }];
-  const full = await expected('order(d$num)');
-  const filtered = await expected('{k <- which(d$num >= -0.5 & d$num <= 1 & d$level %in% c("low","high")); k[order(d$num[k])]}');
-  assert.deepEqual(await names({ sort: 0 }), full);
-  assert.deepEqual(await names({ filters: both, sort: 0 }), filtered);
-  const restored = (await table({ sort: 0, facet: 2 })).table;
-  assert.deepEqual(restored.names.map(Number), full);
-  assert.equal(restored.facet.values.reduce((n, [, count]) => n + count, restored.facet.missing), full.length);
-  assert.deepEqual(await names({ filters: [{ col: 1, name: 'word', text: 'ØL' }] }),
-    await expected('which(tolower(d$word) == "øl")'));
-  assert.deepEqual(await names({ filters: [{ col: 0, name: 'num', missing: true }] }), await expected('which(is.na(d$num))'));
-  assert.deepEqual(await names({ filters: [{ col: 2, name: 'level', missing: false }] }),
-    await expected('which(!is.na(d$level))'));
-  // 02:00 to 03:00 does not exist on this clock. The filter uses the times that are shown.
-  const clock = text => Date.parse(text + 'Z') / 1000;
-  const night = { col: 4, name: 'time', min: clock('2026-03-29T01:30'), max: clock('2026-03-29T03:30') };
-  assert.deepEqual(await names({ filters: [night] }),
-    await expected('which(format(d$time, "%d %H:%M") >= "29 01:30" & format(d$time, "%d %H:%M") <= "29 03:30")'));
+    const both = [
+      {col: 0, name: 'num', min: -0.5, max: 1},
+      {col: 2, name: 'level', values: ['low', 'high']}
+    ];
+    const full = await expected('order(d$num)');
+    const filtered = await expected(
+      '{k <- which(d$num >= -0.5 & d$num <= 1 & d$level %in% c("low","high")); k[order(d$num[k])]}'
+    );
+    assert.deepEqual(await names({sort: 0}), full);
+    assert.deepEqual(await names({filters: both, sort: 0}), filtered);
+    const restored = (await table({sort: 0, facet: 2})).table;
+    assert.deepEqual(restored.names.map(Number), full);
+    assert.equal(
+      restored.facet.values.reduce((n, [, count]) => n + count, restored.facet.missing),
+      full.length
+    );
+    assert.deepEqual(
+      await names({filters: [{col: 1, name: 'word', text: 'ØL'}]}),
+      await expected('which(tolower(d$word) == "øl")')
+    );
+    assert.deepEqual(
+      await names({filters: [{col: 0, name: 'num', missing: true}]}),
+      await expected('which(is.na(d$num))')
+    );
+    assert.deepEqual(
+      await names({filters: [{col: 2, name: 'level', missing: false}]}),
+      await expected('which(!is.na(d$level))')
+    );
+    // 02:00 to 03:00 does not exist on this clock. The filter uses the times that are shown.
+    const clock = text => Date.parse(text + 'Z') / 1000;
+    const night = {col: 4, name: 'time', min: clock('2026-03-29T01:30'), max: clock('2026-03-29T03:30')};
+    assert.deepEqual(
+      await names({filters: [night]}),
+      await expected('which(format(d$time, "%d %H:%M") >= "29 01:30" & format(d$time, "%d %H:%M") <= "29 03:30")')
+    );
 
-  const { facet, rows, total } = (await table({ filters: both, facet: 2 })).table;
-  const [passing] = await expected('sum(d$num >= -0.5 & d$num <= 1, na.rm = TRUE)');
-  assert.equal(facet.values.reduce((n, [, count]) => n + count, facet.missing), passing);
-  assert.ok(facet.values.some(([value]) => value === 'mid'), 'A column lists values its own filter hides');
-  assert.ok(total === 60 && rows < 60);
-  const { bins, missing } = (await table({ facet: 0 })).table.facet;
-  assert.ok(bins.some(bin => !bin.count));
-  assert.ok(bins.every(bin => Number.isFinite(bin.min) && Number.isFinite(bin.max)));
-  assert.deepEqual([missing, bins.reduce((n, bin) => n + bin.count, 0)], [2, 57]);
-  const bin = bins.find(bin => bin.count > 1);
-  const inside = [{ col: 0, name: 'num', min: bin.min, max: bin.max }];
-  assert.equal((await table({ filters: inside })).table.rows, bin.count);
+    const {facet, rows, total} = (await table({filters: both, facet: 2})).table;
+    const [passing] = await expected('sum(d$num >= -0.5 & d$num <= 1, na.rm = TRUE)');
+    assert.equal(
+      facet.values.reduce((n, [, count]) => n + count, facet.missing),
+      passing
+    );
+    assert.ok(
+      facet.values.some(([value]) => value === 'mid'),
+      'A column lists values its own filter hides'
+    );
+    assert.ok(total === 60 && rows < 60);
+    const {bins, missing} = (await table({facet: 0})).table.facet;
+    assert.ok(bins.some(bin => !bin.count));
+    assert.ok(bins.every(bin => Number.isFinite(bin.min) && Number.isFinite(bin.max)));
+    assert.deepEqual([missing, bins.reduce((n, bin) => n + bin.count, 0)], [2, 57]);
+    const bin = bins.find(bin => bin.count > 1);
+    const inside = [{col: 0, name: 'num', min: bin.min, max: bin.max}];
+    assert.equal((await table({filters: inside})).table.rows, bin.count);
 
-  r.send('names(d)[1] <- "other"');
-  await r.read();
-  assert.match((await table({ filters: both })).error, /Column num changed/);
-  assert.match((await table({ sort: 9 })).error, /Column 10 no longer exists/);
-  r.send({ table: { row: -1 } });
-  assert.equal((await r.read()).rejected, 'Invalid query');
-  r.send('nrow(d)');
-  assert.match((await r.read()).output, /^\[1\] 60\r?\n$/);
-  if (process.platform === 'win32') {
-    for (const locale of ['English_United States.utf8', 'Danish_Denmark.utf8', 'German_Germany.utf8']) {
-      r.send(`stopifnot(nzchar(Sys.setlocale("LC_COLLATE", "${locale}"))); cat(order(d$word))`);
-      const reference = await r.read();
-      assert.equal(reference.result.error, null);
-      assert.equal((await table({facet:1})).table.rows, 60);
-      assert.deepEqual(await names({sort:1}), reference.output.split(' ').map(Number), locale);
+    r.send('names(d)[1] <- "other"');
+    await r.read();
+    assert.match((await table({filters: both})).error, /Column num changed/);
+    assert.match((await table({sort: 9})).error, /Column 10 no longer exists/);
+    r.send({table: {row: -1}});
+    assert.equal((await r.read()).rejected, 'Invalid query');
+    r.send('nrow(d)');
+    assert.match((await r.read()).output, /^\[1\] 60\r?\n$/);
+    if (process.platform === 'win32') {
+      for (const locale of ['English_United States.utf8', 'Danish_Denmark.utf8', 'German_Germany.utf8']) {
+        r.send(`stopifnot(nzchar(Sys.setlocale("LC_COLLATE", "${locale}"))); cat(order(d$word))`);
+        const reference = await r.read();
+        assert.equal(reference.result.error, null);
+        assert.equal((await table({facet: 1})).table.rows, 60);
+        assert.deepEqual(await names({sort: 1}), reference.output.split(' ').map(Number), locale);
+      }
     }
-  }
-});
-
+  });
 });

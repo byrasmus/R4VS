@@ -311,7 +311,8 @@ extern int r4vs_image(const char *, const char *, const unsigned char *, unsigne
 // Rust reads this rooted storage in place while the call runs.
 static SEXP image(SEXP marker, SEXP header, SEXP raster, SEXP width, SEXP height) {
     int w = number(width), h = number(height);
-    if (TYPEOF(raster) != INTSXP || ALTREP(raster) || w < 1 || h < 1 ||
+    // The size check comes first so w * h cannot overflow on 32-bit R.
+    if (TYPEOF(raster) != INTSXP || ALTREP(raster) || w < 1 || h < 1 || h > R_XLEN_T_MAX / w ||
         Rf_xlength(raster) != (R_xlen_t)w * h) Rf_error("Invalid plot raster");
     SEXP status = PROTECT(Rf_allocVector(INTSXP, 1));
     int *code = INTEGER(status);

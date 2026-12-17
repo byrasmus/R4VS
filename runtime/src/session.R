@@ -59,7 +59,7 @@ function(input) {
     size <- list(width = pixels(request$width), height = pixels(request$height), scale = scaling(request$scale))
     raster <- replay(function() capture_device(size$width, size$height, size$scale), plot,
                      function(capture) capture(native = TRUE))
-    screen <<- size
+    if (isTRUE(request$pane)) screen <<- size
     list(raster = raster, width = size$width, height = size$height)
   }
   export_plot <- function(request) {
@@ -73,6 +73,7 @@ function(input) {
     inches <- c(width, height) / res
     format <- request$format
     if (format %in% c("png", "jpeg", "tiff")) agg(paste("export", toupper(format)))
+    if (identical(format, "svg") && !capabilities("cairo")) stop("SVG export needs an R build with cairo support.")
     replay(function() switch(format,
       png = ragg::agg_png(path, width, height, units = "px", res = res, background = "white"),
       jpeg = ragg::agg_jpeg(path, width, height, units = "px", res = res, quality = 95),
@@ -438,7 +439,8 @@ function(input) {
     # Finish any R callbacks before the native writer borrows the display vectors.
     body <- tryCatch({
       image <- NULL
-      if (!is.null(owned) && identical(owned, grDevices::dev.cur())) {
+      # Close the capture device even if recording fails, so later plots open a new one.
+      if (!is.null(owned) && identical(owned, grDevices::dev.cur())) tryCatch({
         drawing <- grDevices::recordPlot()
         # An opened device with an empty display list shows nothing.
         if (is.null(failure) && length(drawing[[1L]])) {
@@ -447,8 +449,7 @@ function(input) {
           image <- paste0("p", plot_count)
           recordings[[image]] <<- drawing
         }
-        grDevices::dev.off()
-      }
+      }, finally = grDevices::dev.off(owned))
       if (is.character(command)) {
         current <- inventory(objects)
         attached <- I(.packages())

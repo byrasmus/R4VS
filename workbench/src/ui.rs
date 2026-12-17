@@ -1389,13 +1389,22 @@ fn export_size() -> Option<(u32, u32)> {
 }
 
 // R renders the preview at exactly the exported size. The browser only scales it down.
+// The preview keeps the export's layout in inches but draws only as many pixels
+// as its box shows, so typing a large size never makes R allocate that raster.
 fn preview_export() {
-    if let Some((width, height)) = export_size() {
+    let Some((width, height)) = export_size() else {
+        return;
+    };
+    let ratio = web_sys::window().unwrap().device_pixel_ratio();
+    let preview = el("plot-preview");
+    let fit = (f64::from(preview.client_width()) * ratio / f64::from(width))
+        .min(f64::from(preview.client_height()) * ratio / f64::from(height));
+    if fit > 0.0 {
         send(Action::PlotSize {
             view: "preview",
-            width,
-            height,
-            scale: 1.0,
+            width: (f64::from(width) * fit).round().max(1.0) as u32,
+            height: (f64::from(height) * fit).round().max(1.0) as u32,
+            scale: fit,
             closed: false,
         });
     }

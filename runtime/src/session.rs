@@ -60,12 +60,15 @@ enum Query {
         topic: String,
         package: Option<String>,
     },
-    // Replay a recorded plot in R memory at the requested pixel size.
+    // Replay a recorded plot in R memory at the requested pixel size. Only the
+    // pane's size becomes the size of the next new plot.
     Render {
         plot: String,
         width: u32,
         height: u32,
         scale: f64,
+        #[serde(default)]
+        pane: bool,
     },
     // Write a recorded plot directly to a user-selected file.
     Export {

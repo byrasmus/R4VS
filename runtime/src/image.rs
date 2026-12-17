@@ -19,22 +19,25 @@ fn encode(rgba: &[u8], width: u32, height: u32, out: &mut Vec<u8>) -> io::Result
     writer.finish().map_err(io::Error::other)
 }
 
-// The frame announces the PNG length before the JSON body. The supervisor reads
-// exactly that many bytes after the line and never parses the image.
-fn send(out: &mut impl Write, marker: &str, header: &str, png: &[u8]) -> io::Result<()> {
-    let rest = header
+// The JSON object members after its opening brace, if the header fits on one line.
+fn members(header: &str) -> Option<&str> {
+    header
         .strip_prefix('{')
         .filter(|rest| rest.ends_with('}') && !rest.contains(['\n', '\r']))
-        .ok_or(io::ErrorKind::InvalidData)?;
+}
+
+// The frame announces the PNG length before the JSON body. The supervisor reads
+// exactly that many bytes after the line and never parses the image.
+fn send(out: &mut impl Write, marker: &str, rest: &str, png: &[u8]) -> io::Result<()> {
     write!(out, "\n{marker}{{\"image\":{},{rest}\n", png.len())?;
     out.write_all(png)?;
     out.flush()
 }
 
-fn deliver(out: impl Write, marker: &str, header: &str, png: &[u8]) -> i32 {
+fn deliver(out: impl Write, marker: &str, rest: &str, png: &[u8]) -> i32 {
     // Once output starts only a complete frame keeps the channel usable.
     let mut pipe = BufWriter::new(out);
-    let result = send(&mut pipe, marker, header, png);
+    let result = send(&mut pipe, marker, rest, png);
     let _ = pipe.into_parts();
     if result.is_ok() { 1 } else { -1 }
 }
@@ -51,7 +54,7 @@ unsafe extern "C" fn r4vs_image(
 ) -> i32 {
     let prepared = std::panic::catch_unwind(|| {
         let marker = unsafe { CStr::from_ptr(marker) }.to_str().ok()?;
-        let header = unsafe { CStr::from_ptr(header) }.to_str().ok()?;
+        let rest = members(unsafe { CStr::from_ptr(header) }.to_str().ok()?)?;
         if marker.len() != 32 || !marker.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
@@ -59,15 +62,15 @@ unsafe extern "C" fn r4vs_image(
             .checked_mul(height as usize)?
             .checked_mul(4)?;
         let rgba = unsafe { slice::from_raw_parts(pixels, size) };
-        // Encode before the first byte is written so a failure leaves no partial frame.
+        // Validate and encode before the first byte is written so a failure leaves no partial frame.
         let mut png = Vec::new();
         encode(rgba, width, height, &mut png).ok()?;
-        Some((marker, header, png))
+        Some((marker, rest, png))
     });
-    let Ok(Some((marker, header, png))) = prepared else {
+    let Ok(Some((marker, rest, png))) = prepared else {
         return 0;
     };
-    deliver(io::stdout().lock(), marker, header, &png)
+    deliver(io::stdout().lock(), marker, rest, &png)
 }
 
 #[test]
@@ -80,7 +83,8 @@ fn frame_holds_the_announced_png_and_fails_closed_on_a_short_pipe() {
     let mut png = Vec::new();
     encode(rgba, 2, 1, &mut png).unwrap();
     let mut frame = Vec::new();
-    send(&mut frame, "abc", r#"{"count":0,"error":null}"#, &png).unwrap();
+    let rest = members(r#"{"count":0,"error":null}"#).unwrap();
+    send(&mut frame, "abc", rest, &png).unwrap();
     let line = frame.iter().skip(1).position(|&b| b == b'\n').unwrap() + 2;
     assert_eq!(
         std::str::from_utf8(&frame[..line]).unwrap(),
@@ -95,6 +99,19 @@ fn frame_holds_the_announced_png_and_fails_closed_on_a_short_pipe() {
         .unwrap();
     assert_eq!(decoded.info().width, 2);
     let mut short = [0; 8];
-    assert_eq!(deliver(&mut short[..], "abc", r#"{"count":0}"#, &png), -1);
-    assert!(send(&mut Vec::new(), "abc", "{\"a\":1}\n}", &png).is_err());
+    assert_eq!(deliver(&mut short[..], "abc", rest, &png), -1);
+    assert_eq!(members("{\"a\":1}\n}"), None);
+    // An invalid header is refused before output, so R reports an error instead of a broken pipe.
+    let header = c"{\"a\":1\n}";
+    // SAFETY: both strings are NUL-terminated and the raster holds width × height pixels.
+    let status = unsafe {
+        r4vs_image(
+            c"0123456789abcdef0123456789abcdef".as_ptr(),
+            header.as_ptr(),
+            rgba.as_ptr(),
+            2,
+            1,
+        )
+    };
+    assert_eq!(status, 0);
 }

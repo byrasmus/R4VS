@@ -1,14 +1,14 @@
 const vscode = require('vscode');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const { Workbench } = require('../../out/workbench');
+const {Workbench} = require('../../out/workbench');
 
 exports.run = async () => {
   const fixture = path.resolve(__dirname, '../../../fixtures/muscle.R');
   const settings = vscode.workspace.getConfiguration('r4vs');
   await settings.update('rPath', fixture + '.missing', vscode.ConfigurationTarget.Global);
   await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(fixture));
-  const { input } = vscode.window.tabGroups.activeTabGroup.activeTab;
+  const {input} = vscode.window.tabGroups.activeTabGroup.activeTab;
   assert.ok(input instanceof vscode.TabInputCustom, 'R scripts must open in the workbench');
   assert.equal(input.viewType, 'r4vs.workbench');
   // The workbench starts R by itself. This joins that attempt instead of competing with it.
@@ -19,18 +19,29 @@ exports.run = async () => {
   }
 
   await vscode.commands.executeCommand('r4vs.start');
-  const names = vscode.lm.tools.map(tool => tool.name).filter(name => name.startsWith('r4vs_')).sort();
-  assert.deepEqual(names, ['r4vs_execute', 'r4vs_inspect', 'r4vs_session_status', 'r4vs_shiny'], 'Check test profile, R and jsonlite');
+  const names = vscode.lm.tools
+    .map(tool => tool.name)
+    .filter(name => name.startsWith('r4vs_'))
+    .sort();
+  assert.deepEqual(
+    names,
+    ['r4vs_execute', 'r4vs_export_plot', 'r4vs_inspect', 'r4vs_session_status', 'r4vs_shiny'],
+    'Check test profile, R and jsonlite'
+  );
   const status = async () => {
-    const result = await vscode.lm.invokeTool('r4vs_session_status', { input: {}, toolInvocationToken: undefined });
+    const result = await vscode.lm.invokeTool('r4vs_session_status', {input: {}, toolInvocationToken: undefined});
     return JSON.parse(result.content[0].value);
   };
-  const { session, busy, revision } = await status();
+  const {session, busy, revision} = await status();
   assert.match(session, /^[0-9a-f]{32}$/);
   assert.equal(busy, false);
-  await assert.rejects(vscode.lm.invokeTool('r4vs_execute', {
-    input:{session, revision:revision + 1, code:'stop("wrong target")'}, toolInvocationToken:undefined
-  }), /changed R session/);
+  await assert.rejects(
+    vscode.lm.invokeTool('r4vs_execute', {
+      input: {session, revision: revision + 1, code: 'stop("wrong target")'},
+      toolInvocationToken: undefined
+    }),
+    /changed R session/
+  );
   assert.ok((await vscode.commands.getCommands(true)).includes('workbench.view.explorer'));
   assert.equal(settings.inspect('rstudioKeys').defaultValue, true);
   assert.deepEqual(settings.get('rstudioBindings'), {});
@@ -40,56 +51,77 @@ exports.run = async () => {
   assert.equal(path.basename(editor.document.uri.path), 'settings.json');
   if (editor.document.isDirty) await editor.document.save();
   await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
-  const inspect = input => vscode.lm.invokeTool('r4vs_inspect', {input: {session, ...input}, toolInvocationToken: undefined});
-  const control = (action, revision) => vscode.lm.invokeTool('r4vs_shiny', {
-    input:{session, action, revision}, toolInvocationToken:undefined
-  });
-  await assert.rejects(inspect({surface:'console'}), /stale R revision/);
-  await assert.rejects(inspect({surface:'plot', plot:1}), /changed plot/);
-  await assert.rejects(inspect({surface:'data', view:1}), /stale Data Viewer/);
-  await assert.rejects(inspect({surface:'source', source:1, revision}), /changed Source selection/);
-  const runSelection = input => vscode.lm.invokeTool('r4vs_execute', {
-    input:{session, revision, ...input}, toolInvocationToken:undefined
-  });
-  await assert.rejects(runSelection({source:1}), /changed Source selection/);
-  await assert.rejects(runSelection({source:1, code:'stop("wrong code")'}), /either a Source selection or code/);
+  const inspect = input =>
+    vscode.lm.invokeTool('r4vs_inspect', {input: {session, ...input}, toolInvocationToken: undefined});
+  const control = (action, revision) =>
+    vscode.lm.invokeTool('r4vs_shiny', {
+      input: {session, action, revision},
+      toolInvocationToken: undefined
+    });
+  await assert.rejects(inspect({surface: 'console'}), /stale R revision/);
+  await assert.rejects(inspect({surface: 'plot', plot: 1}), /changed plot/);
+  await assert.rejects(inspect({surface: 'data', view: 1}), /stale Data Viewer/);
+  await assert.rejects(inspect({surface: 'source', source: 1, revision}), /changed Source selection/);
+  const runSelection = input =>
+    vscode.lm.invokeTool('r4vs_execute', {
+      input: {session, revision, ...input},
+      toolInvocationToken: undefined
+    });
+  await assert.rejects(runSelection({source: 1}), /changed Source selection/);
+  await assert.rejects(runSelection({source: 1, code: 'stop("wrong code")'}), /either a Source selection or code/);
   // Exercise history and the native image part locally, without a model or a consent prompt.
   const ui = new Workbench(vscode.Uri.file(path.resolve(__dirname, '../..')));
   let pending = Promise.withResolvers();
-  const viewer = new Workbench(ui.root, () => true, undefined, () => pending.promise);
+  const viewer = new Workbench(
+    ui.root,
+    () => true,
+    undefined,
+    () => pending.promise
+  );
   const panel = vscode.window.createWebviewPanel('r4vs.data', 'View: test', vscode.ViewColumn.Beside);
   try {
     const prefix = '# før 🌊\n';
     const code = 'x <- "Æø🧪"\nprint(x)' + ' '.repeat(10000);
-    const source = await vscode.workspace.openTextDocument({content:(prefix + code + '\nstop()').replaceAll('\n', '\r\n')});
+    const source = await vscode.workspace.openTextDocument({
+      content: (prefix + code + '\nstop()').replaceAll('\n', '\r\n')
+    });
     assert.equal(source.eol, vscode.EndOfLine.CRLF);
     viewer.panels.set(panel, source);
     // Hold an interrupt acknowledgement until the next real prompt could have crossed it.
     const receipt = Promise.withResolvers();
-    const trial = new Workbench(ui.root, () => true, undefined, undefined, undefined, () => receipt.promise);
-    const owner = {panel,doc:source,owner:3};
-    trial.panels.set(panel,source);
-    trial.status('busy','R',session);
-    assert.ok(trial.callback(owner,{id:5,running:true}));
+    const trial = new Workbench(
+      ui.root,
+      () => true,
+      undefined,
+      undefined,
+      undefined,
+      () => receipt.promise
+    );
+    const owner = {panel, doc: source, owner: 3};
+    trial.panels.set(panel, source);
+    trial.status('busy', 'R', session);
+    assert.ok(trial.callback(owner, {id: 5, running: true}));
     const interrupt = trial.respond(trial.active);
-    const prompt = {prompt:1,kind:'input',question:'local'};
-    assert.ok(trial.callback(owner,{id:5,...prompt}));
+    const prompt = {prompt: 1, kind: 'input', question: 'local'};
+    assert.ok(trial.callback(owner, {id: 5, ...prompt}));
     receipt.reject(new Error('stale interrupt'));
-    await assert.rejects(interrupt,/stale interrupt/);
-    assert.deepEqual(trial.panelState(panel).request,prompt);
-    assert.equal(trial.panelState(undefined).request,undefined);
-    assert.equal(trial.waitingFor,'input');
-    trial.control = async () => { throw new Error('answer refused'); };
-    const refused = trial.respond(trial.active,'example');
-    assert.equal(trial.waitingFor,undefined);
-    await assert.rejects(refused,/answer refused/);
-    assert.equal(trial.waitingFor,'input');
+    await assert.rejects(interrupt, /stale interrupt/);
+    assert.deepEqual(trial.panelState(panel).request, prompt);
+    assert.equal(trial.panelState(undefined).request, undefined);
+    assert.equal(trial.waitingFor, 'input');
+    trial.control = async () => {
+      throw new Error('answer refused');
+    };
+    const refused = trial.respond(trial.active, 'example');
+    assert.equal(trial.waitingFor, undefined);
+    await assert.rejects(refused, /answer refused/);
+    assert.equal(trial.waitingFor, 'input');
     trial.control = async () => {};
     await trial.respond(trial.active);
-    assert.equal(trial.waitingFor,undefined);
-    assert.equal(trial.panelState(panel).phase,'interrupting');
+    assert.equal(trial.waitingFor, undefined);
+    assert.equal(trial.panelState(panel).phase, 'interrupting');
     trial.endCallback(5);
-    const range = {version:source.version, start:prefix.length, end:prefix.length + code.length};
+    const range = {version: source.version, start: prefix.length, end: prefix.length + code.length};
     viewer.selectSource(panel, range);
     assert.equal(viewer.sourceId, undefined, 'a non-Source tab cannot supply a Source selection');
     assert.throws(() => viewer.sourceTarget(viewer.sourceRevision), /changed Source selection/);
@@ -98,12 +130,20 @@ exports.run = async () => {
     const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(fixture));
     viewer.viewer = panel;
     viewer.panels.set(panel, doc);
-    const selection = {search:'old', down:false, filters:[]};
-    const table = {title:'df', row:0, col:0, rows:1, cols:1, total:2, names:['1'],
-      columns:[{name:'x', kind:'character', cells:['old']}]};
+    const selection = {search: 'old', down: false, filters: []};
+    const table = {
+      title: 'df',
+      row: 0,
+      col: 0,
+      rows: 1,
+      cols: 1,
+      total: 2,
+      names: ['1'],
+      columns: [{name: 'x', kind: 'character', cells: ['old']}]
+    };
     viewer.applySelection(table, selection);
     const before = viewer.viewId;
-    const request = {...selection, row:0, col:0, search:'new'};
+    const request = {...selection, row: 0, col: 0, search: 'new'};
     const loading = viewer.refreshTable(panel, doc, request);
     assert.equal(viewer.viewId, undefined);
     pending.reject(new Error('refresh failed'));
@@ -115,12 +155,12 @@ exports.run = async () => {
     assert.equal(previous.search, 'old');
     assert.deepEqual(previous.columns[0].cells, ['old']);
     pending = Promise.withResolvers();
-    pending.resolve({table:{...table, names:['2'], columns:[{name:'x', kind:'character', cells:['new']}]}});
+    pending.resolve({table: {...table, names: ['2'], columns: [{name: 'x', kind: 'character', cells: ['new']}]}});
     await viewer.refreshTable(panel, doc, request);
     const skipped = viewer.generation;
     assert.equal(viewer.viewId, undefined);
     assert.throws(() => viewer.inspect('data'), /No confirmed table/);
-    await assert.rejects(viewer.refreshTable(panel, doc, {...request, row:-1}), /Invalid table window/);
+    await assert.rejects(viewer.refreshTable(panel, doc, {...request, row: -1}), /Invalid table window/);
     viewer.displayed(panel, skipped);
     assert.equal(viewer.inspect('data').search, 'old');
     assert.equal(viewer.inspect('data').stale, true);
@@ -143,7 +183,7 @@ exports.run = async () => {
   }
   const owner = {};
   const beforePrompt = ui.executionRevision;
-  ui.status('continuation', '', session, {panel:owner, id:7});
+  ui.status('continuation', '', session, {panel: owner, id: 7});
   ui.checkPrompt(owner, 7);
   assert.throws(() => ui.checkPrompt({}, 7), /original tab/);
   assert.throws(() => ui.checkPrompt(owner, 6), /prompt changed/);
@@ -151,11 +191,27 @@ exports.run = async () => {
   ui.status('ready', '', session);
   assert.notEqual(ui.executionRevision, beforePrompt, 'cancelling must not revive a pending approval');
   assert.throws(() => ui.checkPrompt(owner, 7), /prompt changed/);
-  const command = {type:'command', id:1, origin:'user', text:'model <- lm(mpg ~ wt, df)',
-    started:'2026-12-14T07:24:00.000Z', status:'running'};
+  const command = {
+    type: 'command',
+    id: 1,
+    origin: 'user',
+    text: 'model <- lm(mpg ~ wt, df)',
+    started: '2026-12-14T07:24:00.000Z',
+    status: 'running'
+  };
   ui.log(command);
   ui.finish(command, 'completed', 12);
-  ui.update({objects:[{name:'model', kind:'lm'}, {name:'x', kind:'integer', length:1, sample:'42'}], count:3}, undefined, command);
+  ui.update(
+    {
+      objects: [
+        {name: 'model', kind: 'lm'},
+        {name: 'x', kind: 'integer', length: 1, sample: '42'}
+      ],
+      count: 3
+    },
+    undefined,
+    command
+  );
   assert.equal(ui.binding('x').sample, '42');
   assert.ok(!('sample' in ui.inspect('environment').objects[1]));
   assert.equal(ui.binding('model').kind, 'lm');
@@ -164,23 +220,27 @@ exports.run = async () => {
   assert.equal(ui.inspect('environment').expanded, 'model');
   assert.throws(() => ui.checkObject('unlisted'), /unavailable/);
   ui.invalidateApprovals();
-  const detail = {total:1, fields:[{name:'coefficients', kind:'double', preview:'3, 5'}]};
+  const detail = {total: 1, fields: [{name: 'coefficients', kind: 'double', preview: '3, 5'}]};
   deferred.resolve({detail});
   await assert.rejects(old, /Object changed/);
-  assert.deepEqual(await ui.expand('model', async () => ({detail}), 'agent'), {name:'model', ...detail});
+  assert.deepEqual(await ui.expand('model', async () => ({detail}), 'agent'), {name: 'model', ...detail});
   assert.throws(() => ui.binding('unlisted'), /incomplete/);
-  const failed = {...command, id:2, origin:'agent', text:'stop("ø")', status:'running', durationMs:undefined};
+  const failed = {...command, id: 2, origin: 'agent', text: 'stop("ø")', status: 'running', durationMs: undefined};
   ui.log(failed);
   ui.finish(failed, 'error', 45);
-  ui.log({type:'error', text:'ø'});
-  assert.deepEqual(ui.inspect('history').commands.slice(0,1), [
-    {id:2, origin:'agent', started:failed.started, durationMs:45, status:'error'}
+  ui.log({type: 'error', text: 'ø'});
+  assert.deepEqual(ui.inspect('history').commands.slice(0, 1), [
+    {id: 2, origin: 'agent', started: failed.started, durationMs: 45, status: 'error'}
   ]);
   assert.deepEqual(ui.inspect('console').entries.slice(-2), [
-    {type:'command', id:2, origin:'agent', text:'stop("ø")'}, {type:'error', text:'ø'}
+    {type: 'command', id: 2, origin: 'agent', text: 'stop("ø")'},
+    {type: 'error', text: 'ø'}
   ]);
-  assert.deepEqual(ui.inspect('history').commands.map(c => c.origin), ['agent', 'user']);
-  for (let id=3; id<=105; id++) ui.log({...command, id, text:'x <- ' + id});
+  assert.deepEqual(
+    ui.inspect('history').commands.map(c => c.origin),
+    ['agent', 'user']
+  );
+  for (let id = 3; id <= 105; id++) ui.log({...command, id, text: 'x <- ' + id});
   assert.equal(ui.inspect('history').commands.at(-1).id, command.id);
   assert.equal(ui.inspect('console').entries[0].text, command.text);
   assert.equal(ui.inspect('history').commands.length, 105);
@@ -188,9 +248,9 @@ exports.run = async () => {
   assert.deepEqual(ui.inspect('history').commands, []);
   assert.equal(ui.binding('model'), undefined);
   for (const title of ['Før', 'Efter']) {
-    const entry = {...command, id:ui.executionRevision, text:'plot(1, main="' + title + '")'};
+    const entry = {...command, id: ui.executionRevision, text: 'plot(1, main="' + title + '")'};
     ui.log(entry);
-    ui.update({count:0, plot:'p' + title, render:{width:1, height:1}}, Buffer.from(title), entry);
+    ui.update({count: 0, plot: 'p' + title, render: {width: 1, height: 1}}, Buffer.from(title), entry);
   }
   const latest = ui.plotId;
   const before = ui.inspectPlot('previous', true);
@@ -202,42 +262,55 @@ exports.run = async () => {
   assert.equal(JSON.parse(after.content[0].value).command, undefined);
   assert.notEqual(latest, ui.plotId, 'leaving and returning expires prior approval');
   const selected = ui.plotId;
-  ui.log({...command, id:ui.executionRevision, text:'x <- 42'});
+  ui.log({...command, id: ui.executionRevision, text: 'x <- 42'});
   assert.notEqual(selected, ui.plotId, 'an intervening command expires plot approval');
   try {
     await settings.update('sharedSurfaces', ['plot'], vscode.ConfigurationTarget.Global);
     assert.throws(() => ui.inspectPlot('previous', true), /no longer shared/);
     assert.equal(ui.plotTarget().page, 2);
     const png = new Uint8Array(1024 * 1024 + 1);
-    ui.update({count:0, plot:'large', render:{width:1, height:1}}, png, command);
+    ui.update({count: 0, plot: 'large', render: {width: 1, height: 1}}, png, command);
     const largePlot = ui.plotId;
     const image = ui.inspectPlot(undefined, false).content[1].data;
-    assert.ok(image.buffer === png.buffer && image.byteOffset === png.byteOffset && image.byteLength === png.byteLength,
-      'Native image part must reuse the whole approved PNG allocation');
+    assert.ok(
+      image.buffer === png.buffer && image.byteOffset === png.byteOffset && image.byteLength === png.byteLength,
+      'Native image part must reuse the whole approved PNG allocation'
+    );
     assert.equal(ui.plotId, largePlot);
     await settings.update('sharedSurfaces', [], vscode.ConfigurationTarget.Global);
     const current = await status();
     assert.equal(current.session, session);
     assert.notEqual(current.revision, revision);
-    await assert.rejects(vscode.lm.invokeTool('r4vs_execute', {
-      input:{session, revision:current.revision, create:'new_model', code:'new_model <- 42'}, toolInvocationToken:undefined
-    }), /Environment sharing disabled/);
-    await assert.rejects(inspect({surface:'console'}), /Sharing disabled/);
-    await assert.rejects(inspect({surface:'history', revision:current.revision}), /Sharing disabled/);
-    await assert.rejects(inspect({surface:'source', source:1, revision:current.revision}), /Sharing disabled/);
-    await assert.rejects(runSelection({source:1, revision:current.revision}), /Sharing disabled/);
-    await assert.rejects(inspect({surface:'plot', plot:1}), /Sharing disabled/);
+    await assert.rejects(
+      vscode.lm.invokeTool('r4vs_execute', {
+        input: {session, revision: current.revision, create: 'new_model', code: 'new_model <- 42'},
+        toolInvocationToken: undefined
+      }),
+      /Environment sharing disabled/
+    );
+    await assert.rejects(inspect({surface: 'console'}), /Sharing disabled/);
+    await assert.rejects(inspect({surface: 'history', revision: current.revision}), /Sharing disabled/);
+    await assert.rejects(inspect({surface: 'source', source: 1, revision: current.revision}), /Sharing disabled/);
+    await assert.rejects(runSelection({source: 1, revision: current.revision}), /Sharing disabled/);
+    await assert.rejects(inspect({surface: 'plot', plot: 1}), /Sharing disabled/);
+    await assert.rejects(
+      vscode.lm.invokeTool('r4vs_export_plot', {
+        input: {session, plot: 1, format: 'png', width: 800, height: 600, path: 'figures/plot.png'},
+        toolInvocationToken: undefined
+      }),
+      /Sharing disabled/
+    );
     await assert.rejects(control('start', 1), /Sharing disabled/);
   } finally {
     await settings.update('sharedSurfaces', undefined, vscode.ConfigurationTarget.Global);
   }
   await assert.rejects(vscode.commands.executeCommand('r4vs.start'), /already running/);
   const app = vscode.Uri.file(path.join(path.dirname(fixture), 'app.R'));
-  await vscode.commands.executeCommand('vscode.open', app, {preview:false});
+  await vscode.commands.executeCommand('vscode.open', app, {preview: false});
   const idle = (await status()).shiny;
   assert.equal(idle.action, 'start');
   const source = vscode.window.tabGroups.activeTabGroup;
-  await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(fixture), {viewColumn:vscode.ViewColumn.Beside});
+  await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(fixture), {viewColumn: vscode.ViewColumn.Beside});
   const other = vscode.window.tabGroups.activeTabGroup;
   assert.notEqual(source, other);
   await vscode.commands.executeCommand('workbench.action.focusFirstEditorGroup');
@@ -253,7 +326,9 @@ exports.run = async () => {
     await vscode.commands.executeCommand('r4vs.runApp');
     assert.equal(placement(), beforeLaunch);
     assert.ok(source.tabs.some(tab => tab.input?.uri?.toString() === app.toString()));
-    const browser = vscode.window.tabGroups.all.find(g => !groups.has(g) && g.tabs.length === 1 && g.tabs[0].input == null);
+    const browser = vscode.window.tabGroups.all.find(
+      g => !groups.has(g) && g.tabs.length === 1 && g.tabs[0].input == null
+    );
     assert.ok(browser, 'expected a separate browser group');
     return browser;
   };
@@ -301,6 +376,9 @@ exports.run = async () => {
   }
   const foreign = vscode.Uri.file(path.resolve(__dirname, '../../../runtime/src/session.R'));
   await vscode.commands.executeCommand('vscode.open', foreign);
-  await assert.rejects(vscode.lm.invokeTool('r4vs_session_status', {input:{}, toolInvocationToken:undefined}), /original project/);
+  await assert.rejects(
+    vscode.lm.invokeTool('r4vs_session_status', {input: {}, toolInvocationToken: undefined}),
+    /original project/
+  );
   console.log('R4VS host passed: workbench editor, failed start, live session, native tools, isolated Shiny');
 };

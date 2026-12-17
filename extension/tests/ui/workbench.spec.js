@@ -3,19 +3,27 @@ const path = require('node:path');
 
 // Serve the built webview entirely in memory. Only the VS Code message port is synthetic.
 test.beforeEach(async ({page}) => {
-  const assets = ['/resources/workbench.css', '/resources/host.js', '/out/r4vs_ui.js', '/out/r4vs_ui_bg.wasm',
-    '/node_modules/@xterm/xterm/css/xterm.css', '/node_modules/@xterm/xterm/lib/xterm.mjs',
-    '/node_modules/@xterm/addon-fit/lib/addon-fit.mjs'];
+  const assets = [
+    '/resources/workbench.css',
+    '/resources/host.js',
+    '/out/r4vs_ui.js',
+    '/out/r4vs_ui_bg.wasm',
+    '/node_modules/@xterm/xterm/css/xterm.css',
+    '/node_modules/@xterm/xterm/lib/xterm.mjs',
+    '/node_modules/@xterm/addon-fit/lib/addon-fit.mjs'
+  ];
   await page.route('**/*', route => {
     const url = new URL(route.request().url());
     if (url.origin !== 'https://r4vs.test') return route.abort();
     if (assets.includes(url.pathname)) {
       if (process.env.R4VS_TEST_OUT && url.pathname.startsWith('/out/'))
-        return route.fulfill({path:path.join(process.env.R4VS_TEST_OUT, path.basename(url.pathname))});
+        return route.fulfill({path: path.join(process.env.R4VS_TEST_OUT, path.basename(url.pathname))});
       return route.fulfill({path: path.join(__dirname, '../..', url.pathname)});
     }
     if (url.pathname !== '/') return route.abort();
-    return route.fulfill({contentType: 'text/html', body: `<!doctype html>
+    return route.fulfill({
+      contentType: 'text/html',
+      body: `<!doctype html>
       <meta charset="utf-8">
       <link rel="stylesheet" href="/node_modules/@xterm/xterm/css/xterm.css">
       <link rel="stylesheet" href="/resources/workbench.css">
@@ -25,24 +33,29 @@ test.beforeEach(async ({page}) => {
         --vscode-focusBorder:#0078d4; --vscode-font-family:system-ui;
         --vscode-editor-font-size:14px; --vscode-editor-font-family:monospace;
       }</style>
-      <body class="vscode-dark"><script type="module" src="/resources/host.js"></script>`});
+      <body class="vscode-dark"><script type="module" src="/resources/host.js"></script>`
+    });
   });
   await page.addInitScript(() => {
     window.acquireVsCodeApi = () => ({
       postMessage(message) {
         if (message.type === 'ready') {
-          window.postMessage({type:'preferences', keys:true, sharing:false, nativePipe:true}, location.origin);
-          window.postMessage({type:'state', phase:'ready', session:'fixture', label:'R'}, location.origin);
+          window.postMessage({type: 'preferences', keys: true, sharing: false, nativePipe: true}, location.origin);
+          window.postMessage({type: 'state', phase: 'ready', session: 'fixture', label: 'R'}, location.origin);
         } else if (message.type === 'explorer') {
           window.nativeView = message.type;
         } else if (message.type === 'terminal') {
           window.shell = message;
         } else if (message.type === 'edit') {
           window.edit = message;
-          window.postMessage({type:'ack', version:message.version + 1}, location.origin);
+          window.postMessage({type: 'ack', version: message.version + 1}, location.origin);
         } else if (message.type === 'plotSize') {
-          window.plotSize = {...window.plotSize, [message.view]:message};
-        } else if (['selection','execute','respond','detail','table','stopshiny','shortcuts','plot','help'].includes(message.type)) {
+          window.plotSize = {...window.plotSize, [message.view]: message};
+        } else if (
+          ['selection', 'execute', 'respond', 'detail', 'table', 'stopshiny', 'shortcuts', 'plot', 'help'].includes(
+            message.type
+          )
+        ) {
           window[message.type] = message;
         }
       }
@@ -53,7 +66,7 @@ test.beforeEach(async ({page}) => {
 });
 
 test('Explorer shortcut preserves the output selection and Console draft', async ({page}) => {
-  const tabs = page.getByRole('tablist', {name:'Output'}).getByRole('tab');
+  const tabs = page.getByRole('tablist', {name: 'Output'}).getByRole('tab');
   await expect(tabs).toHaveText(['Plots', 'Packages', 'Help', 'Viewer']);
   await tabs.last().click();
   await page.keyboard.press('ArrowRight');
@@ -63,8 +76,14 @@ test('Explorer shortcut preserves the output selection and Console draft', async
   await input.fill('sum(x,');
   await input.press('Control+Alt+5');
   expect(await page.evaluate(() => window.nativeView)).toBeUndefined();
-  const keys = enabled => page.evaluate(keys =>
-    window.dispatchEvent(new MessageEvent('message', {data:{type:'preferences', keys, sharing:false, nativePipe:true}})), enabled);
+  const keys = enabled =>
+    page.evaluate(
+      keys =>
+        window.dispatchEvent(
+          new MessageEvent('message', {data: {type: 'preferences', keys, sharing: false, nativePipe: true}})
+        ),
+      enabled
+    );
   await keys(false);
   await input.press('Control+5');
   expect(await page.evaluate(() => window.nativeView)).toBeUndefined();
@@ -75,15 +94,20 @@ test('Explorer shortcut preserves the output selection and Console draft', async
   await expect(input).toHaveValue('sum(x,');
 });
 
-test('JSON settings apply atomically and clearing overrides restores defaults without losing a draft', async ({page}) => {
-  const notify = bindings => page.evaluate(data =>
-    window.dispatchEvent(new MessageEvent('message', {data})), {type:'shortcuts', bindings});
-  const bindings = [['insertAssignmentOperator','F8|F9'], ['activateConsole','']];
+test('JSON settings apply atomically and clearing overrides restores defaults without losing a draft', async ({
+  page
+}) => {
+  const notify = bindings =>
+    page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), {type: 'shortcuts', bindings});
+  const bindings = [
+    ['insertAssignmentOperator', 'F8|F9'],
+    ['activateConsole', '']
+  ];
   const input = page.locator('#input');
   await input.fill('ø');
-  await notify([...bindings, ['sourceActiveDocument','F7']]);
+  await notify([...bindings, ['sourceActiveDocument', 'F7']]);
   expect(await page.evaluate(() => window.shortcuts.error)).toContain('not yet mapped');
-  await notify([...bindings, ['unknown','F10']]);
+  await notify([...bindings, ['unknown', 'F10']]);
   expect(await page.evaluate(() => window.shortcuts.error)).toContain('Unknown RStudio command');
   await input.press('F8');
   await expect(input).toHaveValue('ø');
@@ -92,7 +116,7 @@ test('JSON settings apply atomically and clearing overrides restores defaults wi
   await expect(input).toHaveValue('ø');
   await input.press('F9');
   await expect(input).toHaveValue('ø <- ');
-  await notify([['activateSource','Ctrl+2']]);
+  await notify([['activateSource', 'Ctrl+2']]);
   expect(await page.evaluate(() => window.shortcuts.error)).toContain('conflicts');
   await input.pressSequentially('x');
   await input.press('F8');
@@ -105,72 +129,114 @@ test('JSON settings apply atomically and clearing overrides restores defaults wi
 });
 
 test('Plot shortcuts use enabled toolbar actions and the selected plot identity', async ({page}) => {
-  const notify = data => page.evaluate(data =>
-    window.dispatchEvent(new MessageEvent('message', {data})), data);
+  const notify = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
   const script = page.locator('#script');
   await script.press('ControlOrMeta+Shift+PageUp');
   expect(await page.evaluate(() => window.plot)).toBeUndefined();
-  await notify({type:'plot', id:41, page:2, total:2, shared:false, png:new Uint8Array([0])});
+  await notify({type: 'plot', id: 41, page: 2, total: 2, shared: false, png: new Uint8Array([0])});
   await script.press('ControlOrMeta+Shift+PageUp');
-  expect(await page.evaluate(() => window.plot)).toEqual({type:'plot', action:'prev', id:41, session:'fixture'});
+  expect(await page.evaluate(() => window.plot)).toEqual({type: 'plot', action: 'prev', id: 41, session: 'fixture'});
   await expect(script).toBeFocused();
-  await notify({type:'plot', id:42, page:1, total:2, shared:false, png:new Uint8Array([0])});
-  await notify({type:'shortcuts', bindings:[['nextPlot','F8'], ['zoomPlot','F9']]});
+  await notify({type: 'plot', id: 42, page: 1, total: 2, shared: false, png: new Uint8Array([0])});
+  await notify({
+    type: 'shortcuts',
+    bindings: [
+      ['nextPlot', 'F8'],
+      ['zoomPlot', 'F9']
+    ]
+  });
   await script.press('ControlOrMeta+Shift+PageDown');
   expect(await page.evaluate(() => window.plot.id)).toBe(41);
   await script.press('F8');
-  expect(await page.evaluate(() => window.plot)).toEqual({type:'plot', action:'next', id:42, session:'fixture'});
-  await notify({type:'refresh'});
-  const expand = page.getByRole('button', {name:'Maximize table'});
+  expect(await page.evaluate(() => window.plot)).toEqual({type: 'plot', action: 'next', id: 42, session: 'fixture'});
+  await notify({type: 'refresh'});
+  const expand = page.getByRole('button', {name: 'Maximize table'});
   await expand.click();
   await expect(page.locator('#output')).toBeHidden();
   await page.keyboard.press('F9');
   await expect(page.locator('#expand-data')).toHaveAttribute('aria-pressed', 'false');
   await expect(page.locator('#plots')).toBeVisible();
-  expect(await page.evaluate(() => window.plot)).toEqual({type:'plot', action:'zoom', id:42, session:'fixture'});
+  expect(await page.evaluate(() => window.plot)).toEqual({type: 'plot', action: 'zoom', id: 42, session: 'fixture'});
 });
 
 test('Plots reports its device-pixel size and exports at an exact size like RStudio', async ({page}) => {
   const notify = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
   const size = view => () => page.evaluate(view => window.plotSize?.[view], view);
-  await notify({type:'plot', id:7, page:1, total:1, shared:false, png:new Uint8Array([0])});
-  const canvas = await page.locator('#plot-canvas').evaluate(node => ({width:node.clientWidth, height:node.clientHeight}));
+  // The preview keeps the export's layout in inches but draws no more pixels than its box shows.
+  const previewOf = (width, height) =>
+    expect
+      .poll(async () => {
+        const s = await size('preview')();
+        const box = await page
+          .locator('#plot-preview')
+          .evaluate(node => [node.clientWidth * devicePixelRatio, node.clientHeight * devicePixelRatio]);
+        return (
+          !s.closed &&
+          Math.abs(s.width / s.scale - width) <= 1 / s.scale &&
+          Math.abs(s.height / s.scale - height) <= 1 / s.scale &&
+          s.width <= Math.ceil(box[0]) &&
+          s.height <= Math.ceil(box[1])
+        );
+      })
+      .toBe(true);
+  await notify({type: 'plot', id: 7, page: 1, total: 1, shared: false, png: new Uint8Array([0])});
+  const canvas = await page
+    .locator('#plot-canvas')
+    .evaluate(node => ({width: node.clientWidth, height: node.clientHeight}));
   const ratio = await page.evaluate(() => devicePixelRatio);
-  await expect.poll(size('pane')).toMatchObject({view:'pane', scale:ratio, closed:false,
-    width:Math.round(canvas.width * ratio), height:Math.round(canvas.height * ratio)});
-  await page.getByRole('button', {name:'Save plot as image'}).click();
-  const dialog = page.getByRole('form', {name:'Save plot as image'});
+  await expect.poll(size('pane')).toMatchObject({
+    view: 'pane',
+    scale: ratio,
+    closed: false,
+    width: Math.round(canvas.width * ratio),
+    height: Math.round(canvas.height * ratio)
+  });
+  await page.getByRole('button', {name: 'Save plot as image'}).click();
+  const dialog = page.getByRole('form', {name: 'Save plot as image'});
   await expect(dialog).toBeVisible();
   await expect(page.locator('#plot-format')).toBeFocused();
-  await expect.poll(size('preview')).toMatchObject({view:'preview', scale:1, width:canvas.width, height:canvas.height});
-  await notify({type:'plot', view:'preview', id:7, png:new Uint8Array([1]), stale:false});
+  await previewOf(canvas.width, canvas.height);
+  await notify({type: 'plot', view: 'preview', id: 7, png: new Uint8Array([1]), stale: false});
   await expect(page.locator('#plot-preview')).toHaveAttribute('src', /^blob:/);
-  await expect(page.locator('#image')).toHaveAttribute('src', /^blob:/, {message:'the pane keeps its own image'});
+  const shown = await page.locator('#plot-preview').getAttribute('src');
+  await notify({type: 'plot', view: 'preview', id: 7, keep: true, stale: true});
+  await expect(page.locator('#plot-preview')).toHaveClass(/stale/);
+  await expect(page.locator('#plot-preview')).toHaveAttribute('src', shown, {message: 'keep reuses the shown image'});
+  await expect(page.locator('#image')).toHaveAttribute('src', /^blob:/, {message: 'the pane keeps its own image'});
   await page.locator('#plot-width').fill('1200');
-  const height = Math.round(1200 * canvas.height / canvas.width);
+  const height = Math.round((1200 * canvas.height) / canvas.width);
   await expect(page.locator('#plot-height')).toHaveValue(String(height));
   await page.locator('#plot-aspect').uncheck();
   await page.locator('#plot-height').fill('800');
   await expect(page.locator('#plot-width')).toHaveValue('1200');
-  await expect.poll(size('preview')).toMatchObject({view:'preview', width:1200, height:800});
+  await previewOf(1200, 800);
+  await page.locator('#plot-width').fill('40000');
+  await previewOf(40000, 800);
+  await page.locator('#plot-width').fill('1200');
   await page.locator('#plot-format').selectOption('svg');
-  await page.getByRole('button', {name:'Save…'}).click();
-  expect(await page.evaluate(() => window.plot)).toEqual({type:'plot', action:'export', id:7, session:'fixture',
-    format:'svg', width:1200, height:800});
-  await notify({type:'plotStatus', text:'Saved Rplot.svg · 1200 × 800 SVG'});
-  await expect(page.getByRole('status').filter({hasText:'Saved Rplot.svg'})).toBeVisible();
+  await page.getByRole('button', {name: 'Save…'}).click();
+  expect(await page.evaluate(() => window.plot)).toEqual({
+    type: 'plot',
+    action: 'export',
+    id: 7,
+    session: 'fixture',
+    format: 'svg',
+    width: 1200,
+    height: 800
+  });
+  await notify({type: 'plotStatus', text: 'Saved Rplot.svg · 1200 × 800 SVG'});
+  await expect(page.getByRole('status').filter({hasText: 'Saved Rplot.svg'})).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(dialog).toBeHidden();
   await expect(page.locator('#plot-canvas')).toBeVisible();
-  expect(await size('preview')()).toMatchObject({view:'preview', closed:true});
+  expect(await size('preview')()).toMatchObject({view: 'preview', closed: true});
 });
 
 test('Mapped Help navigation and a custom focus switch keep the Console draft', async ({page}) => {
-  const notify = data => page.evaluate(data =>
-    window.dispatchEvent(new MessageEvent('message', {data})), data);
+  const notify = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
   const input = page.locator('#input');
   await input.fill('sum(x,');
-  await notify({type:'shortcuts', bindings:[['switchFocusSourceConsole','F8']]});
+  await notify({type: 'shortcuts', bindings: [['switchFocusSourceConsole', 'F8']]});
   await input.press('F8');
   const script = page.locator('#script');
   await expect(script).toBeFocused();
@@ -178,11 +244,11 @@ test('Mapped Help navigation and a custom focus switch keep the Console draft', 
   await expect(input).toBeFocused();
   await input.press('Control+Alt+F1');
   await expect(page.locator('#topic')).toBeFocused();
-  await notify({type:'help', topic:'mean'});
-  await notify({type:'help', topic:'sum'});
+  await notify({type: 'help', topic: 'mean'});
+  await notify({type: 'help', topic: 'sum'});
   await page.keyboard.press('Alt+Shift+F2');
   expect(await page.evaluate(() => window.help.topic)).toBe('mean');
-  await notify({type:'help', topic:'mean'});
+  await notify({type: 'help', topic: 'mean'});
   await page.keyboard.press('Alt+Shift+F3');
   expect(await page.evaluate(() => window.help.topic)).toBe('sum');
   await expect(input).toHaveValue('sum(x,');
@@ -196,18 +262,18 @@ test('RStudio operator keys type spaced assignment, pipe and ggplot + in Console
   await input.pressSequentially('1:3 ');
   await input.press('ControlOrMeta+Shift+M');
   await expect(input).toHaveValue('x <- 1:3 |> ');
-  await notify({type:'preferences', keys:true, sharing:false, nativePipe:false});
+  await notify({type: 'preferences', keys: true, sharing: false, nativePipe: false});
   await input.press('ControlOrMeta+Shift+M');
   await expect(input).toHaveValue('x <- 1:3 |> %>% ');
   // AltGr arrives as Ctrl+Alt on Windows. The pipe takes Cmd on macOS and Ctrl elsewhere.
   await input.press('Control+Alt+-');
   await input.press(process.platform === 'darwin' ? 'Control+Shift+M' : 'Meta+Shift+M');
   await expect(input).toHaveValue('x <- 1:3 |> %>% ');
-  await notify({type:'preferences', keys:false, sharing:false, nativePipe:true});
+  await notify({type: 'preferences', keys: false, sharing: false, nativePipe: true});
   await input.press('Alt+-');
   await input.press('ControlOrMeta+Shift+M');
   await expect(input).toHaveValue('x <- 1:3 |> %>% ');
-  await notify({type:'preferences', keys:true, sharing:false, nativePipe:true});
+  await notify({type: 'preferences', keys: true, sharing: false, nativePipe: true});
   const script = page.locator('#script');
   await script.fill('p <- ggplot(df, aes(x, y))');
   await script.press('End');
@@ -256,24 +322,30 @@ test('only plain Console Escape targets the current Shiny launch and preserves t
   const notify = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
   await input.fill('sum(1,');
   await input.press('Escape');
-  await notify({type:'shiny', id:42});
+  await notify({type: 'shiny', id: 42});
   await page.locator('#script').press('Escape');
   await input.press('Shift+Escape');
-  await notify({type:'preferences', keys:false, sharing:false, nativePipe:true});
+  await notify({type: 'preferences', keys: false, sharing: false, nativePipe: true});
   await input.press('Escape');
   expect(await page.evaluate(() => window.stopshiny)).toBeUndefined();
-  await notify({type:'preferences', keys:true, sharing:false, nativePipe:true});
+  await notify({type: 'preferences', keys: true, sharing: false, nativePipe: true});
   await input.press('Escape');
-  expect(await page.evaluate(() => window.stopshiny)).toEqual({type:'stopshiny', session:'fixture', id:42});
+  expect(await page.evaluate(() => window.stopshiny)).toEqual({type: 'stopshiny', session: 'fixture', id: 42});
   await expect(input).toHaveValue('sum(1,');
   await expect(input).toBeFocused();
 });
 
 test('a refused Console continuation keeps the editable draft and its original prompt', async ({page}) => {
   const input = page.locator('#input');
-  const state = (phase, continuation) => page.evaluate(data => window.postMessage(data, location.origin),
-    {type:'state', phase, continuation, session:'fixture', label:'R'});
-  await page.evaluate(() => window.postMessage({type:'shiny', id:23}, location.origin));
+  const state = (phase, continuation) =>
+    page.evaluate(data => window.postMessage(data, location.origin), {
+      type: 'state',
+      phase,
+      continuation,
+      session: 'fixture',
+      label: 'R'
+    });
+  await page.evaluate(() => window.postMessage({type: 'shiny', id: 23}, location.origin));
   await input.fill('sum(');
   await input.press('Enter');
   await input.press('Escape');
@@ -286,7 +358,7 @@ test('a refused Console continuation keeps the editable draft and its original p
   await state('checking');
   await expect(page.locator('#state')).toHaveText('Checking input…');
   await state('continuation', 7);
-  await page.evaluate(() => window.postMessage({type:'rejected', session:'fixture'}, location.origin));
+  await page.evaluate(() => window.postMessage({type: 'rejected', session: 'fixture'}, location.origin));
   await expect(input).toHaveValue('sum(1,');
   await input.press('Escape');
   await expect.poll(() => page.evaluate(() => window.execute?.cancel)).toBe(true);
@@ -298,8 +370,15 @@ test('a refused Console continuation keeps the editable draft and its original p
 });
 
 test('Console keeps callback answers separate from commands and the next prompt', async ({page}) => {
-  const state = (phase, execution, request) => page.evaluate(data => window.postMessage(data, location.origin),
-    {type:'state', phase, session:'fixture', label:'R', execution, request});
+  const state = (phase, execution, request) =>
+    page.evaluate(data => window.postMessage(data, location.origin), {
+      type: 'state',
+      phase,
+      session: 'fixture',
+      label: 'R',
+      execution,
+      request
+    });
   const draft = page.locator('#input');
   const answer = page.locator('#answer');
   const interrupt = page.locator('#interrupt');
@@ -308,36 +387,48 @@ test('Console keeps callback answers separate from commands and the next prompt'
   await expect(answer).toBeHidden();
   await expect(interrupt).toBeHidden();
   await expect(page.locator('#state')).toContainText('another tab');
-  const first = {prompt:1,kind:'input',question:'<b>Navn?</b>'};
+  const first = {prompt: 1, kind: 'input', question: '<b>Navn?</b>'};
   await state('waiting', 42, first);
-  await expect(answer).toHaveAttribute('type','password');
+  await expect(answer).toHaveAttribute('type', 'password');
   await expect(page.locator('#question')).toHaveText(first.question);
   await expect(draft).toBeHidden();
-  expect(await answer.evaluate(element => {
-    const clipboardData = new DataTransfer();
-    clipboardData.setData('text/plain','1\r\n+2');
-    return element.dispatchEvent(new ClipboardEvent('paste',{cancelable:true,clipboardData}));
-  })).toBe(false);
+  expect(
+    await answer.evaluate(element => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData('text/plain', '1\r\n+2');
+      return element.dispatchEvent(new ClipboardEvent('paste', {cancelable: true, clipboardData}));
+    })
+  ).toBe(false);
   await expect(page.locator('#state')).toContainText('Paste refused');
   await expect(answer).toHaveValue('');
   await answer.fill('Åse');
   await answer.press('Enter');
   expect(await page.evaluate(() => window.respond)).toEqual({
-    type:'respond',session:'fixture',execution:42,prompt:1,answer:'Åse',interrupt:false
+    type: 'respond',
+    session: 'fixture',
+    execution: 42,
+    prompt: 1,
+    answer: 'Åse',
+    interrupt: false
   });
   await expect(answer).toBeDisabled();
   await expect(answer).toHaveValue('');
   await state('responding');
-  await state('waiting',42,first);
+  await state('waiting', 42, first);
   await expect(answer).toBeFocused();
   await page.locator('#send-answer').click();
   expect(await page.evaluate(() => window.respond.answer)).toBe('');
-  await state('waiting',42,{prompt:2,kind:'code',question:'Browse[1]>'});
+  await state('waiting', 42, {prompt: 2, kind: 'code', question: 'Browse[1]>'});
   await expect(page.locator('#warning')).toContainText('code');
   await answer.fill('c');
   await answer.press('Escape');
   expect(await page.evaluate(() => window.respond)).toEqual({
-    type:'respond',session:'fixture',execution:42,prompt:2,answer:undefined,interrupt:true
+    type: 'respond',
+    session: 'fixture',
+    execution: 42,
+    prompt: 2,
+    answer: undefined,
+    interrupt: true
   });
   await state('interrupting');
   await expect(page.locator('#state')).toContainText('waiting for R');
@@ -346,7 +437,7 @@ test('Console keeps callback answers separate from commands and the next prompt'
   await expect(draft).toBeFocused();
   await expect(draft).toHaveValue('sum(x,');
   await draft.fill('x <- 10');
-  await state('waiting',42,{...first,prompt:3});
+  await state('waiting', 42, {...first, prompt: 3});
   await answer.focus();
   await page.keyboard.down('Enter');
   await state('ready');
@@ -355,11 +446,11 @@ test('Console keeps callback answers separate from commands and the next prompt'
   await page.keyboard.up('Enter');
   await expect(draft).toHaveValue('x <- 10');
   expect(await page.evaluate(() => window.execute?.code)).toBeUndefined();
-  await state('busy',43);
+  await state('busy', 43);
   // The state arrives as a message, so wait until it shows before pressing Escape.
   await expect(interrupt).toBeVisible();
   await draft.press('Escape');
-  expect(await page.evaluate(() => window.respond)).toMatchObject({execution:43,interrupt:true,prompt:undefined});
+  expect(await page.evaluate(() => window.respond)).toMatchObject({execution: 43, interrupt: true, prompt: undefined});
 });
 
 test('Terminal stays in the Console pane and rejects output from the previous shell', async ({page}) => {
@@ -369,28 +460,28 @@ test('Terminal stays in the Console pane and rejects output from the previous sh
   const screen = page.locator('#terminal-screen');
   await expect(screen.locator('textarea')).toBeFocused();
   const first = await page.evaluate(() => window.shell.id);
-  const post = data => page.evaluate(data => window.postMessage({type:'terminal', ...data}, location.origin), data);
-  await post({id:first, bytes:'shell ready'});
+  const post = data => page.evaluate(data => window.postMessage({type: 'terminal', ...data}, location.origin), data);
+  await post({id: first, bytes: 'shell ready'});
   await expect(screen).toContainText('shell ready');
-  await page.getByRole('tab', {name:'R Console'}).click();
+  await page.getByRole('tab', {name: 'R Console'}).click();
   await expect(draft).toHaveValue('sum(x,');
-  await page.getByRole('tab', {name:'Terminal'}).click();
+  await page.getByRole('tab', {name: 'Terminal'}).click();
   await expect(screen).toContainText('shell ready');
   // The shell keeps its keys, but pane keys leave it instead of reaching VS Code.
   const shell = screen.locator('textarea');
   await expect(shell).toBeFocused();
   await shell.press('Control+l');
-  expect(await page.evaluate(() => window.shell)).toMatchObject({action:'write', data:'\u000c'});
+  expect(await page.evaluate(() => window.shell)).toMatchObject({action: 'write', data: '\u000c'});
   await expect(shell).toBeFocused();
   await shell.press('Control+2');
   await expect(draft).toBeFocused();
   await draft.press('Shift+Alt+m');
   await expect(shell).toBeFocused();
-  await post({id:first, reason:'Terminal closed.'});
-  await page.getByRole('button', {name:'New terminal'}).click();
+  await post({id: first, reason: 'Terminal closed.'});
+  await page.getByRole('button', {name: 'New terminal'}).click();
   await expect.poll(() => page.evaluate(() => window.shell.id)).not.toBe(first);
-  await post({id:first, bytes:'late'});
-  await post({id:await page.evaluate(() => window.shell.id), bytes:'new shell'});
+  await post({id: first, bytes: 'late'});
+  await post({id: await page.evaluate(() => window.shell.id), bytes: 'new shell'});
   await expect(screen).toContainText('new shell');
   await expect(screen).not.toContainText('late');
 });
@@ -399,41 +490,49 @@ test('Source publishes only the UTF-16 range used by Run Selection', async ({pag
   const prefix = '# før 🌊\n';
   const code = 'x <- "Æø🧪"\nprint(x)';
   const text = (prefix + code + '\nstop()').replaceAll('\n', '\r\n');
-  await page.evaluate(text => window.postMessage({type:'document', text,
-    crlf:true, version:9}, location.origin), text);
+  await page.evaluate(
+    text => window.postMessage({type: 'document', text, crlf: true, version: 9}, location.origin),
+    text
+  );
   const script = page.locator('#script');
   await expect(script).toHaveValue(text.replaceAll('\r\n', '\n'));
   await script.focus();
-  const start = prefix.length, end = start + code.length;
+  const start = prefix.length,
+    end = start + code.length;
   await script.evaluate((el, [start, end]) => el.setSelectionRange(start, end), [start, end]);
-  await expect.poll(() => page.evaluate(() => window.selection)).toEqual({type:'selection', version:9, start, end});
+  await expect.poll(() => page.evaluate(() => window.selection)).toEqual({type: 'selection', version: 9, start, end});
   await script.press('Control+Enter');
   await expect.poll(() => page.evaluate(() => window.execute?.code)).toBe(code);
   await expect(script).toBeFocused();
   await script.press('ArrowLeft');
-  await expect.poll(() => page.evaluate(() => window.selection)).toEqual({type:'selection', version:9, start, end:start});
+  await expect
+    .poll(() => page.evaluate(() => window.selection))
+    .toEqual({type: 'selection', version: 9, start, end: start});
 });
 
 test('Packages keeps the last list during a failed read and recovers in the same session', async ({page}) => {
-  const packages = page.getByRole('tab', {name:'Packages'});
+  const packages = page.getByRole('tab', {name: 'Packages'});
   const status = page.locator('#package-status');
-  const reply = result => page.evaluate(result =>
-    window.postMessage({type:'packages', session:'fixture', ...result}, location.origin), result);
+  const reply = result =>
+    page.evaluate(
+      result => window.postMessage({type: 'packages', session: 'fixture', ...result}, location.origin),
+      result
+    );
   await packages.click();
   await expect(status).toHaveText('Loading packages…');
-  await reply({packages:[{name:'stats', version:'4.4.2'}]});
+  await reply({packages: [{name: 'stats', version: '4.4.2'}]});
   const library = page.locator('#library');
   await expect(library).toContainText('stats');
-  await page.getByRole('tab', {name:'Plots'}).click();
+  await page.getByRole('tab', {name: 'Plots'}).click();
   await packages.click();
-  await reply({session:'old', packages:[]});
+  await reply({session: 'old', packages: []});
   await expect(status).toHaveText('Loading packages…');
-  await reply({error:'R is busy'});
+  await reply({error: 'R is busy'});
   await expect(status).toContainText('Showing previous packages. R is busy');
   await expect(library).toContainText('stats');
-  await page.getByRole('button', {name:'Retry'}).click();
+  await page.getByRole('button', {name: 'Retry'}).click();
   await expect(status).toHaveText('Loading packages…');
-  await reply({packages:[{name:'utils', version:'4.4.2'}]});
+  await reply({packages: [{name: 'utils', version: '4.4.2'}]});
   await expect(status).toBeHidden();
   await expect(library).toContainText('utils');
   await expect(library).not.toContainText('stats');
@@ -441,58 +540,92 @@ test('Packages keeps the last list during a failed read and recovers in the same
 
 test('Inspect keeps focus by name and shows a bounded preview without executing R', async ({page}) => {
   const send = data => page.evaluate(data => window.postMessage(data, location.origin), data);
-  await send({type:'command', id:3, origin:'user', text:'df <- mtcars', started:'12:00', status:'completed'});
-  const df = {name:'df',kind:'data.frame',preview:'mpg, cyl',rows:32,cols:2};
-  await send({type:'snapshot', count:2, objects:[df,{name:'x',kind:'integer',length:4,sample:'1, 2, 3, 4'}]});
-  await expect(page.getByRole('button', {name:'Inspect x'})).toContainText('1, 2, 3, 4');
-  const arrow = page.getByRole('button',{name:'Inspect df'});
+  await send({type: 'command', id: 3, origin: 'user', text: 'df <- mtcars', started: '12:00', status: 'completed'});
+  const df = {name: 'df', kind: 'data.frame', preview: 'mpg, cyl', rows: 32, cols: 2};
+  await send({
+    type: 'snapshot',
+    count: 2,
+    objects: [df, {name: 'x', kind: 'integer', length: 4, sample: '1, 2, 3, 4'}]
+  });
+  await expect(page.getByRole('button', {name: 'Inspect x'})).toContainText('1, 2, 3, 4');
+  const arrow = page.getByRole('button', {name: 'Inspect df'});
   await arrow.click();
-  expect(await page.evaluate(() => window.detail)).toEqual({type:'detail', name:'df', command:3, session:'fixture'});
-  await send({type:'detail', name:'df'});
+  expect(await page.evaluate(() => window.detail)).toEqual({
+    type: 'detail',
+    name: 'df',
+    command: 3,
+    session: 'fixture'
+  });
+  await send({type: 'detail', name: 'df'});
   await expect(page.getByText('Loading preview…')).toBeVisible();
-  await send({type:'detail', name:'df', detail:{total:2, fields:[{name:'mpg',kind:'double',preview:'21, 22.8, …'}]}});
+  await send({
+    type: 'detail',
+    name: 'df',
+    detail: {total: 2, fields: [{name: 'mpg', kind: 'double', preview: '21, 22.8, …'}]}
+  });
   await expect(page.getByText('21, 22.8, …')).toBeVisible();
-  await send({type:'snapshot', count:2, objects:[{...df,name:'aa'},df]});
+  await send({type: 'snapshot', count: 2, objects: [{...df, name: 'aa'}, df]});
   await expect(arrow).toBeFocused();
   expect(await page.evaluate(() => window.execute?.code)).toBeUndefined();
 });
 
 test('A small table fills the pane and a dismissed summary cannot reopen it', async ({page}) => {
-  await page.setViewportSize({width:500,height:560});
-  const table = {title:'d', open:true, rows:5,total:5,cols:1,row:0,col:0,automatic:true,
-    names:['1','2','3','4','5'], columns:[{name:'d',kind:'integer',shape:'number',cells:['1','2','3','4','5']}]};
-  const reply = table => page.evaluate(table => window.postMessage({type:'table',table},location.origin),table);
+  await page.setViewportSize({width: 500, height: 560});
+  const table = {
+    title: 'd',
+    open: true,
+    rows: 5,
+    total: 5,
+    cols: 1,
+    row: 0,
+    col: 0,
+    automatic: true,
+    names: ['1', '2', '3', '4', '5'],
+    columns: [{name: 'd', kind: 'integer', shape: 'number', cells: ['1', '2', '3', '4', '5']}]
+  };
+  const reply = table => page.evaluate(table => window.postMessage({type: 'table', table}, location.origin), table);
   await reply(table);
   const grid = page.locator('#grid');
   const cell = page.locator('#cells td').first();
   await expect(cell).toBeInViewport();
-  expect((await cell.boundingBox()).width).toBeGreaterThan((await grid.boundingBox()).width * .75);
-  await page.getByRole('button',{name:'Filter d',exact:true}).click();
+  expect((await cell.boundingBox()).width).toBeGreaterThan((await grid.boundingBox()).width * 0.75);
+  await page.getByRole('button', {name: 'Filter d', exact: true}).click();
   await expect(cell).toBeInViewport();
-  await page.getByRole('button',{name:'Close column tools'}).click();
-  await reply({...table,open:false,facet:{col:0,missing:0,distinct:5,values:[],bins:[]}});
+  await page.getByRole('button', {name: 'Close column tools'}).click();
+  await reply({...table, open: false, facet: {col: 0, missing: 0, distinct: 5, values: [], bins: []}});
   await expect.poll(() => page.evaluate(() => window.table.facet ?? null)).toBeNull();
   await expect(page.locator('#distribution')).toBeHidden();
-  await reply({...table,open:false});
-  await expect(grid).not.toHaveAttribute('aria-busy','true');
+  await reply({...table, open: false});
+  await expect(grid).not.toHaveAttribute('aria-busy', 'true');
 });
 
 test('Grid geometry follows the actual visible rows when expanding and restoring', async ({page}) => {
-  const names = Array.from({length:100}, (_, i) => String(i + 1));
-  const table = {title:'d', open:true, rows:100, total:100, cols:2, row:0, col:0, automatic:true, names,
-    columns:['d','l'].map(name => ({name,kind:'integer',shape:'number',cells:names}))};
-  await page.evaluate(table => window.postMessage({type:'table',table},location.origin),table);
+  const names = Array.from({length: 100}, (_, i) => String(i + 1));
+  const table = {
+    title: 'd',
+    open: true,
+    rows: 100,
+    total: 100,
+    cols: 2,
+    row: 0,
+    col: 0,
+    automatic: true,
+    names,
+    columns: ['d', 'l'].map(name => ({name, kind: 'integer', shape: 'number', cells: names}))
+  };
+  await page.evaluate(table => window.postMessage({type: 'table', table}, location.origin), table);
   const range = page.locator('#range');
   await expect(range).toContainText('of 100');
   const before = await range.textContent();
-  const visible = () => page.locator('#grid').evaluate(grid => {
-    const bottom = grid.getBoundingClientRect().top + grid.clientHeight;
-    return [...grid.querySelectorAll('tbody tr')].filter(row => row.getBoundingClientRect().bottom <= bottom).length;
-  });
+  const visible = () =>
+    page.locator('#grid').evaluate(grid => {
+      const bottom = grid.getBoundingClientRect().top + grid.clientHeight;
+      return [...grid.querySelectorAll('tbody tr')].filter(row => row.getBoundingClientRect().bottom <= bottom).length;
+    });
   expect(await visible()).toBeGreaterThanOrEqual(12);
-  await page.getByRole('button',{name:'Maximize table'}).click();
+  await page.getByRole('button', {name: 'Maximize table'}).click();
   await expect(range).not.toHaveText(before);
-  await expect(range).toHaveText('Rows 1–' + await visible() + ' of 100');
+  await expect(range).toHaveText('Rows 1–' + (await visible()) + ' of 100');
   await page.keyboard.press('Escape');
   await expect(range).toHaveText(before);
 });

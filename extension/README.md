@@ -22,6 +22,23 @@ For this preview, use synthetic data. R runs with your account’s permissions.
 | Revisit a command | Open **History** with **Ctrl+4**. **Ctrl+L** clears the Console display and keeps History |
 | Switch to a shell | Choose **Terminal** beside **Console**. **Ctrl+2** returns to the R prompt |
 
+## Bring your RStudio shortcuts
+
+Open an R4VS editor, run **R4VS: Import RStudio Shortcuts** from the Command Palette and pick `rstudio_bindings.json`. Look under `%APPDATA%\RStudio\keybindings` on Windows or `~/.config/rstudio/keybindings` on macOS and Linux. [RStudio saves your customizations](https://docs.posit.co/ide/user/ide/guide/productivity/custom-shortcuts.html). You can use the built-in defaults without a file.
+
+Review the changes and skipped commands before you choose **Import**. This replaces the previous import in the extension profile. **R4VS: Reset RStudio Shortcuts** restores defaults. Turn off `r4vs.rstudioKeys` to disable the profile. VS Code's global keybindings and your RStudio file stay unchanged.
+
+For example, this Windows/Linux file adds Ctrl+R for Run and clears the Console with F8.
+
+```json
+{
+  "executeCode": "Ctrl+Enter|Ctrl+R",
+  "consoleClear": "F8"
+}
+```
+
+An empty string unbinds a command. The 16 supported IDs cover Run with and without advancing, assignment, pipe, comments, Clear Console and pane focus. F1 help is fixed. Conflicts and unsupported key combinations on these commands stop the import. Use one chord per alternative. Ctrl+Alt is reserved for AltGr on Windows and Linux. Multi-step sequences, editor bindings and Addins remain open.
+
 ## Run a Shiny app
 
 With the `shiny` package installed, open a saved `app.R` and choose **Run App (Isolated Shiny)**. The app opens in the VS Code Integrated Browser in a separate window. You control **Share with Agent** on that page. Choose **Stop Shiny** in the status bar to end the app.

@@ -31,7 +31,9 @@ exports.run = async () => {
   await assert.rejects(vscode.lm.invokeTool('r4vs_execute', {
     input:{session, revision:revision + 1, code:'stop("wrong target")'}, toolInvocationToken:undefined
   }), /changed R session/);
-  assert.ok((await vscode.commands.getCommands(true)).includes('workbench.view.explorer'));
+  const commands = await vscode.commands.getCommands(true);
+  for (const command of ['workbench.view.explorer','r4vs.importShortcuts','r4vs.resetShortcuts'])
+    assert.ok(commands.includes(command), command);
   const inspect = input => vscode.lm.invokeTool('r4vs_inspect', {input: {session, ...input}, toolInvocationToken: undefined});
   const control = (action, revision) => vscode.lm.invokeTool('r4vs_shiny', {
     input:{session, action, revision}, toolInvocationToken:undefined

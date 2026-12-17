@@ -51,6 +51,16 @@
         "category": "R4VS"
       },
       {
+        "command": "r4vs.importShortcuts",
+        "title": "Import RStudio Shortcuts",
+        "category": "R4VS"
+      },
+      {
+        "command": "r4vs.resetShortcuts",
+        "title": "Reset RStudio Shortcuts",
+        "category": "R4VS"
+      },
+      {
         "command": "r4vs.start",
         "title": "Start R",
         "category": "R4VS"
@@ -104,7 +114,7 @@
         "r4vs.nativePipe": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Insert Pipe Operator (Ctrl+Shift+M, Cmd+Shift+M on macOS) types R's native `|>` instead of magrittr's `%>%`. Inside a ggplot2 chain it types `+`."
+          "markdownDescription": "Insert Pipe Operator (default Ctrl+Shift+M, Cmd+Shift+M on macOS) types R's native `|>` instead of magrittr's `%>%`. Inside a ggplot2 chain it types `+`."
         },
         "r4vs.sharedSurfaces": {
           "type": "array",

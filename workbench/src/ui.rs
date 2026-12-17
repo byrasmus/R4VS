@@ -1,7 +1,8 @@
+use super::shortcuts::{ALT, CTRL, Hotkey, Keymap, META, SHIFT, Surface};
 use super::{
-    ALT, CTRL, HISTORY_LIMIT, Hotkey, META, SHIFT, Surface, byte_at_utf16, change, escape,
-    execution, help, highlight, history_cursor, next_window, operator_insertion, pipe_operator,
-    shortcut, split_topic, toggle_comment, topic_at, view_call,
+    HISTORY_LIMIT, byte_at_utf16, change, escape, execution, help, highlight, history_cursor,
+    next_window, operator_insertion, pipe_operator, split_topic, toggle_comment, topic_at,
+    view_call,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -22,6 +23,11 @@ extern "C" {
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Action<'a> {
     Start,
+    Shortcuts {
+        request: Option<&'a str>,
+        accepted: Vec<&'static str>,
+        error: Option<String>,
+    },
     StopShiny {
         session: &'a str,
         id: u32,
@@ -250,6 +256,12 @@ impl Command {
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Message {
     Refresh,
+    Shortcuts {
+        request: Option<String>,
+        #[serde(default)]
+        preview: bool,
+        bindings: Vec<(String, String)>,
+    },
     Shiny {
         id: Option<u32>,
     },
@@ -358,6 +370,7 @@ struct Ui {
     save: bool,
     crlf: bool,
     keys: bool,
+    shortcuts: Keymap,
     native_pipe: bool,
     session: String,
     shiny: Option<u32>,
@@ -1369,6 +1382,40 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             ui.load_table();
         }
         Message::Shiny { id } => ui.shiny = id,
+        Message::Shortcuts {
+            request,
+            bindings,
+            preview,
+        } => {
+            let mac = web_sys::window()
+                .unwrap()
+                .navigator()
+                .platform()
+                .is_ok_and(|p| p.starts_with("Mac"));
+            let (accepted, error) = match Keymap::resolve(&bindings, mac) {
+                Ok((map, accepted)) => {
+                    if !preview {
+                        ui.shortcuts = map;
+                    }
+                    (accepted, None)
+                }
+                Err(error) => {
+                    if request.is_none()
+                        && let Ok((defaults, _)) = Keymap::resolve(&[], mac)
+                    {
+                        ui.shortcuts = defaults;
+                    }
+                    (vec![], Some(error))
+                }
+            };
+            if request.is_some() || error.is_some() {
+                send(Action::Shortcuts {
+                    request: request.as_deref(),
+                    accepted,
+                    error,
+                });
+            }
+        }
         Message::Preferences {
             keys,
             sharing,
@@ -1821,8 +1868,8 @@ fn run_shortcut(hotkey: Hotkey, id: &str) {
         }
         Hotkey::InsertAssignment => insert_operator(id, false),
         Hotkey::InsertPipe => insert_operator(id, true),
-        Hotkey::CommentLines if id == "script" => toggle_comment_lines(),
-        Hotkey::CommentLines => {}
+        Hotkey::CommentLines => toggle_comment_lines(),
+        Hotkey::BlockExternalTerminal => {}
         Hotkey::Help => {
             let editor = area(id);
             let position = editor.selection_start().unwrap().unwrap();
@@ -1861,14 +1908,12 @@ fn keyboard(event: KeyboardEvent) {
         | (u8::from(event.alt_key()) * ALT)
         | (u8::from(event.shift_key()) * SHIFT)
         | (u8::from(event.meta_key()) * META);
-    let mac = web_sys::window()
-        .unwrap()
-        .navigator()
-        .platform()
-        .is_ok_and(|p| p.starts_with("Mac"));
-    let command = profile
-        .then(|| shortcut(surface, &key, modifiers, mac))
-        .flatten();
+    let command = UI.with_borrow(|ui| {
+        if !profile || event.get_modifier_state("AltGraph") {
+            return None;
+        }
+        ui.shortcuts.lookup(surface, &key, modifiers)
+    });
     if let Some(command) = command {
         run_shortcut(command, &id);
         event.prevent_default();

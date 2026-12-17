@@ -37,6 +37,10 @@ try {
 }
 ```
 
+## Refresh RStudio shortcuts
+
+Run `./workbench/refresh-shortcuts.ps1` in PowerShell 7.3+ to regenerate [the default bindings](workbench/src/shortcuts.txt). Only this maintainer step accesses GitHub. Each row gives the RStudio command ID, Windows/Linux keys and macOS keys. Review the pinned tag, digest, platform conditions and [Posit reference](https://docs.posit.co/ide/user/ide/reference/shortcuts.html) before updating. For a new operation, map its ID and scope in [shortcuts.rs](workbench/src/shortcuts.rs), run the script with `-Add commandId`, then test the resulting action and focus. Missing, conditional or ambiguous bindings require review.
+
 ## Test an installed preview
 
 Use the build prerequisites above and Microsoft's [vsce](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#platformspecific-extensions) CLI on PATH (tested with `@vscode/vsce` 4.1.1). Build on the target host with matching Node, Rust, R and jsonlite architecture. Supply a trusted, reviewed, installed jsonlite directory for that R build. Packaging executes its code and includes its native library. Use only a disposable local profile under the [distribution hold](docs/DEPENDENCIES.md#distribution-hold).

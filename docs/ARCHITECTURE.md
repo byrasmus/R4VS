@@ -17,6 +17,14 @@ Microsoft VS Code on workspace host
 
 The workbench is a custom text editor for R scripts. Rust renders the panes with semantic HTML and CSS. TypeScript applies edits to the shared VS Code document and relays messages. The current build uses one interactive R process and supervisor per window, started with the first workbench. A stopped or crashed session is never restarted automatically. R is launched once with --vanilla --slave and a fixed embedded R helper. Code arrives as data over stdin. No project startup files, saved workspaces, socket, public port, cloud or workspace serialization. R evaluates expressions sequentially in .GlobalEnv. The helper has its own environment, plus one attached entry, tools:r4vs, that provides View(). The extension host waits asynchronously. A native agent and a human share all side effects.
 
+## RStudio keyboard profile
+
+The client owns keyboard layout and modifiers, including when the workspace host is remote. Refresh the default profile from a reviewed RStudio tag during development. Ship only the key combinations for implemented command IDs. Build and startup work offline. The Rust workbench resolves defaults and user overrides once per preferences change. Only a typed workbench action can run. Never dispatch a command named in an imported file to VS Code, R or the shell.
+
+“Run my selection with my usual shortcut” and “run my selection” use the same selected Source and execution path. The native status tool supplies the session, revision and selection handle. Native execution approval covers the exact code. Check Console and Environment in that session after execution. Reject stale selection, project, busy session or withdrawn consent. Interrupt and recovery stay with the Console. Moving a binding cannot grant execution or inspection permission.
+
+For “import my RStudio shortcuts”, the user or native agent invokes the same VS Code command. Only the user picks a file and approves replacement after reviewing the resolved changes. Tie review to the active editor and current profile. Cancellation or an invalid profile leaves the previous bindings in place. Keep paths and file contents out of agent context. Verify with a manual gesture and inspect the resulting operation through native tools. A signed-in agent trial for import, refusal, stale state and recovery remains required.
+
 ## Shiny launch
 
 The editor command and native tool share [one operation](../extension/src/shiny.ts). They require a saved active app.R in the trusted local project and the original idle session. Native approval binds the session, document, revision and launch state. The [Rust supervisor](../runtime/src/shiny.rs) starts a separate R process in the app directory. Only the marked launch callback from shiny::runApp supplies the loopback port. Closing its control pipe stops this process. Stopping the interactive session also stops its app.

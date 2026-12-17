@@ -29,6 +29,7 @@ test.beforeEach(async ({page}) => {
     window.acquireVsCodeApi = () => ({
       postMessage(message) {
         if (message.type === 'ready') {
+          window.postMessage({type:'shortcuts', bindings:[]}, location.origin);
           window.postMessage({type:'preferences', keys:true, sharing:false, nativePipe:true}, location.origin);
           window.postMessage({type:'state', phase:'ready', session:'fixture', label:'R'}, location.origin);
         } else if (message.type === 'explorer') {
@@ -38,7 +39,7 @@ test.beforeEach(async ({page}) => {
         } else if (message.type === 'edit') {
           window.edit = message;
           window.postMessage({type:'ack', version:message.version + 1}, location.origin);
-        } else if (['selection','execute','respond','detail','table','stopshiny'].includes(message.type)) {
+        } else if (['selection','execute','respond','detail','table','stopshiny','shortcuts'].includes(message.type)) {
           window[message.type] = message;
         }
       }
@@ -69,6 +70,33 @@ test('Explorer shortcut preserves the output selection and Console draft', async
   expect(await page.evaluate(() => window.nativeView)).toBe('explorer');
   await expect(tabs.last()).toHaveAttribute('aria-selected', 'true');
   await expect(input).toHaveValue('sum(x,');
+});
+
+test('Review is inert, import replaces keys and reset restores defaults without losing a draft', async ({page}) => {
+  const notify = (bindings, request) => page.evaluate(data =>
+    window.dispatchEvent(new MessageEvent('message', {data})), {type:'shortcuts', bindings, request, preview:!!request});
+  const bindings = [['insertAssignmentOperator','F8|F9'], ['activateConsole',''], ['unknown','F10']];
+  const input = page.locator('#input');
+  await input.fill('ø');
+  await notify(bindings, 'preview');
+  expect(await page.evaluate(() => window.shortcuts.accepted)).toEqual(['activateConsole','insertAssignmentOperator']);
+  await input.press('F8');
+  await expect(input).toHaveValue('ø');
+  await notify(bindings);
+  await input.press('Alt+-');
+  await expect(input).toHaveValue('ø');
+  await input.press('F9');
+  await expect(input).toHaveValue('ø <- ');
+  await notify([['activateSource','Ctrl+2']], 'conflict');
+  expect(await page.evaluate(() => window.shortcuts.error)).toContain('conflicts');
+  await input.pressSequentially('x');
+  await input.press('F8');
+  await expect(input).toHaveValue('ø <- x <- ');
+  await notify([]);
+  await input.pressSequentially('y');
+  await input.press('Alt+-');
+  await expect(input).toHaveValue('ø <- x <- y <- ');
+  await expect(input).toBeFocused();
 });
 
 test('RStudio operator keys type spaced assignment, pipe and ggplot + in Console and Source', async ({page}) => {

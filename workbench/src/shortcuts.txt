@@ -1,0 +1,16 @@
+activateConsole Ctrl+2 Ctrl+2
+activateEnvironment Ctrl+8 Ctrl+8
+activateFiles Ctrl+5 Ctrl+5
+activateHelp Ctrl+3 Ctrl+3
+activateHistory Ctrl+4 Ctrl+4
+activatePackages Ctrl+7 Ctrl+7
+activatePlots Ctrl+6 Ctrl+6
+activateSource Ctrl+1 Ctrl+1
+activateTerminal Alt+Shift+M Alt+Shift+M
+activateViewer Ctrl+9 Ctrl+9
+commentUncomment Ctrl+Shift+C Meta+Shift+C
+consoleClear Ctrl+L Ctrl+L
+executeCode Ctrl+Enter Meta+Enter
+executeCodeWithoutMovingCursor Alt+Enter Alt+Enter
+insertAssignmentOperator Alt+- Alt+-
+insertPipeOperator Ctrl+Shift+M Meta+Shift+M

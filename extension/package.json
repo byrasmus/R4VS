@@ -3,6 +3,7 @@
   "displayName": "R4VS — Rust-powered R IDE for Visual Studio Code",
   "description": "Built in Rust. Designed for R. Integrated with native AI agents.",
   "version": "0.0.1",
+  "icon": "resources/icon.png",
   "license": "GPL-3.0-only",
   "repository": {
     "type": "git",
@@ -40,7 +41,7 @@
         {
           "id": "r4vs-chat",
           "title": "Chat",
-          "icon": "$(comment-discussion)"
+          "icon": "resources/activity-icon.svg"
         }
       ]
     },

@@ -29,12 +29,15 @@ test.beforeEach(async ({page}) => {
     window.acquireVsCodeApi = () => ({
       postMessage(message) {
         if (message.type === 'ready') {
-          window.postMessage({type:'preferences', keys:true, sharing:false}, location.origin);
+          window.postMessage({type:'preferences', keys:true, sharing:false, nativePipe:true}, location.origin);
           window.postMessage({type:'state', phase:'ready', session:'fixture', label:'R'}, location.origin);
         } else if (message.type === 'explorer') {
           window.nativeView = message.type;
         } else if (message.type === 'terminal') {
           window.shell = message;
+        } else if (message.type === 'edit') {
+          window.edit = message;
+          window.postMessage({type:'ack', version:message.version + 1}, location.origin);
         } else if (['selection','execute','respond','detail','table','stopshiny'].includes(message.type)) {
           window[message.type] = message;
         }
@@ -57,7 +60,7 @@ test('Explorer shortcut preserves the output selection and Console draft', async
   await input.press('Control+Alt+5');
   expect(await page.evaluate(() => window.nativeView)).toBeUndefined();
   const keys = enabled => page.evaluate(keys =>
-    window.dispatchEvent(new MessageEvent('message', {data:{type:'preferences', keys, sharing:false}})), enabled);
+    window.dispatchEvent(new MessageEvent('message', {data:{type:'preferences', keys, sharing:false, nativePipe:true}})), enabled);
   await keys(false);
   await input.press('Control+5');
   expect(await page.evaluate(() => window.nativeView)).toBeUndefined();
@@ -68,6 +71,39 @@ test('Explorer shortcut preserves the output selection and Console draft', async
   await expect(input).toHaveValue('sum(x,');
 });
 
+test('RStudio operator keys type spaced assignment, pipe and ggplot + in Console and Source', async ({page}) => {
+  const notify = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
+  const input = page.locator('#input');
+  await input.fill('x');
+  await input.press('Alt+-');
+  await input.pressSequentially('1:3 ');
+  await input.press('ControlOrMeta+Shift+M');
+  await expect(input).toHaveValue('x <- 1:3 |> ');
+  await notify({type:'preferences', keys:true, sharing:false, nativePipe:false});
+  await input.press('ControlOrMeta+Shift+M');
+  await expect(input).toHaveValue('x <- 1:3 |> %>% ');
+  // AltGr arrives as Ctrl+Alt on Windows. The pipe takes Cmd on macOS and Ctrl elsewhere.
+  await input.press('Control+Alt+-');
+  await input.press(process.platform === 'darwin' ? 'Control+Shift+M' : 'Meta+Shift+M');
+  await expect(input).toHaveValue('x <- 1:3 |> %>% ');
+  await notify({type:'preferences', keys:false, sharing:false, nativePipe:true});
+  await input.press('Alt+-');
+  await input.press('ControlOrMeta+Shift+M');
+  await expect(input).toHaveValue('x <- 1:3 |> %>% ');
+  await notify({type:'preferences', keys:true, sharing:false, nativePipe:true});
+  const script = page.locator('#script');
+  await script.fill('p <- ggplot(df, aes(x, y))');
+  await script.press('End');
+  await script.press('ControlOrMeta+Shift+M');
+  await expect(script).toHaveValue('p <- ggplot(df, aes(x, y)) + ');
+  await expect.poll(() => page.evaluate(() => window.edit?.text)).toBe(' + ');
+  await script.fill('ø');
+  await script.press('ControlOrMeta+A');
+  await script.press('Alt+-');
+  await expect(script).toHaveValue(' <- ');
+  await expect(script).toBeFocused();
+});
+
 test('only plain Console Escape targets the current Shiny launch and preserves the draft', async ({page}) => {
   const input = page.locator('#input');
   const notify = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
@@ -76,10 +112,10 @@ test('only plain Console Escape targets the current Shiny launch and preserves t
   await notify({type:'shiny', id:42});
   await page.locator('#script').press('Escape');
   await input.press('Shift+Escape');
-  await notify({type:'preferences', keys:false, sharing:false});
+  await notify({type:'preferences', keys:false, sharing:false, nativePipe:true});
   await input.press('Escape');
   expect(await page.evaluate(() => window.stopshiny)).toBeUndefined();
-  await notify({type:'preferences', keys:true, sharing:false});
+  await notify({type:'preferences', keys:true, sharing:false, nativePipe:true});
   await input.press('Escape');
   expect(await page.evaluate(() => window.stopshiny)).toEqual({type:'stopshiny', session:'fixture', id:42});
   await expect(input).toHaveValue('sum(1,');

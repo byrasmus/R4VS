@@ -1,0 +1,42 @@
+/.local/
+/target/
+/extension/node_modules/
+/extension/out/
+*.vsix
+.Rproj.user/
+.Rhistory
+.Renviron
+Rplots.pdf
+
+# Internal planning and agent instructions (local only)
+/AGENTS.md
+/CLAUDE.md
+/.github/copilot-instructions.md
+/docs/PRODUCT_SPEC.md
+/docs/DESIGN_SPEC.md
+/docs/FEATURE_PARITY.md
+/docs/PERFORMANCE.md
+/docs/TEST_PLAN.md
+/docs/ROADMAP.md
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# R data and local state
+.Ruserdata
+*.RData
+*.rds
+
+# Personal tool settings
+.claude/settings.local.json
+CLAUDE.local.md
+.vscode-test/
+
+# OS and logs
+.DS_Store
+Thumbs.db
+*.log

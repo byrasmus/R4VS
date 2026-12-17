@@ -1,0 +1,309 @@
+const {test, expect} = require('@playwright/test');
+const path = require('node:path');
+
+// Serve the built webview entirely in memory. Only the VS Code message port is synthetic.
+test.beforeEach(async ({page}) => {
+  const assets = ['/resources/workbench.css', '/resources/host.js', '/out/r4vs_ui.js', '/out/r4vs_ui_bg.wasm',
+    '/node_modules/@xterm/xterm/css/xterm.css', '/node_modules/@xterm/xterm/lib/xterm.mjs',
+    '/node_modules/@xterm/addon-fit/lib/addon-fit.mjs'];
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== 'https://r4vs.test') return route.abort();
+    if (assets.includes(url.pathname)) {
+      return route.fulfill({path: path.join(__dirname, '../..', url.pathname)});
+    }
+    if (url.pathname !== '/') return route.abort();
+    return route.fulfill({contentType: 'text/html', body: `<!doctype html>
+      <meta charset="utf-8">
+      <link rel="stylesheet" href="/node_modules/@xterm/xterm/css/xterm.css">
+      <link rel="stylesheet" href="/resources/workbench.css">
+      <style>:root {
+        --vscode-editor-background:#1f1f1f; --vscode-sideBar-background:#181818;
+        --vscode-editor-foreground:#ccc; --vscode-descriptionForeground:#aaa;
+        --vscode-focusBorder:#0078d4; --vscode-font-family:system-ui;
+        --vscode-editor-font-size:14px; --vscode-editor-font-family:monospace;
+      }</style>
+      <body class="vscode-dark"><script type="module" src="/resources/host.js"></script>`});
+  });
+  await page.addInitScript(() => {
+    window.acquireVsCodeApi = () => ({
+      postMessage(message) {
+        if (message.type === 'ready') {
+          window.postMessage({type:'preferences', keys:true, sharing:false}, location.origin);
+          window.postMessage({type:'state', phase:'ready', session:'fixture', label:'R'}, location.origin);
+        } else if (message.type === 'explorer') {
+          window.nativeView = message.type;
+        } else if (message.type === 'terminal') {
+          window.shell = message;
+        } else if (['selection','execute','respond','detail','table','stopshiny'].includes(message.type)) {
+          window[message.type] = message;
+        }
+      }
+    });
+  });
+  await page.goto('https://r4vs.test/');
+  await expect(page.locator('#desk')).toHaveAttribute('data-phase', 'ready');
+});
+
+test('Explorer shortcut preserves the output selection and Console draft', async ({page}) => {
+  const tabs = page.getByRole('tablist', {name:'Output'}).getByRole('tab');
+  await expect(tabs).toHaveText(['Plots', 'Packages', 'Help', 'Viewer']);
+  await tabs.last().click();
+  await page.keyboard.press('ArrowRight');
+  await expect(tabs.first()).toBeFocused();
+  await page.keyboard.press('ArrowLeft');
+  const input = page.locator('#input');
+  await input.fill('sum(x,');
+  await input.press('Control+Alt+5');
+  expect(await page.evaluate(() => window.nativeView)).toBeUndefined();
+  const keys = enabled => page.evaluate(keys =>
+    window.dispatchEvent(new MessageEvent('message', {data:{type:'preferences', keys, sharing:false}})), enabled);
+  await keys(false);
+  await input.press('Control+5');
+  expect(await page.evaluate(() => window.nativeView)).toBeUndefined();
+  await keys(true);
+  await input.press('Control+5');
+  expect(await page.evaluate(() => window.nativeView)).toBe('explorer');
+  await expect(tabs.last()).toHaveAttribute('aria-selected', 'true');
+  await expect(input).toHaveValue('sum(x,');
+});
+
+test('only plain Console Escape targets the current Shiny launch and preserves the draft', async ({page}) => {
+  const input = page.locator('#input');
+  const notify = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
+  await input.fill('sum(1,');
+  await input.press('Escape');
+  await notify({type:'shiny', id:42});
+  await page.locator('#script').press('Escape');
+  await input.press('Shift+Escape');
+  await notify({type:'preferences', keys:false, sharing:false});
+  await input.press('Escape');
+  expect(await page.evaluate(() => window.stopshiny)).toBeUndefined();
+  await notify({type:'preferences', keys:true, sharing:false});
+  await input.press('Escape');
+  expect(await page.evaluate(() => window.stopshiny)).toEqual({type:'stopshiny', session:'fixture', id:42});
+  await expect(input).toHaveValue('sum(1,');
+  await expect(input).toBeFocused();
+});
+
+test('a refused Console continuation keeps the editable draft and its original prompt', async ({page}) => {
+  const input = page.locator('#input');
+  const state = (phase, continuation) => page.evaluate(data => window.postMessage(data, location.origin),
+    {type:'state', phase, continuation, session:'fixture', label:'R'});
+  await page.evaluate(() => window.postMessage({type:'shiny', id:23}, location.origin));
+  await input.fill('sum(');
+  await input.press('Enter');
+  await input.press('Escape');
+  await state('checking');
+  await input.press('Escape');
+  await state('continuation', 7);
+  await expect(input).toHaveValue('sum(\n');
+  await input.fill('sum(1,');
+  await input.press('Enter');
+  await state('checking');
+  await expect(page.locator('#state')).toHaveText('Checking input…');
+  await state('continuation', 7);
+  await page.evaluate(() => window.postMessage({type:'rejected', session:'fixture'}, location.origin));
+  await expect(input).toHaveValue('sum(1,');
+  await input.press('Escape');
+  await expect.poll(() => page.evaluate(() => window.execute?.cancel)).toBe(true);
+  expect(await page.evaluate(() => window.stopshiny)).toBeUndefined();
+  expect(await page.evaluate(() => window.execute.continuation)).toBe(7);
+  await state('cancelling');
+  await state('ready');
+  await expect(input).toHaveValue('');
+});
+
+test('Console keeps callback answers separate from commands and the next prompt', async ({page}) => {
+  const state = (phase, execution, request) => page.evaluate(data => window.postMessage(data, location.origin),
+    {type:'state', phase, session:'fixture', label:'R', execution, request});
+  const draft = page.locator('#input');
+  const answer = page.locator('#answer');
+  const interrupt = page.locator('#interrupt');
+  await draft.fill('sum(x,');
+  await state('waiting');
+  await expect(answer).toBeHidden();
+  await expect(interrupt).toBeHidden();
+  await expect(page.locator('#state')).toContainText('another tab');
+  const first = {prompt:1,kind:'input',question:'<b>Navn?</b>'};
+  await state('waiting', 42, first);
+  await expect(answer).toHaveAttribute('type','password');
+  await expect(page.locator('#question')).toHaveText(first.question);
+  await expect(draft).toBeHidden();
+  expect(await answer.evaluate(element => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain','1\r\n+2');
+    return element.dispatchEvent(new ClipboardEvent('paste',{cancelable:true,clipboardData}));
+  })).toBe(false);
+  await expect(page.locator('#state')).toContainText('Paste refused');
+  await expect(answer).toHaveValue('');
+  await answer.fill('Åse');
+  await answer.press('Enter');
+  expect(await page.evaluate(() => window.respond)).toEqual({
+    type:'respond',session:'fixture',execution:42,prompt:1,answer:'Åse',interrupt:false
+  });
+  await expect(answer).toBeDisabled();
+  await expect(answer).toHaveValue('');
+  await state('responding');
+  await state('waiting',42,first);
+  await expect(answer).toBeFocused();
+  await page.locator('#send-answer').click();
+  expect(await page.evaluate(() => window.respond.answer)).toBe('');
+  await state('waiting',42,{prompt:2,kind:'code',question:'Browse[1]>'});
+  await expect(page.locator('#warning')).toContainText('code');
+  await answer.fill('c');
+  await answer.press('Escape');
+  expect(await page.evaluate(() => window.respond)).toEqual({
+    type:'respond',session:'fixture',execution:42,prompt:2,answer:undefined,interrupt:true
+  });
+  await state('interrupting');
+  await expect(page.locator('#state')).toContainText('waiting for R');
+  await expect(page.locator('#question')).toBeEmpty();
+  await state('ready');
+  await expect(draft).toBeFocused();
+  await expect(draft).toHaveValue('sum(x,');
+  await draft.fill('x <- 10');
+  await state('waiting',42,{...first,prompt:3});
+  await answer.focus();
+  await page.keyboard.down('Enter');
+  await state('ready');
+  await expect(draft).toBeFocused();
+  await page.keyboard.down('Enter');
+  await page.keyboard.up('Enter');
+  await expect(draft).toHaveValue('x <- 10');
+  expect(await page.evaluate(() => window.execute?.code)).toBeUndefined();
+  await state('busy',43);
+  await draft.press('Escape');
+  expect(await page.evaluate(() => window.respond)).toMatchObject({execution:43,interrupt:true,prompt:undefined});
+});
+
+test('Terminal stays in the Console pane and rejects output from the previous shell', async ({page}) => {
+  const draft = page.locator('#input');
+  await draft.fill('sum(x,');
+  await page.getByRole('tab', {name:'Terminal'}).click();
+  const screen = page.locator('#terminal-screen');
+  await expect(screen.locator('textarea')).toBeFocused();
+  const first = await page.evaluate(() => window.shell.id);
+  const post = data => page.evaluate(data => window.postMessage({type:'terminal', ...data}, location.origin), data);
+  await post({id:first, bytes:'shell ready'});
+  await expect(screen).toContainText('shell ready');
+  await page.getByRole('tab', {name:'R Console'}).click();
+  await expect(draft).toHaveValue('sum(x,');
+  await draft.press('Shift+Alt+m');
+  await expect(screen).toContainText('shell ready');
+  await post({id:first, reason:'Terminal closed.'});
+  await page.getByRole('button', {name:'New terminal'}).click();
+  await expect.poll(() => page.evaluate(() => window.shell.id)).not.toBe(first);
+  await post({id:first, bytes:'late'});
+  await post({id:await page.evaluate(() => window.shell.id), bytes:'new shell'});
+  await expect(screen).toContainText('new shell');
+  await expect(screen).not.toContainText('late');
+});
+
+test('Source publishes only the UTF-16 range used by Run Selection', async ({page}) => {
+  const prefix = '# før 🌊\n';
+  const code = 'x <- "Æø🧪"\nprint(x)';
+  const text = (prefix + code + '\nstop()').replaceAll('\n', '\r\n');
+  await page.evaluate(text => window.postMessage({type:'document', name:'selection.R', text,
+    crlf:true, version:9}, location.origin), text);
+  const script = page.locator('#script');
+  await expect(script).toHaveValue(text.replaceAll('\r\n', '\n'));
+  await script.focus();
+  const start = prefix.length, end = start + code.length;
+  await script.evaluate((el, [start, end]) => el.setSelectionRange(start, end), [start, end]);
+  await expect.poll(() => page.evaluate(() => window.selection)).toEqual({type:'selection', version:9, start, end});
+  await script.press('Control+Enter');
+  await expect.poll(() => page.evaluate(() => window.execute?.code)).toBe(code);
+  await expect(script).toBeFocused();
+  await script.press('ArrowLeft');
+  await expect.poll(() => page.evaluate(() => window.selection)).toEqual({type:'selection', version:9, start, end:start});
+});
+
+test('Packages keeps the last list during a failed read and recovers in the same session', async ({page}) => {
+  const packages = page.getByRole('tab', {name:'Packages'});
+  const status = page.locator('#package-status');
+  const reply = result => page.evaluate(result =>
+    window.postMessage({type:'packages', session:'fixture', ...result}, location.origin), result);
+  await packages.click();
+  await expect(status).toHaveText('Loading packages…');
+  await reply({packages:[{name:'stats', version:'4.4.2'}]});
+  const library = page.locator('#library');
+  await expect(library).toContainText('stats');
+  await page.getByRole('tab', {name:'Plots'}).click();
+  await packages.click();
+  await reply({session:'old', packages:[]});
+  await expect(status).toHaveText('Loading packages…');
+  await reply({error:'R is busy'});
+  await expect(status).toContainText('Showing previous packages. R is busy');
+  await expect(library).toContainText('stats');
+  await page.getByRole('button', {name:'Retry'}).click();
+  await expect(status).toHaveText('Loading packages…');
+  await reply({packages:[{name:'utils', version:'4.4.2'}]});
+  await expect(status).toBeHidden();
+  await expect(library).toContainText('utils');
+  await expect(library).not.toContainText('stats');
+});
+
+test('Inspect keeps focus by name and shows a bounded preview without executing R', async ({page}) => {
+  const send = data => page.evaluate(data => window.postMessage(data, location.origin), data);
+  await send({type:'command', id:3, origin:'user', text:'df <- mtcars', started:'12:00', status:'completed'});
+  const df = {name:'df',kind:'data.frame',preview:'mpg, cyl',rows:32,cols:2};
+  await send({type:'snapshot', count:2, objects:[df,{name:'x',kind:'integer',length:4,sample:'1, 2, 3, 4'}]});
+  await expect(page.getByRole('button', {name:'Inspect x'})).toContainText('1, 2, 3, 4');
+  const arrow = page.getByRole('button',{name:'Inspect df'});
+  await arrow.click();
+  expect(await page.evaluate(() => window.detail)).toEqual({type:'detail', name:'df', command:3, session:'fixture'});
+  await send({type:'detail', name:'df'});
+  await expect(page.getByText('Loading preview…')).toBeVisible();
+  await send({type:'detail', name:'df', detail:{total:2, fields:[{name:'mpg',kind:'double',preview:'21, 22.8, …'}]}});
+  await expect(page.getByText('21, 22.8, …')).toBeVisible();
+  await send({type:'snapshot', count:2, objects:[{...df,name:'aa'},df]});
+  await expect(arrow).toBeFocused();
+  expect(await page.evaluate(() => window.execute?.code)).toBeUndefined();
+});
+
+test('A small table fills the pane and a dismissed summary cannot reopen it', async ({page}) => {
+  await page.setViewportSize({width:500,height:560});
+  const table = {title:'d', open:true, rows:5,total:5,cols:1,row:0,col:0,automatic:true,
+    names:['1','2','3','4','5'], columns:[{name:'d',kind:'integer',shape:'number',cells:['1','2','3','4','5']}]};
+  const reply = table => page.evaluate(table => window.postMessage({type:'table',table},location.origin),table);
+  await reply(table);
+  const grid = page.locator('#grid');
+  const cell = page.locator('#cells td').first();
+  await expect(cell).toBeInViewport();
+  expect((await cell.boundingBox()).width).toBeGreaterThan((await grid.boundingBox()).width * .75);
+  await page.getByRole('button',{name:'Filter d',exact:true}).click();
+  await expect(cell).toBeInViewport();
+  await page.getByRole('button',{name:'Close column tools'}).click();
+  await reply({...table,open:false,facet:{col:0,missing:0,distinct:5,values:[],bins:[]}});
+  await expect.poll(() => page.evaluate(() => window.table.facet ?? null)).toBeNull();
+  await expect(page.locator('#distribution')).toBeHidden();
+  await reply({...table,open:false});
+  await expect(grid).not.toHaveAttribute('aria-busy','true');
+});
+
+test('Grid geometry follows the actual visible rows when expanding and restoring', async ({page}) => {
+  const names = Array.from({length:100}, (_, i) => String(i + 1));
+  const table = {title:'d', open:true, rows:100, total:100, cols:2, row:0, col:0, automatic:true, names,
+    columns:['d','l'].map(name => ({name,kind:'integer',shape:'number',cells:names}))};
+  await page.evaluate(table => window.postMessage({type:'table',table},location.origin),table);
+  const range = page.locator('#range');
+  await expect(range).toContainText('of 100');
+  const before = await range.textContent();
+  const visible = () => page.locator('#grid').evaluate(grid => {
+    const bottom = grid.getBoundingClientRect().top + grid.clientHeight;
+    return [...grid.querySelectorAll('tbody tr')].filter(row => row.getBoundingClientRect().bottom <= bottom).length;
+  });
+  expect(await visible()).toBeGreaterThanOrEqual(12);
+  await page.getByRole('button',{name:'Maximize table'}).click();
+  await expect(range).not.toHaveText(before);
+  await expect(range).toHaveText('Rows 1–' + await visible() + ' of 100');
+  await page.keyboard.press('Escape');
+  await expect(range).toHaveText(before);
+});
+
+for (const pane of ['inspect', 'output']) {
+  test(`Visual check of ${pane}`, async ({page}) => {
+    await expect(page.locator('#' + pane)).toHaveScreenshot(pane + '.png');
+  });
+}

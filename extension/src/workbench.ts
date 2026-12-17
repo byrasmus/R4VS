@@ -1,0 +1,773 @@
+import * as vscode from 'vscode';
+import type { Reply } from './reply';
+import { EmbeddedTerminal } from './terminal';
+import { basename } from 'node:path';
+import { randomBytes } from 'node:crypto';
+
+type Binding = { name: string; kind: string; rows?: number; cols?: number; preview?: string; sample?: string; length?: number };
+type Detail = {total: number; fields: {name: string; kind: string; preview: string}[]};
+type Filter = {
+  col: number; name: string; text: string; values: string[];
+  min?: number; max?: number; missing?: boolean;
+};
+export type Selection = { sort?: number; down: boolean; search: string; filters: Filter[]; facet?: number };
+type Window = Selection & { row: number; col: number; full?: boolean };
+type SourceRange = {version: number; start: number; end: number};
+
+// Textareas use one UTF-16 unit per newline. VS Code counts both halves of CRLF.
+function sourcePosition(doc: vscode.TextDocument, offset: number) {
+  if (doc.eol === vscode.EndOfLine.LF) return doc.positionAt(offset);
+  let low = 0, high = doc.lineCount;
+  while (low + 1 < high) {
+    const line = Math.floor((low + high) / 2);
+    if (doc.offsetAt(new vscode.Position(line, 0)) - line <= offset) low = line;
+    else high = line;
+  }
+  return doc.positionAt(offset + low);
+}
+
+export function tableSelection(value: Selection): Selection {
+  const index = (n: number) => Number.isInteger(n) && n >= 0 && n < 2 ** 31;
+  const {sort, down, search, filters = [], facet} = value;
+  if (typeof search !== 'string' || typeof down !== 'boolean' || !index(sort ?? 0) || !index(facet ?? 0)
+    || !Array.isArray(filters)) throw new Error('Invalid table selection.');
+  return {search, sort, down, facet, filters: filters.map(({col, name, min, max, text = '', values = [], missing}) => {
+    if (!index(col) || typeof name !== 'string' || typeof text !== 'string' ||
+      !Array.isArray(values) || !values.every(v => typeof v === 'string') ||
+      (missing != null && typeof missing !== 'boolean') || !Number.isFinite(min ?? 0) || !Number.isFinite(max ?? 0) ||
+      (min != null && max != null && min > max)) throw new Error('Invalid column filter.');
+    return {col, name, min, max, text, values, missing};
+  })};
+}
+type Table = {
+  title: string; total: number; rows: number; cols: number; row: number; col: number;
+  facet?: object; names: string[]; columns: {name: string; kind: string; cells: (string | null)[]}[];
+};
+export type Query = { packages: object } | { help: { topic: string; package?: string } } | { table: Window }
+  | {object: {name:string; limit?:number}};
+export type ConsoleInput = {owner: number; console: string; continuation?: number} | {owner: number; cancel: number};
+export type ConsoleResponse = {owner:number; execution:number; prompt?:number} &
+  ({answer:string} | {interrupt:true});
+export type ConsoleOwner = {owner:number; panel:vscode.WebviewPanel; doc:vscode.TextDocument};
+type Callback = ConsoleOwner & {
+  id:number; last:number;
+  request?: {prompt:number; kind:'input' | 'code'; question:string};
+  sending?: 'answer' | 'interrupt';
+};
+export type Result<Plot = Uint8Array> = {
+  objects?: Binding[]; count: number; attached?: string[]; plot?: Plot; error?: string;
+  packages?: object[]; help?: object; table?: Table; detail?: Detail;
+};
+type Command = {
+  type: 'command'; id: number; text: string; origin: 'user' | 'agent'; started: string;
+  status: 'running' | 'completed' | 'error' | 'rejected'; durationMs?: number;
+};
+type Entry = Command | { type: 'output' | 'error'; text: string };
+
+export class Workbench implements vscode.CustomTextEditorProvider {
+  private nextOwner = 0;
+  private panels = new Map<vscode.WebviewPanel, vscode.TextDocument>();
+  private sourceRanges = new Map<vscode.WebviewPanel, SourceRange>();
+  private sourceRevision = 0;
+
+  private selectSource(panel: vscode.WebviewPanel, range?: SourceRange) {
+    const doc = this.panels.get(panel);
+    if (range && doc && range.version === doc.version && Number.isSafeInteger(range.start) &&
+        Number.isSafeInteger(range.end) && range.start >= 0 && range.end > range.start) {
+      this.sourceRanges.set(panel, {version:range.version, start:range.start, end:range.end});
+    } else if (!this.sourceRanges.delete(panel)) return;
+    if (panel.active) this.sourceRevision++;
+  }
+
+  private selectedSource() {
+    let active;
+    for (const [panel, range] of this.sourceRanges) {
+      const doc = this.panels.get(panel);
+      if (!panel.active || !panel.visible || !doc || doc.isClosed || doc.version !== range.version || !this.belongs(doc)) continue;
+      if (active) return;
+      active = {doc, range};
+    }
+    return active;
+  }
+
+  get sourceId() {
+    const tab = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+    if (tab instanceof vscode.TabInputCustom && tab.viewType === 'r4vs.workbench' &&
+        tab.uri.toString() === this.selectedSource()?.doc.uri.toString()) return this.sourceRevision;
+  }
+
+  sourceTarget(id: number | undefined) {
+    const selected = this.selectedSource();
+    if (!selected || id === undefined || id !== this.sourceId)
+      throw new Error('Missing or changed Source selection. Select the code again and refresh status.');
+    return this.sourceText(selected.doc, selected.range);
+  }
+
+  private sourceText(doc: vscode.TextDocument, {start, end}: SourceRange) {
+    const range = new vscode.Range(sourcePosition(doc, start), sourcePosition(doc, end));
+    const lines = range.end.line - range.start.line + Number(range.end.character > 0);
+    const code = doc.getText(range).replaceAll('\r\n', '\n');
+    if (code.length !== end - start || !code.isWellFormed()) throw new Error('Invalid Source selection. Select complete characters.');
+    return {doc, code, lines};
+  }
+
+  private entries: Entry[] = [];
+  private history: Command[] = [];
+  private state = { type: 'state', phase: 'off', label: '', session: '' };
+  private prompt?: {panel: vscode.WebviewPanel; id: number};
+  private active?: Callback;
+  private shinyId?: number;
+  private objects: Binding[] = [];
+  private expansion?: {name:string; detail?:Detail; error?:string};
+  private count = 0;
+  private attached: string[] = [];
+  // One session history across source editors, the viewer and native tool approvals.
+  private plots: {png: Uint8Array; command: Command; shared: boolean}[] = [];
+  private plotIndex = -1;
+  // Local buttons bind to the image. Model approvals also expire on intervening R code.
+  private selectionRevision = 0;
+  private revision = 0;
+
+  get executionRevision() { return this.revision; }
+  get waitingFor() {
+    if (this.prompt) return 'console';
+    if (!this.active?.sending) return this.active?.request?.kind;
+  }
+  get awaitingInput() { return !!this.waitingFor; }
+
+  callback(target: ConsoleOwner, {id, running, prompt, kind, question}: Reply<string>) {
+    if (running) {
+      if (this.active) return false;
+      this.active = {...target, id, last:0};
+    } else {
+      if (this.active?.id !== id || prompt !== this.active.last + 1 || !kind || question === undefined ||
+          (this.active.request && this.active.sending !== 'answer')) return false;
+      this.active = {...target, id, last:prompt, request:{prompt,kind,question}};
+    }
+    this.notifyPanels();
+    this.releaseCallback();
+    return true;
+  }
+
+  endCallback(id:number) {
+    if (this.active?.id !== id) return;
+    this.active = undefined;
+    this.notifyPanels();
+  }
+
+  private releaseCallback() {
+    const active = this.active;
+    if (!active || active.sending || this.connected(active.panel,active.doc)) return;
+    void this.respond(active).catch(error =>
+      vscode.window.showErrorMessage('Could not interrupt the detached Console. ' + error.message));
+  }
+
+  private async respond(active: Callback, answer?: string) {
+    const target = {owner:active.owner, execution:active.id, prompt:active.request?.prompt};
+    const sending: Callback = {...active, sending:answer === undefined ? 'interrupt' : 'answer'};
+    this.active = sending;
+    this.notifyPanels();
+    try {
+      await this.control(answer === undefined ? {...target,interrupt:true} : {...target,answer});
+    } catch (error) {
+      if (this.active !== sending) {
+        if (this.active?.id === active.id && this.connected(active.panel,active.doc)) throw error;
+        return;
+      }
+      this.active = active;
+      this.notifyPanels();
+      if (answer !== undefined) this.releaseCallback();
+      throw error;
+    }
+    // A newer callback or terminal result can arrive in the same stdout read as the acknowledgement.
+    if (this.active !== sending || answer === undefined) return;
+    this.active = {...active,request:undefined};
+    this.notifyPanels();
+    this.releaseCallback();
+  }
+
+  checkPrompt(sender: vscode.WebviewPanel | undefined, id: number | undefined) {
+    if (this.prompt?.id !== id || (this.prompt && this.prompt.panel !== sender))
+      throw new Error('Console prompt changed. Finish or cancel it in the original tab.');
+  }
+
+  invalidateApprovals() {
+    this.revision++;
+    this.sourceRevision++;
+    // A pending window fetch owns its generation until it completes.
+    if (this.viewId !== undefined) this.generation++;
+  }
+
+  connected(panel: vscode.WebviewPanel, doc: vscode.TextDocument) {
+    return this.panels.get(panel) === doc && this.belongs(doc);
+  }
+
+  disclosure(surface: 'console' | 'environment' | 'history') {
+    if (surface === 'history')
+      return `Share the origin, time, duration and status of ${this.history.length} recent commands. Code and output stay local.`;
+    if (surface === 'console')
+      return `Share ${this.entries.length} recent Console entries including commands, output and errors.`;
+    return `Share the count, expanded name and ${this.objects.length} object descriptions, including field names and function arguments. Sample values stay local.`;
+  }
+
+  checkObject(name:string) {
+    const index = this.objects.findIndex(item => item.name === name);
+    if (index < 0) throw new Error('Object unavailable in this Environment window.');
+    const item = this.objects[index];
+    if (!item || !(item.length != null || ['data.frame','list','lm','glm','summary.lm'].includes(item.kind)))
+      throw new Error('No safe preview for this binding.');
+  }
+
+  private showObject(expansion?: Workbench['expansion']) {
+    this.expansion = expansion;
+    this.broadcast({type:'detail', ...expansion});
+  }
+
+  async expand(name:string, read:() => Promise<Result>, origin:'user' | 'agent') {
+    const target = {name};
+    const revision = ++this.revision;
+    this.showObject(target);
+    try {
+      const {detail} = await read();
+      if (this.expansion !== target || revision !== this.revision || !detail)
+        throw new Error('Object changed. Inspect it again.');
+      // Keep the approved response local to the tool. Only render the visible preview.
+      const preview = origin === 'user' ? detail : {
+        total: detail.total,
+        fields: detail.fields.slice(0, 24).map(field => ({...field,
+          preview: field.preview.length > 160 ? field.preview.slice(0, 160) + '…' : field.preview}))
+      };
+      this.showObject({name, detail:preview});
+      return {name, ...detail};
+    } catch (error) {
+      if (this.expansion === target)
+        this.showObject({name, error:error instanceof Error ? error.message : String(error)});
+      if (origin === 'agent') throw error;
+      return undefined;
+    }
+  }
+
+  binding(name: string) {
+    const object = this.objects.find(item => item.name === name);
+    if (!object && this.count > this.objects.length)
+      throw new Error('The Environment list is incomplete. Cannot verify this object name.');
+    return object;
+  }
+
+  get plotId() {
+    return this.plots[this.plotIndex] && this.revision;
+  }
+
+  private plotMessage() {
+    const plot = this.plots[this.plotIndex];
+    return {type:'plot', page:this.plotIndex + 1, total:this.plots.length, id:plot && this.selectionRevision,
+      png:plot?.png, shared:plot?.shared ?? false};
+  }
+
+  private selectPlot(index: number) {
+    this.plotIndex = Math.min(index, this.plots.length - 1);
+    this.selectionRevision = ++this.revision;
+    this.broadcast(this.plotMessage());
+  }
+
+  plotTarget(move?: 'previous' | 'next') {
+    const index = this.plotIndex + (move === 'previous' ? -1 : move === 'next' ? 1 : 0);
+    const plot = this.plots[index];
+    if (!plot) throw new Error('No such plot. Refresh session status.');
+    const settings = vscode.workspace.getConfiguration('r4vs');
+    const available = settings.get<string[]>('sharedSurfaces')?.includes('console') &&
+      this.entries.includes(plot.command);
+    return {index, page:index + 1, total:this.plots.length, code:available ? plot.command.text : undefined};
+  }
+
+  plotForSharing(move?: 'previous' | 'next') {
+    const target = this.plotTarget(move);
+    const bytes = this.plots[target.index]!.png;
+    return {...target, bytes};
+  }
+
+  inspectPlot(move: 'previous' | 'next' | undefined, includeCode: boolean) {
+    const {index, page, total, code, bytes} = this.plotForSharing(move);
+    if (includeCode && !code) throw new Error('Drawing command unavailable or no longer shared. Request only the image.');
+    const image = vscode.LanguageModelDataPart.image(bytes, 'image/png');
+    this.plots[index]!.shared = true;
+    if (move) this.selectPlot(index);
+    else this.broadcast({type:'shared', id:this.selectionRevision});
+    return new vscode.LanguageModelToolResult([new vscode.LanguageModelTextPart(JSON.stringify({
+      plot:this.plotId, page, total, revision:this.revision, command:includeCode ? code : undefined
+    })), image]);
+  }
+
+  private async plotAction(action: string, id: number) {
+    const current = this.plots[this.plotIndex];
+    if (!current || id !== this.selectionRevision) throw new Error('The plot has changed. Select it again.');
+    if (action === 'export') {
+      const file = await vscode.window.showSaveDialog({filters:{'PNG image':['png']}, saveLabel:'Export plot'});
+      if (!file) return;
+      if (this.selectionRevision !== id || this.plots[this.plotIndex] !== current) throw new Error('Plot changed. Nothing was exported.');
+      await vscode.workspace.fs.writeFile(file, current.png);
+      return;
+    }
+    if (action === 'clear') {
+      this.plots.splice(this.plotIndex, 1);
+      this.selectPlot(this.plotIndex);
+    } else if (action === 'prev' || action === 'next') {
+      this.selectPlot(this.plotTarget(action === 'prev' ? 'previous' : 'next').index);
+    }
+  }
+  private layoutStarted = false;
+  private autoStart = true;
+  private viewer?: vscode.WebviewPanel;
+  private window?: Table;
+  private refresh?: 'loading' | 'failed' | {table: Table; selection: Selection};
+  private selection: Selection = {search: '', down: false, filters: []};
+  private generation = 0;
+
+  get viewId() {
+    return this.viewer && this.panels.has(this.viewer) && this.window && (!this.refresh || this.refresh === 'failed')
+      ? this.generation : undefined;
+  }
+
+  get viewerActive() {
+    const doc = this.viewer?.active && this.panels.get(this.viewer);
+    return !!doc && this.belongs(doc);
+  }
+
+  inspect(surface: string) {
+    switch (surface) {
+      case 'history': return {commands: this.history.map(({id, origin, started, durationMs, status}) =>
+        ({id, origin, started, durationMs, status})).reverse()};
+      case 'console': return {entries: this.entries.map(entry => entry.type === 'command'
+        ? {type:entry.type, id:entry.id, origin:entry.origin, text:entry.text} : entry)};
+      case 'environment': {
+        // Local vector samples need a separate, named detail approval.
+        const objects = this.objects.map(({name, kind, rows, cols, length, preview}) =>
+          ({name, kind, rows, cols, length, preview}));
+        const expanded = objects.find(item => item.name === this.expansion?.name)?.name;
+        return {count:this.count, objects, expanded};
+      }
+      case 'data': {
+        if (!this.window || this.viewId === undefined) throw new Error('No confirmed table window. Refresh session status.');
+        const {title, total, rows, cols, row, col, names, columns} = this.window;
+        return {title, total, rows, cols, row, col, stale: this.refresh === 'failed', ...this.selection,
+          summary: this.window.facet, names,
+          columns: columns.map(({name, kind, cells}) => ({name, kind, cells}))};
+      }
+      default: throw new Error('Unknown workbench surface.');
+    }
+  }
+
+  fullTableRequest(): Window {
+    if (this.viewId === undefined || this.refresh) throw new Error('Refresh the table before sharing all rows.');
+    return {...this.selection, row:0, col:0, full:true};
+  }
+
+  private async refreshTable(panel: vscode.WebviewPanel, doc: vscode.TextDocument, request: Window) {
+    const generation = ++this.generation;
+    this.refresh = 'loading';
+    try {
+      const {row, col} = request;
+      if (![row, col].every(n => Number.isInteger(n) && n >= 0 && n < 2 ** 31)) throw new Error('Invalid table window.');
+      const selection = tableSelection(request);
+      const {table} = await this.run({table: {row, col, ...selection}}, doc, this.state.session, panel);
+      if (this.viewer !== panel || generation !== this.generation) return;
+      if (!table) throw new Error('No table result.');
+      // Wasm skips intermediate windows if the filter changed during the query.
+      this.refresh = {table, selection};
+      if (!await panel.webview.postMessage({type:'table', table, generation}))
+        throw new Error('Data Viewer unavailable. Reopen the table.');
+    } catch (error) {
+      if (this.viewer !== panel || generation !== this.generation) return;
+      this.refresh = 'failed';
+      throw error;
+    }
+  }
+
+  private displayed(panel: vscode.WebviewPanel, generation: number) {
+    if (this.viewer !== panel || generation !== this.generation || typeof this.refresh !== 'object') return;
+    this.window = this.refresh.table;
+    this.selection = this.refresh.selection;
+    this.refresh = undefined;
+  }
+
+  applySelection(table: Table, selection: Selection) {
+    const panel = this.viewer;
+    if (!panel) throw new Error('Data Viewer closed.');
+    this.generation++;
+    this.refresh = undefined;
+    this.selection = selection;
+    this.window = table;
+    panel.reveal(panel.viewColumn);
+    void panel.webview.postMessage({type:'table', table, ...selection});
+  }
+
+  private showTable(table: Table, doc: vscode.TextDocument) {
+    this.generation++;
+    this.refresh = undefined;
+    this.window = table;
+    this.selection = {search: '', down: false, filters: []};
+    const title = 'View: ' + table.title;
+    if (this.viewer) {
+      this.viewer.title = title;
+      this.viewer.reveal(this.viewer.viewColumn);
+      if (this.panels.has(this.viewer)) void this.viewer.webview.postMessage({type:'table', table});
+      return;
+    }
+    const source = [...this.panels].find(([panel, file]) => file === doc && panel.visible);
+    const panel = vscode.window.createWebviewPanel('r4vs.data', title,
+      source?.[0].viewColumn ?? vscode.ViewColumn.Active, {retainContextWhenHidden:true});
+    this.viewer = panel;
+    panel.iconPath = new vscode.ThemeIcon('table');
+    this.connect(doc, panel, true);
+  }
+
+  constructor(private readonly root: vscode.Uri,
+              private readonly belongs: (doc: vscode.TextDocument) => boolean,
+              private readonly start: (doc: vscode.TextDocument) => Promise<void>,
+              private readonly run: (command: string | Query | ConsoleInput, doc: vscode.TextDocument, session: string,
+                                     sender?: vscode.WebviewPanel) => Promise<Result>,
+              private readonly stopApp: () => Promise<void>,
+              private readonly control: (command: ConsoleResponse) => Promise<void>) {}
+
+  shinyChanged(id?: number) {
+    this.shinyId = id;
+    this.broadcast({type:'shiny', id});
+  }
+
+  resolveCustomTextEditor(doc: vscode.TextDocument, panel: vscode.WebviewPanel) {
+    this.connect(doc, panel, false);
+    if (this.layoutStarted) return;
+    this.layoutStarted = true;
+    void this.layout(panel).catch(error => vscode.window.showWarningMessage('R4VS layout: ' + error.message));
+  }
+
+  private async layout(panel: vscode.WebviewPanel) {
+    const commands = await vscode.commands.getCommands(true);
+    if (!commands.includes('vscode.moveViews')) throw new Error('Use View: Move View to place Chat in the primary side bar.');
+    await vscode.commands.executeCommand('workbench.action.moveSideBarLeft');
+    await vscode.commands.executeCommand('vscode.moveViews', {
+      viewIds: ['workbench.panel.chat.view.copilot'], destinationId: 'workbench.view.extension.r4vs-chat'
+    });
+    await vscode.commands.executeCommand('workbench.action.closeAuxiliaryBar');
+    if (panel.visible) await vscode.commands.executeCommand('workbench.action.focusActiveEditorGroup');
+  }
+
+  private connect(doc: vscode.TextDocument, panel: vscode.WebviewPanel, viewer: boolean) {
+    // The host assigns the identity. Never accept an owner supplied by the webview.
+    const owner = ++this.nextOwner;
+    const releasePrompt = () => {
+      this.releaseCallback();
+      if (this.prompt?.panel !== panel) return;
+      void this.run({owner, cancel:this.prompt.id}, doc, this.state.session, panel).catch(error =>
+        vscode.window.showErrorMessage('Could not release the Console prompt. ' + error.message));
+    };
+    if (panel.active) void vscode.commands.executeCommand('workbench.action.closePanel');
+    panel.onDidChangeViewState(() => {
+      if (!viewer) this.sourceRevision++;
+    });
+    const web = panel.webview;
+    const root = vscode.workspace.getWorkspaceFolder(doc.uri)?.uri ?? vscode.Uri.joinPath(doc.uri, '..');
+    const asset = (file: string) => web.asWebviewUri(vscode.Uri.joinPath(this.root, file));
+    const nonce = randomBytes(16).toString('hex');
+    web.options = { enableScripts: true, localResourceRoots: ['out', 'resources', 'node_modules/@xterm'].map(dir => vscode.Uri.joinPath(this.root, dir)) };
+    const send = (message: object) => void web.postMessage(message);
+    const terminal = new EmbeddedTerminal(web, this.root, root);
+    const sync = () => send({type: 'document', text: doc.getText(), version: doc.version, crlf: doc.eol === vscode.EndOfLine.CRLF,
+      name: basename(doc.fileName)});
+    const preferences = () => {
+      const settings = vscode.workspace.getConfiguration('r4vs');
+      send({type:'preferences', keys:settings.get('rstudioKeys'),
+        sharing:!!settings.get('agentTools') && !!settings.get<string[]>('sharedSurfaces')?.includes('plot')});
+    };
+    let applying = false;
+    const changes = viewer ? undefined : vscode.workspace.onDidChangeTextDocument(event => {
+      if (event.document !== doc || !event.contentChanges.length) return;
+      this.selectSource(panel);
+      if (!applying) sync();
+    });
+    const config = vscode.workspace.onDidChangeConfiguration(event => {
+      if (event.affectsConfiguration('r4vs')) preferences();
+    });
+    const restore = () => {
+      send(this.panelState(panel));
+      send({type:'shiny', id:this.shinyId});
+      // Commands still in the transcript arrive with their output below.
+      const first = this.entries.find(entry => entry.type === 'command');
+      const older = first ? this.history.slice(0, this.history.indexOf(first)) : this.history;
+      if (older.length) send({type:'history', commands:older});
+      for (const entry of this.entries) send(entry);
+      if (viewer) {
+        if (typeof this.refresh === 'object') {
+          send({type:'table', ...this.refresh.selection, table:this.refresh.table, generation:this.generation});
+        } else if (this.window) {
+          send({type:'table', ...this.selection, table:this.window, failed:this.refresh === 'failed'});
+        } else send({type:'refresh'});
+      }
+      send({type: 'snapshot', objects: this.objects, count: this.count, attached: this.attached});
+      if (this.expansion) send({type:'detail', ...this.expansion});
+      if (this.plotId) send(this.plotMessage());
+    };
+    let detached = false;
+    const folders = vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      if (!this.panels.has(panel)) return;
+      if (this.belongs(doc)) {
+        if (detached) restore();
+        detached = false;
+        return;
+      }
+      terminal.close();
+      if (viewer) return panel.dispose();
+      detached = true;
+      releasePrompt();
+      send({type:'state', phase:'off', session:'', label:'', preserveDraft:true});
+    });
+    panel.onDidDispose(() => {
+      terminal.close(null);
+      this.selectSource(panel);
+      this.panels.delete(panel);
+      releasePrompt();
+      if (this.viewer === panel) {
+        this.viewer = undefined;
+        this.window = undefined;
+        this.refresh = undefined;
+      }
+      changes?.dispose();
+      config.dispose();
+      folders.dispose();
+    });
+    web.onDidReceiveMessage(async message => {
+      try {
+        switch (message?.type) {
+          case 'ready': {
+            terminal.close();
+            this.selectSource(panel);
+            this.panels.set(panel, doc);
+            preferences();
+            if (!viewer) sync();
+            // Start R with the first workbench only. A stopped or crashed session never restarts by itself.
+            const start = this.autoStart && this.state.phase === 'off' ? this.start(doc) : undefined;
+            this.autoStart = false;
+            detached = !this.belongs(doc);
+            if (!detached) restore();
+            else send({type:'state', phase:'off', session:'', label:''});
+            await start;
+            break;
+          }
+          case 'start': await this.start(doc); break;
+          case 'stopshiny':
+            if (panel.active && panel.visible && this.connected(panel, doc) && this.state.phase === 'ready' &&
+                this.state.session && message.session === this.state.session &&
+                this.shinyId !== undefined && message.id === this.shinyId &&
+                vscode.workspace.getConfiguration('r4vs').get('rstudioKeys')) await this.stopApp();
+            break;
+          case 'csv': {
+            if (panel !== this.viewer || !this.belongs(doc) || !this.window || this.refresh || typeof message.text !== 'string') return;
+            const view = this.viewId;
+            const file = await vscode.window.showSaveDialog({filters:{'CSV (displayed values)':['csv']}, saveLabel:'Save loaded window'});
+            if (!file) return;
+            if (view !== this.viewId || !this.belongs(doc)) throw new Error('Data changed. Nothing was exported.');
+            await vscode.workspace.fs.writeFile(file, Buffer.from(message.text, 'utf8'));
+            break;
+          }
+          case 'plot':
+            if (!this.belongs(doc) || message.session !== this.state.session) return;
+            await this.plotAction(message.action, message.id);
+            break;
+          case 'terminal':
+            terminal.handle(message, this.connected(panel, doc) && this.state.session !== '' &&
+              this.state.session === message.session && vscode.workspace.isTrusted, panel.visible);
+            break;
+          case 'explorer':
+            await vscode.commands.executeCommand('workbench.view.explorer');
+            break;
+          case 'respond': {
+            const active = this.active;
+            const interrupt = message.interrupt === true;
+            if (!active || active.sending || active.panel !== panel || active.owner !== owner ||
+                !panel.active || !panel.visible || !this.connected(panel,doc) || message.session !== this.state.session ||
+                message.execution !== active.id || message.prompt !== active.request?.prompt ||
+                (interrupt ? message.answer !== undefined : message.interrupt !== false || !active.request ||
+                  typeof message.answer !== 'string' || !message.answer.isWellFormed())) {
+              if (this.connected(panel,doc)) send(this.panelState(panel));
+              throw new Error('R input changed or is unavailable. Check the original Console.');
+            }
+            await this.respond(active, message.answer);
+            break;
+          }
+          case 'execute': {
+            if (typeof message.code !== 'string' || typeof message.session !== 'string') return;
+            const {code, continuation} = message;
+            if (continuation !== undefined && !Number.isSafeInteger(continuation)) throw new Error('Invalid prompt.');
+            if (message.cancel === true && !continuation) throw new Error('No Console expression to cancel.');
+            const command = message.cancel === true ? {owner, cancel:continuation}
+              : message.prompt === true ? {owner, console:code, continuation} : code;
+            await this.run(command, doc, message.session, panel);
+            break;
+          }
+          case 'detail': {
+            if (this.state.phase !== 'ready' || message.session !== this.state.session || !this.connected(panel, doc) ||
+                message.command !== this.history.at(-1)?.id) throw new Error('Environment changed. Select the object again.');
+            const name = message.name;
+            this.checkObject(name);
+            if (this.expansion?.name === name) {
+              this.revision++;
+              this.showObject();
+            } else {
+              await this.expand(name, () => this.run({object:{name, limit:24}}, doc, message.session, panel), 'user');
+            }
+            break;
+          }
+          case 'packages': {
+            if (message.session !== this.state.session) return;
+            const {packages} = await this.run({packages: {}}, doc, message.session, panel);
+            send({type:'packages', session:message.session, packages});
+            break;
+          }
+          case 'table': {
+            if (this.viewer !== panel) return;
+            await this.refreshTable(panel, doc, message);
+            break;
+          }
+          case 'displayed':
+            this.displayed(panel, message.generation);
+            break;
+          case 'help': {
+            const {topic, package: name} = message;
+            if (typeof topic !== 'string' || (name !== undefined && typeof name !== 'string')) return;
+            const {help} = await this.run({help: {topic, package: name}}, doc, this.state.session, panel);
+            send({type: 'help', ...help});
+            break;
+          }
+          case 'clear':
+            if (!this.belongs(doc) || message.session !== this.state.session) return;
+            this.revision++;
+            this.entries = [];
+            this.broadcast({type:'clear'});
+            break;
+          case 'selection':
+            if (!viewer && !applying) this.selectSource(panel, message);
+            break;
+          case 'edit': {
+            if (viewer) return;
+            this.selectSource(panel);
+            const {version, from, to, text} = message;
+            if (version !== doc.version || applying || !Number.isSafeInteger(from) || !Number.isSafeInteger(to)
+              || from < 0 || from > to || typeof text !== 'string') return sync();
+            const edit = new vscode.WorkspaceEdit();
+            edit.replace(doc.uri, new vscode.Range(doc.positionAt(from), doc.positionAt(to)), text);
+            applying = true;
+            const ok = await Promise.resolve(vscode.workspace.applyEdit(edit)).finally(() => { applying = false; });
+            if (ok && doc.version === version + 1) send({type: 'ack', version: doc.version});
+            else sync();
+            break;
+          }
+          case 'save':
+            if (viewer) return;
+            if (!await doc.save()) throw new Error('File was not saved.');
+            break;
+        }
+      } catch (error) {
+        if (message?.type === 'execute' && !this.panels.has(panel)) return;
+        if (message?.type === 'execute' && this.belongs(doc)) {
+          send({type:'rejected', session:message.session});
+          send(this.panelState(panel));
+        }
+        if (message?.type === 'edit' && !viewer) sync();
+        const text = error instanceof Error ? error.message : String(error);
+        if (message?.type === 'packages') send({type:'packages', session:message.session, error:text});
+        else send(['help', 'table'].includes(message?.type) ? {...message, error: text} : {type:'error', text});
+      }
+    });
+    web.html = `<!doctype html><html lang="en"><head>
+      <meta charset="utf-8">
+      <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}' 'strict-dynamic' 'wasm-unsafe-eval'; connect-src ${web.cspSource}; style-src ${web.cspSource}; style-src-elem ${web.cspSource} 'unsafe-inline'; img-src blob:; form-action 'none'; base-uri 'none'">
+      <link rel="stylesheet" href="${asset('node_modules/@xterm/xterm/css/xterm.css')}">
+      <link rel="stylesheet" href="${asset('resources/workbench.css')}">
+      </head><body><script nonce="${nonce}" type="module" src="${asset('resources/host.js')}"></script></body></html>`;
+  }
+
+  private panelState(panel: vscode.WebviewPanel) {
+    const active = this.active;
+    if (active) {
+      const phase = active.sending === 'interrupt' ? 'interrupting' : active.sending ? 'responding' :
+        active.request ? 'waiting' : 'busy';
+      if (panel === active.panel && !active.sending)
+        return {...this.state,phase,execution:active.id,request:active.request};
+      return {...this.state,phase};
+    }
+    return this.prompt?.panel === panel ? {...this.state, continuation:this.prompt.id} : this.state;
+  }
+
+  status(phase: string, label: string, session: string, prompt?: {panel: vscode.WebviewPanel; id: number}) {
+    // A manual start may finish before the first webview sends ready.
+    if (phase === 'starting') this.autoStart = false;
+    this.state = { type: 'state', phase, label, session };
+    this.prompt = prompt;
+    if (prompt) this.invalidateApprovals();
+    this.notifyPanels();
+  }
+
+  private notifyPanels() {
+    for (const [panel, doc] of this.panels) {
+      if (this.belongs(doc)) void panel.webview.postMessage(this.panelState(panel));
+    }
+  }
+
+  log(entry: Entry, sender?: vscode.WebviewPanel) {
+    if (entry.type === 'command') {
+      this.revision++;
+      if (this.expansion) this.showObject();
+      this.history.push(entry);
+      if (this.viewer) {
+        this.window = undefined;
+        this.refresh = undefined;
+        this.generation++;
+      }
+    }
+    this.entries.push(entry);
+    this.broadcast(entry, sender);
+  }
+
+  finish(command: Command, status: Exclude<Command['status'], 'running'>, durationMs: number) {
+    command.status = status;
+    command.durationMs = durationMs;
+    this.broadcast({type:'finished', id:command.id, status, durationMs});
+  }
+
+  update({objects, count, attached, plot, help, table}: Result, command: Command, source?: vscode.TextDocument) {
+    if (objects) this.objects = objects;
+    if (attached) this.attached = attached;
+    if (plot) {
+      this.plots.push({png:plot, command, shared:false});
+      this.selectPlot(this.plots.length - 1);
+    }
+    this.count = count;
+    if (objects || attached) this.broadcast({type: 'snapshot', objects, count, attached});
+    if (help) this.broadcast({type: 'help', ...help});
+    if (table) {
+      const doc = source ?? [...this.panels.values()].find(this.belongs);
+      if (doc && this.belongs(doc)) this.showTable(table, doc);
+    }
+  }
+
+  reset() {
+    this.active = undefined;
+    this.prompt = undefined;
+    this.viewer?.dispose();
+    this.entries = [];
+    this.history = [];
+    this.objects = [];
+    this.expansion = undefined;
+    this.count = 0;
+    this.attached = [];
+    this.plots = [];
+    this.plotIndex = -1;
+    this.status('off', '', '');
+  }
+
+  private broadcast(message: object, sender?: vscode.WebviewPanel) {
+    for (const [panel, doc] of this.panels) {
+      if (this.belongs(doc)) void panel.webview.postMessage(panel === sender ? {...message, submitted:true} : message);
+    }
+  }
+}

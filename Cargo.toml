@@ -1,0 +1,4 @@
+[workspace]
+members = ["runtime", "workbench"]
+default-members = ["runtime"]
+resolver = "3"

@@ -1,0 +1,185 @@
+<svg width="0" height="0" aria-hidden="true" class="icons"><defs>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4 20 12 7 20Z" fill="currentColor"/></symbol>
+  <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 6 6 6-6 6m9 0h7"/></symbol>
+  <symbol id="i-box" viewBox="0 0 24 24"><path d="m3 7 9-5 9 5v10l-9 5-9-5zm0 0 9 5 9-5m-9 5v10M8 5l9 5"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+  <symbol id="i-filter" viewBox="0 0 24 24"><path d="M3 5h18l-7 8v5l-4 2v-7z"/></symbol>
+  <symbol id="i-chart" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l4-5 4 3 6-8"/></symbol>
+  <symbol id="i-clear" viewBox="0 0 24 24"><path d="m3 14 11-11 7 7-11 11H8zm5-5 7 7m-6 5h12"/></symbol>
+  <symbol id="i-expand" viewBox="0 0 24 24"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="m14 5-7 7 7 7"/></symbol>
+  <symbol id="i-table" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M10 10v10"/></symbol>
+  <symbol id="i-sort" viewBox="0 0 24 24"><path d="m7 9 5-5 5 5m-10 6 5 5 5-5"/></symbol>
+  <symbol id="i-cards" viewBox="0 0 24 24"><rect x="3" y="4" width="7" height="16" rx="1"/><rect x="14" y="4" width="7" height="16" rx="1"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="i-jobs" viewBox="0 0 24 24"><path d="M12 3v4m0 10v4M3 12h4m10 0h4M5.6 5.6l2.9 2.9m7 7 2.9 2.9m0-12.8-2.9 2.9m-7 7-2.9 2.9"/></symbol>
+  <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"/></symbol>
+  <symbol id="i-build" viewBox="0 0 24 24"><path d="m4 20 9-9m-2-6 8 8 2-2-8-8z"/></symbol>
+  <symbol id="i-package" viewBox="0 0 24 24"><path d="M4 8h16v12H4zm0 0 2-4h12l2 4M10 12h4"/></symbol>
+  <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5c0-3.5 5-3.3 5 0 0 2-2.5 2-2.5 4m0 3v.1"/></symbol>
+  <symbol id="i-viewer" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M6 6.5h.1m2.9 0h.1"/></symbol>
+  <symbol id="i-export" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
+  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M15 5H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h2v4l5-4h7a2 2 0 0 0 2-2v-5M19 2v6m-3-3h6"/></symbol>
+</defs></svg>
+<main id="desk" data-phase="starting">
+  <section id="source" aria-label="Source">
+    <header id="source-header">
+      <span class="file-icon">R</span><span aria-hidden="true">›</span><span id="filename"></span>
+      <span class="space"></span>
+      <button id="execute" title="Execute line or selection" aria-label="Execute line or selection" disabled><svg><use href="#i-play"/></svg>Run</button>
+    </header>
+    <div id="editor">
+      <pre id="gutter" aria-hidden="true"></pre><pre id="paint" aria-hidden="true"></pre>
+      <textarea id="script" aria-label="R source" spellcheck="false" wrap="off" autocomplete="off" autocapitalize="off"></textarea>
+    </div>
+    <div id="data" class="panel" aria-labelledby="data-title" hidden>
+      <div class="toolbar dataset">
+        <svg><use href="#i-table"/></svg>
+        <div class="dataset-title"><strong id="data-title"></strong>
+          <span id="data-size" class="subtle" role="status"></span></div>
+        <button id="export-data" aria-label="Export window" title="Export the loaded window as CSV (displayed values, up to 100 rows × 30 columns)"><svg><use href="#i-export"/></svg><span>Export</span></button>
+        <button id="columns" aria-label="Columns" title="Select a loaded column" aria-expanded="false" aria-controls="column-tools"><svg><use href="#i-cards"/></svg><span>Columns</span><svg class="down"><use href="#i-arrow"/></svg></button>
+        <button id="expand-data" aria-pressed="false" aria-label="Maximize table" title="Maximize table · Escape to restore"><svg><use href="#i-expand"/></svg></button>
+      </div>
+      <div class="toolbar dataset-search">
+        <div class="search"><svg><use href="#i-search"/></svg>
+          <input id="data-filter" type="search" aria-label="Search in dataset" placeholder="Search in dataset…"></div>
+        <button id="add-filter" title="Add filter" aria-label="Add filter"><svg><use href="#i-filter"/></svg><span>Add filter</span></button>
+        <button id="reset-data" aria-label="Reset filters" title="Clear search, filters and sort"><span>Reset</span><svg><use href="#i-clear"/></svg></button>
+        <button id="summary" aria-label="Summary" title="Column summary" aria-pressed="false"><svg><use href="#i-chart"/></svg><span>Summary</span></button>
+        <div class="modes" role="group" aria-label="View"><button id="grid-mode" aria-pressed="true"><svg><use href="#i-table"/></svg>Grid</button><button id="cards-mode" aria-pressed="false"><svg><use href="#i-cards"/></svg>Cards</button></div>
+      </div>
+      <div class="toolbar" id="chips" role="group" aria-label="Applied filters"></div>
+      <div id="column-tools" hidden>
+        <div class="toolbar">
+          <select id="column" aria-label="Loaded column"></select>
+          <input id="minimum" type="number" step="any" placeholder="Min" aria-label="Inclusive minimum">
+          <input id="maximum" type="number" step="any" placeholder="Max" aria-label="Inclusive maximum">
+          <input id="contains" type="search" placeholder="Contains…" aria-label="Contains">
+          <select id="missing" aria-label="Missing values"><option value="">All</option><option value="yes">Only NA</option><option value="no">No NA</option></select>
+          <button id="apply-filter">Apply</button>
+          <button id="jump-column" title="Scroll to column">Go to</button>
+          <button id="close-column" title="Close column tools" aria-label="Close column tools"><svg><use href="#i-close"/></svg></button>
+        </div>
+        <div id="distribution" hidden></div>
+      </div>
+      <div id="data-error" role="alert" hidden></div>
+      <div id="grid" tabindex="0" aria-label="Table data"><div id="sheet"><table id="cells"></table></div></div>
+      <div id="no-rows" hidden role="status"></div>
+      <div id="cards" tabindex="0" aria-label="Row cards" hidden></div>
+      <div class="toolbar" id="pager">
+        <span id="range"></span><span class="space"></span>
+        <button id="earlier" aria-label="Previous page"><svg><use href="#i-arrow"/></svg></button><span id="position"></span><button id="later" aria-label="Next page"><svg><use href="#i-arrow"/></svg></button>
+        <select id="step" aria-label="Rows per page"><option>15</option><option>25</option><option>50</option></select>
+      </div>
+    </div>
+    <div id="conflict" role="alert" hidden>The file changed externally. Copy your local edits before reopening.</div>
+  </section>
+  <div id="split-x" class="split" role="separator" aria-label="Inspector width" aria-orientation="vertical" tabindex="0"></div>
+  <section id="inspect" aria-label="Workspace">
+    <div class="tabs" role="tablist" aria-label="Workspace">
+      <button id="tab-environment" role="tab" aria-controls="environment" aria-selected="true" tabindex="0">Environment</button>
+      <button id="tab-history" role="tab" aria-controls="history" aria-selected="false" tabindex="-1">History</button>
+      <button id="tab-connections" role="tab" aria-controls="connections" aria-selected="false" tabindex="-1">Connections</button>
+      <button id="tab-build" role="tab" aria-controls="build" aria-selected="false" tabindex="-1">Build</button>
+    </div>
+    <div id="environment" class="panel" role="tabpanel" aria-labelledby="tab-environment">
+      <div class="toolbar">
+        <svg><use href="#i-box"/></svg><span>Global Environment</span><span id="count" class="badge">0</span>
+        <span class="space"></span>
+        <div class="search"><svg><use href="#i-search"/></svg>
+          <input id="filter" type="search" aria-label="Filter objects" placeholder="Search objects"></div>
+      </div>
+      <div id="objects" tabindex="0"></div>
+    </div>
+    <div id="history" class="panel" role="tabpanel" aria-labelledby="tab-history" hidden>
+      <div id="commands"></div>
+    </div>
+    <div id="connections" class="panel" role="tabpanel" aria-labelledby="tab-connections" hidden>
+      <div class="empty"><svg><use href="#i-database"/></svg><strong>Connections</strong><span>Browse databases and preview tables here. Not available in this build.</span></div>
+    </div>
+    <div id="build" class="panel" role="tabpanel" aria-labelledby="tab-build" hidden>
+      <div class="empty"><svg><use href="#i-build"/></svg><strong>Build</strong><span>Check, test and install R packages here. Not available in this build.</span></div>
+    </div>
+  </section>
+  <div id="split-y" class="split" role="separator" aria-label="Console height" tabindex="0"></div>
+  <section id="lower" aria-label="R session">
+    <div class="bar">
+      <div class="tabs" role="tablist" aria-label="R session">
+        <button id="tab-console" role="tab" aria-controls="console" aria-selected="true" tabindex="0">R Console</button>
+        <button id="tab-terminal" role="tab" aria-controls="terminal" aria-selected="false" tabindex="-1">Terminal</button>
+        <button id="tab-jobs" role="tab" aria-controls="jobs" aria-selected="false" tabindex="-1">Jobs</button>
+      </div>
+      <span class="space"></span>
+      <span id="state" role="status"></span>
+      <button id="cancel-input" title="Cancel the unfinished Console expression" hidden>Cancel</button>
+      <button id="interrupt" title="Request an interrupt in this R execution" hidden>Interrupt</button>
+      <button id="erase" title="Clear Console · Ctrl+L" aria-label="Clear Console"><svg><use href="#i-clear"/></svg></button>
+    </div>
+    <div id="console" class="panel" role="tabpanel" aria-labelledby="tab-console">
+      <div id="session">
+        <div id="log" role="log" aria-label="Console output"></div>
+        <div id="prompt" hidden><label id="prompt-mark" for="input">&gt;</label><textarea id="input" rows="1" autocomplete="off" spellcheck="false" aria-label="R command" aria-describedby="state"></textarea></div>
+        <div class="empty" id="offline" hidden><svg><use href="#i-terminal"/></svg><strong>R is not running</strong><span>Start a session to run code from Source or the Console.</span><button id="start" class="primary">Start R</button></div>
+      </div>
+      <div id="response" hidden>
+        <label id="question" for="answer"></label>
+        <div id="warning"></div>
+        <input id="answer" type="password" autocomplete="off" spellcheck="false" aria-describedby="warning">
+        <button id="send-answer" class="primary">Send</button>
+      </div>
+    </div>
+    <div id="terminal" class="panel" role="tabpanel" aria-labelledby="tab-terminal" hidden>
+      <div id="terminal-screen"></div>
+      <div id="terminal-info" role="status" hidden><span></span><button id="restart-terminal">New terminal</button></div>
+    </div>
+    <div id="jobs" class="panel" role="tabpanel" aria-labelledby="tab-jobs" hidden>
+      <div class="empty"><svg><use href="#i-jobs"/></svg><strong>Background Jobs</strong><span>Run long scripts without blocking the Console. Not available in this build.</span></div>
+    </div>
+  </section>
+  <div id="split-z" class="split" role="separator" aria-label="Plot height" tabindex="0"></div>
+  <section id="output" aria-label="Output">
+    <div class="tabs" role="tablist" aria-label="Output">
+      <button id="tab-plots" role="tab" aria-controls="plots" aria-selected="true" tabindex="0">Plots</button>
+      <button id="tab-packages" role="tab" aria-controls="packages" aria-selected="false" tabindex="-1">Packages</button>
+      <button id="tab-help" role="tab" aria-controls="help" aria-selected="false" tabindex="-1">Help</button>
+      <button id="tab-viewer" role="tab" aria-controls="viewer" aria-selected="false" tabindex="-1">Viewer</button>
+    </div>
+    <div id="plots" class="panel" role="tabpanel" aria-labelledby="tab-plots">
+      <div class="toolbar">
+        <button id="export" title="Export selected PNG" aria-label="Export selected PNG" disabled><svg><use href="#i-export"/></svg><span>Export</span></button>
+        <button id="zoom" title="Toggle plot size" aria-label="Toggle plot size" disabled><svg><use href="#i-expand"/></svg><span>Zoom</span></button>
+        <button id="clear-plot" title="Remove selected plot" aria-label="Remove selected plot" disabled><svg><use href="#i-clear"/></svg><span>Clear</span></button>
+        <button id="prev" title="Previous plot" aria-label="Previous plot" disabled><svg><use href="#i-arrow"/></svg></button>
+        <button id="next" title="Next plot" aria-label="Next plot" disabled><svg><use href="#i-arrow"/></svg></button>
+        <span id="page" class="subtle"></span>
+        <span class="space"></span>
+        <span id="sharing" role="status" hidden><svg aria-hidden="true"><use href="#i-chat"/></svg><span id="share-label"></span></span>
+      </div>
+      <div class="canvas"><img id="image" alt="R plot" hidden>
+        <div class="empty" id="empty"><svg><use href="#i-chart"/></svg><strong>No plots yet</strong><span>Run plot() and the result appears here.</span></div>
+      </div>
+    </div>
+    <div id="packages" class="panel" role="tabpanel" aria-labelledby="tab-packages" hidden>
+      <div class="toolbar">
+        <input id="package-filter" type="search" aria-label="Filter packages" placeholder="Filter packages">
+        <span id="package-count" class="subtle"></span>
+        <button id="retry-packages" hidden>Retry</button>
+      </div>
+      <div id="package-status" role="status" hidden></div>
+      <div id="library"></div>
+    </div>
+    <div id="help" class="panel" role="tabpanel" aria-labelledby="tab-help" hidden>
+      <div class="toolbar">
+        <button id="back" title="Back" aria-label="Back" disabled><svg><use href="#i-arrow"/></svg></button>
+        <button id="forward" title="Forward" aria-label="Forward" disabled><svg><use href="#i-arrow"/></svg></button>
+        <input id="topic" type="search" aria-label="Help topic" placeholder="Topic, such as lm or stats::lm" spellcheck="false">
+      </div>
+      <div id="article" tabindex="0"></div>
+    </div>
+    <div id="viewer" class="panel" role="tabpanel" aria-labelledby="tab-viewer" hidden>
+      <div class="empty"><svg><use href="#i-viewer"/></svg><strong>Viewer</strong><span>Widgets and rendered documents are unavailable in this build.</span></div>
+    </div>
+  </section>
+</main>

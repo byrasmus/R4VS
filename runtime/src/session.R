@@ -1,0 +1,416 @@
+# The runtime sends this file as the first lines on standard input.
+function(input) {
+  if (!requireNamespace("jsonlite", quietly = TRUE)) stop("Install jsonlite in R", call. = FALSE)
+  marker <- readLines(input, n = 1L)
+  control <- stdout()
+  sink(control, type = "message")
+  inspect <- requireNamespace("rlang", quietly = TRUE)
+  plots <- Sys.getenv("R4VS_PLOTS")
+  Sys.unsetenv("R4VS_PLOTS")
+  object_count <- 0L
+  last_inventory <- last_attached <- NULL
+
+  # Never dispatch print, format, length or [ methods on user classes.
+  atomic_types <- c("integer", "double", "logical", "character", "complex", "raw")
+  sample_text <- function(x, limit = NULL) {
+    if (is.object(x) || !typeof(x) %in% atomic_types) return("")
+    n <- length(x)
+    if (!n) return("empty")
+    values <- if (is.null(limit)) x else .subset(x, seq_len(min(n, limit)))
+    if (is.character(values)) {
+      short <- if (is.null(limit)) values else substr(values, 1L, 36L)
+      text <- encodeString(short, quote = '"')
+      text[is.na(values)] <- "NA"
+      clipped <- !is.na(values) & short != values
+      text[clipped] <- paste0(text[clipped], "\u2026")
+    } else text <- as.character(values)
+    paste0(paste(text, collapse = ", "), if (!is.null(limit) && n > limit) ", \u2026" else "")
+  }
+
+  inventory <- function(keys) {
+    kind <- rep("object", length(keys))
+    rows <- cols <- sizes <- rep(NA_integer_, length(keys))
+    sample <- preview <- rep(NA_character_, length(keys))
+    if (inspect && length(keys)) {
+      active <- rlang::env_binding_are_active(.GlobalEnv, keys)
+      lazy <- rlang::env_binding_are_lazy(.GlobalEnv, keys)
+      kind[active] <- "active binding"
+      kind[lazy] <- "promise"
+      for (i in which(!active & !lazy)) {
+        value <- get(keys[i], .GlobalEnv, inherits = FALSE)
+        kind[i] <- typeof(value)
+        if (isS4(value)) next
+        if (typeof(value) == "closure") {
+          preview[i] <- paste0("(", paste(names(formals(value)), collapse = ", "), ")")
+          next
+        }
+        if (typeof(value) != "list") {
+          if (!is.object(value) && typeof(value) %in% atomic_types) {
+            sizes[i] <- length(value)
+            sample[i] <- tryCatch(clean(sample_text(value, 4L)), error = function(e) "Preview unavailable")
+          }
+          next
+        }
+        columns <- attr(value, "names", exact = TRUE)
+        if (length(columns)) {
+          labels <- columns
+          bytes <- Encoding(labels) == "bytes"
+          if (any(bytes)) labels[bytes] <- "<bytes>"
+          preview[i] <- paste(labels, collapse = ", ")
+        }
+        if (inherits(value, "data.frame")) {
+          kind[i] <- "data.frame"
+          rows[i] <- .row_names_info(value, 2L)
+          cols[i] <- length(columns)
+        } else if (inherits(value, "summary.lm")) kind[i] <- "summary.lm"
+        else if (inherits(value, "glm")) kind[i] <- "glm"
+        else if (inherits(value, "lm")) kind[i] <- "lm"
+      }
+    }
+    data.frame(name = keys, kind, rows, cols, preview, sample, length = sizes, stringsAsFactors = FALSE)
+  }
+
+  object_detail <- function(request) {
+    key <- request$name
+    if (!inspect || !exists(key, .GlobalEnv, inherits = FALSE) ||
+        rlang::env_binding_are_active(.GlobalEnv, key) || rlang::env_binding_are_lazy(.GlobalEnv, key))
+      stop("This binding cannot be inspected safely.")
+    x <- get(key, .GlobalEnv, inherits = FALSE)
+    labels <- attr(x, "names", exact = TRUE)
+    if (isS4(x) || !typeof(x) %in% c("list", atomic_types)) stop("No safe preview for this type.")
+    if (is.object(x) && typeof(x) != "list") stop("No safe preview for this class.")
+    total <- if (is.object(x)) length(labels) else length(x)
+    limit <- if (is.null(request$limit)) total else request$limit
+    fields <- lapply(seq_len(min(total, limit)), function(i) {
+      value <- .subset2(x, i)
+      named <- length(labels) >= i && !is.na(labels[i]) && nzchar(labels[i])
+      label <- if (named) labels[i] else paste0("[[", i, "]]")
+      type <- if (is.object(value)) class(value)[1L] else typeof(value)
+      list(name = clean(label), kind = clean(type),
+           preview = clean(sample_text(value, if (!is.null(request$limit)) min(4L, limit))))
+    })
+    list(total = total, fields = fields)
+  }
+
+  installed <- function() {
+    found <- utils::installed.packages(fields = "Title")[, c("Package", "Version", "Title"), drop = FALSE]
+    found <- found[!duplicated(found[, "Package"]), , drop = FALSE]
+    data.frame(name = found[, "Package"], version = found[, "Version"],
+               title = gsub("[[:space:]]+", " ", found[, "Title"]), row.names = NULL)
+  }
+
+  help_index <- function(package) {
+    topics <- readRDS(system.file("Meta", "Rd.rds", package = package, mustWork = TRUE))
+    html <- function(text) gsub("<", "&lt;", gsub("&", "&amp;", text, fixed = TRUE), fixed = TRUE)
+    rows <- sprintf('<tr><td><a href="../../%s/help/%s">%s</a></td><td>%s</td></tr>', package,
+                    vapply(topics$Name, utils::URLencode, "", reserved = TRUE), html(topics$Name), html(topics$Title))
+    list(topic = "", package = package,
+         html = paste(c("<h2>", package, "</h2><table>", rows, "</table>"), collapse = "\n"))
+  }
+
+  help_page <- function(topic, files) {
+    if (!length(files)) return(list(topic = topic))
+    homes <- dirname(dirname(files))
+    package <- basename(homes[1L])
+    key <- basename(files[1L])
+    page <- new.env() # One entry. Rd_db reads the whole package and omits some platform pages.
+    lazyLoad(file.path(homes[1L], "help", package), page, function(name) name == key)
+    out <- tempfile(fileext = ".html")
+    on.exit(unlink(out))
+    tools::Rd2HTML(page[[key]], out, package = package, dynamic = TRUE)
+    others <- unique(basename(homes[-1L]))
+    also <- sprintf('<p>Also in <a href="../../%s/help/%s">%s</a></p>', others,
+                    utils::URLencode(topic, reserved = TRUE), others)
+    list(topic = topic, package = package,
+         html = paste(c(also, readLines(out, encoding = "UTF-8")), collapse = "\n"))
+  }
+
+  find_help <- function(topic, package) {
+    if (!nzchar(topic)) return(help_index(package))
+    files <- as.character(utils::help(topic, (package)))
+    if (!length(files)) files <- as.character(utils::help(topic, try.all.packages = TRUE))
+    help_page(topic, files)
+  }
+
+  # Keep the displayed conversion until the next execution. Methods may return different data on each call.
+  view <- NULL
+  reading_view <- FALSE
+  attach(list(View = function(x, title) {
+    if (reading_view) stop("Cannot replace View during a table read.", call. = FALSE)
+    cache <<- NULL
+    expr <- substitute(x)
+    named <- is.symbol(expr) && is.data.frame(x) && identical(parent.frame(), .GlobalEnv)
+    label <- if (missing(title)) deparse1(expr) else as.character(title)
+    if (length(label) != 1L || is.na(label)) stop("View requires one title")
+    view <<- list(name = if (named) as.character(expr), data = if (!named) as.data.frame(x),
+                  title = label, open = TRUE)
+    invisible()
+  }), name = "tools:r4vs", warn.conflicts = FALSE)
+
+  # NA stays missing. NaN, Inf and the text "NA" stay text.
+  display <- function(values) {
+    if (length(dim(values)) == 2L) return(rep(sprintf("<%s>", class(values)[1L]), nrow(values)))
+    if (!length(values)) return(character())
+    if (is.character(values) && !is.object(values)) return(as.character(values))
+    plain <- is.double(values) && !is.object(values)
+    text <- if (is.character(values) || is.factor(values)) as.character(values)
+      else if (plain) formatC(values, digits = 15L, width = 1L, format = "g")
+      else if (inherits(values, "POSIXct")) format(values, usetz = TRUE)
+      else if (is.object(values)) format(values)
+      else if (is.list(values)) vapply(values, function(x) sprintf("<%s [%d]>", class(x)[1L], length(x)), "")
+      else as.character(values)
+    missing <- is.na(values)
+    if (plain) missing <- missing & !is.nan(values)
+    text[missing] <- NA
+    text
+  }
+
+  viewed <- function() {
+    if (!is.null(view$data)) return(view$data)
+    data <- as.data.frame(get(view$name, .GlobalEnv, inherits = FALSE))
+    if (!bindingIsActive(view$name, .GlobalEnv)) view$data <<- data
+    data
+  }
+
+  shape <- function(values) {
+    if (length(dim(values)) == 2L || is.list(values)) "text"
+    else if (inherits(values, "Date")) "date"
+    else if (inherits(values, "POSIXct")) "time"
+    else if (is.numeric(values) || inherits(values, "difftime")) "number"
+    else "text"
+  }
+
+  clean <- function(text) {
+    text <- enc2utf8(text)
+    # jsonlite rejects byte-marked strings even when their bytes are valid UTF-8.
+    if (all(validUTF8(text)) && !any(Encoding(text) == "bytes")) return(text)
+    iconv(text, "UTF-8", "UTF-8", sub = "byte")
+  }
+
+  # Prepare only the columns the query reads. Ordinary numeric vectors stay intact.
+  column <- function(col, data, native_sort) {
+    if (col >= length(data)) stop("Column ", col + 1L, " no longer exists.", call. = FALSE)
+    values <- .subset2(data, col + 1L)
+    layout <- if (is.factor(values)) "factor" else shape(values)
+    if (layout == "text" && identical(col, native_sort)) {
+      # For an unmapped Windows locale let this session order the dictionary.
+      values <- factor(if (is.character(values)) values else display(values))
+      layout <- "factor"
+    }
+    labels <- clock <- NULL
+    if (layout == "factor") labels <- enc2utf8(levels(values))
+    else if (layout == "text") values <- enc2utf8(if (is.character(values)) values else display(values))
+    else if (layout == "time") clock <- as.double(values) + as.POSIXlt(values)$gmtoff
+    else if (is.object(values) && layout == "number") values <- as.double(values)
+    kind <- match(layout, c("number", "date", "time", "text", "factor"))
+    list(as.integer(col), kind, clean(names(data)[col + 1L]), values, labels, clock)
+  }
+
+  # LC_COLLATE can change independently of the Windows user profile.
+  language <- function() {
+    set <- sub("[.@].*", "", Sys.getlocale("LC_COLLATE"))
+    if (set %in% c("C", "POSIX")) return("")
+    if (.Platform$OS.type != "windows") return(gsub("_", "-", set, fixed = TRUE))
+    if (grepl("^[a-z]{2,3}(-[A-Za-z0-9]+)*$", set)) return(set)
+    switch(set, Danish_Denmark = "da-DK", "English_United States" = "en-US", NULL)
+  }
+
+  library_path <- Sys.getenv("R4VS_VIEW_LIBRARY")
+  Sys.unsetenv("R4VS_VIEW_LIBRARY")
+  native <- cache <- NULL
+  routines <- function() {
+    if (is.null(native)) {
+      dll <- dyn.load(library_path)
+      native <<- getDLLRegisteredRoutines(dll)$.Call
+    }
+    native
+  }
+  window <- function(request, line) {
+    reading_view <<- TRUE
+    on.exit(reading_view <<- FALSE)
+    full <- isTRUE(request$full)
+    active <- !is.null(view$name) && bindingIsActive(view$name, .GlobalEnv)
+    if (full && active) stop("Cannot verify an active binding. View a stable snapshot first.")
+    if (full && is.null(view$data)) stop("Refresh the table before sharing all rows.")
+    data <- viewed()
+    total <- .row_names_info(data, 2L)
+    row <- request$row
+    col <- request$col
+    if (full && (row != 0L || col != 0L)) stop("Full table requires the first row and column.")
+    request$row <- request$col <- NULL
+    if (is.null(request$facet)) request$full <- NULL
+    selected <- unique(c(request$sort, request$facet, unlist(lapply(request$filters, `[[`, "col"))))
+    if (nzchar(request$search)) selected <- seq_along(data) - 1L
+    if (!length(selected) && !nzchar(request$search)) return(cells(row, col, data = data, full = full))
+    if (active || !identical(request, cache$request) || !identical(total, cache$total)) {
+      cache <<- NULL
+      locale <- language()
+      columns <- lapply(selected, column, data = data, native_sort = if (is.null(locale)) request$sort)
+      slot <- if (is.null(request$facet)) 0L else match(request$facet, selected)
+      result <- .Call(routines()$query, line, if (is.null(locale)) "" else locale, columns, total, slot)
+      if (is.integer(result))
+        stop(simpleError(paste0("R sent column ", columns[[result]][[3L]], " incomplete.")))
+      if (is.character(result)) stop(simpleError(result))
+      facet <- if (slot) list(col = request$facet, missing = result[[3L]], distinct = result[[4L]],
+                              values = result[[5L]], bins = lapply(result[[6L]], function(b)
+                                list(count = b[1L], min = b[2L], max = b[3L])))
+      cache <<- list(request = request, total = total, order = result[[1L]], count = result[[2L]], facet = facet)
+    }
+    shown <- if (full) cache$order else
+      cache$order[row + seq_len(min(100L, max(0, cache$count - row)))]
+    cells(row, col, shown, data = data, count = cache$count, facet = cache$facet, full = full)
+  }
+
+  cells <- function(row = 0L, col = 0L, rows = NULL, open = FALSE, data = viewed(),
+                    count = total, facet = NULL, full = FALSE,
+                    selected = if (full && count < total) rows[seq_len(count)] else rows) {
+    total <- .row_names_info(data, 2L)
+    natural <- full && is.null(rows)
+    if (!full && is.null(rows)) rows <- row + seq_len(min(100L, max(0, total - row)))
+    cell <- if (full) clean else function(text) I(substr(clean(text), 1L, 120L))
+    cols <- if (full) seq_along(data) else col + seq_len(min(30L, max(0L, length(data) - col)))
+    automatic <- .row_names_info(data) < 0L
+    labels <- if (automatic) rows else attr(data, "row.names")
+    if (!automatic && !natural) labels <- labels[selected]
+    list(open = open, title = view$title, total = total, rows = count, facet = facet, automatic = automatic,
+         cols = length(data), row = row, col = col,
+         names = if (full && automatic) labels else cell(as.character(labels)),
+         columns = lapply(cols, function(i) {
+           values <- .subset2(data, i)
+           plain <- full && !is.object(values) && is.null(dim(values)) &&
+                    (is.character(values) || is.integer(values))
+           part <- if (natural || plain) values else if (length(dim(values)) == 2L)
+             values[selected, , drop = FALSE] else values[selected]
+           column <- list(name = clean(names(data)[i]), kind = clean(class(values)[1L]), shape = shape(values),
+                          cells = if (plain && is.integer(part)) part else cell(display(part)))
+           if (plain) column$order <- rows
+           column
+         }))
+  }
+
+  encode <- function(result) {
+    # Bin endpoints must round-trip exactly when the user clicks a histogram bar.
+    jsonlite::toJSON(result, auto_unbox = TRUE, null = "null", na = "null", digits = 17)
+  }
+
+  send <- function(body) {
+    cat("\n", marker, body, "\n", sep = "", file = control)
+    flush(control)
+  }
+
+  run <- function(command, line) {
+    console <- is.list(command) && !is.null(command$console)
+    if (console) command <- command$console
+    if (is.character(command)) {
+      parsed <- tryCatch(parse(text = command), error = identity)
+      if (console) {
+        # A missing native parser must not publish the draft as a command.
+        more <- if (!inherits(parsed, "error")) FALSE else
+          tryCatch(suppressWarnings(.Call(routines()$incomplete, command)), error = function(e) NULL)
+        send(encode(more))
+        if (is.null(more) || more) return(invisible())
+      }
+    }
+    packages <- detail <- NULL
+    help <- NULL
+    table <- NULL
+    path <- NULL
+    owned <- NULL
+    old <- options(device = function(...) {
+      if (!is.null(path)) unlink(path)
+      path <<- tempfile(pattern = "plot", tmpdir = plots, fileext = ".png")
+      # Render the 4:3 canvas at twice 72 dpi so labels stay sharp in Zoom and exports.
+      grDevices::png(path, 1920, 1440, pointsize = 24, res = 144,
+                     type = if (capabilities("cairo")) "cairo" else getOption("bitmapType", "windows"))
+      owned <<- grDevices::dev.cur()
+    })
+    on.exit(options(old), add = TRUE)
+    callbacks <- interactive() && console
+    failure <- tryCatch({
+      if (is.character(command)) {
+        cache <<- NULL
+        if (!is.null(view$name)) view$data <<- NULL
+        previous <- view
+        if (!is.null(view)) view$open <<- FALSE
+        if (inherits(parsed, "error")) stop(parsed)
+        if (callbacks) .Call("r4vs_console", TRUE)
+        for (expr in parsed) {
+          value <- withVisible(eval(expr, .GlobalEnv))
+          if (!value$visible) next
+          if (inherits(value$value, "help_files_with_topic") && length(value$value))
+            help <- help_page(attr(value$value, "topic"), as.character(value$value))
+          else if (inherits(value$value, "packageInfo")) help <- help_index(value$value$name)
+          else print(value$value)
+        }
+        if (isTRUE(view$open)) {
+          reading_view <<- TRUE
+          table <- tryCatch(cells(open = TRUE), finally = reading_view <<- FALSE)
+        }
+      } else switch(names(command),
+        packages = packages <- installed(),
+        object = detail <- object_detail(command$object),
+        help = help <- find_help(command$help$topic, command$help$package),
+        table = {
+          table <- window(command$table, line)
+          if (isTRUE(command$table$full))
+            table <- c(table, command$table[c("full", "sort", "down", "search", "filters")])
+        })
+      NULL
+    }, interrupt = function(e) "Interrupted", error = conditionMessage,
+       finally = if (callbacks) .Call("r4vs_console", FALSE))
+
+    if (is.character(command) && !is.null(failure)) view <<- previous
+    if (!is.null(path)) on.exit(if (!is.null(path)) unlink(path), add = TRUE)
+    if (is.character(command)) {
+      objects <- ls(.GlobalEnv, all.names = TRUE, sorted = FALSE)
+      object_count <<- length(objects)
+    }
+    # Finish any R callbacks before the native writer borrows the display vectors.
+    body <- tryCatch({
+      if (!is.null(owned) && identical(owned, grDevices::dev.cur())) grDevices::dev.off()
+      image <- if (is.character(command) && is.null(failure) && !is.null(path) && file.exists(path))
+        basename(path)
+      if (is.character(command)) {
+        current <- inventory(objects)
+        attached <- I(.packages())
+      }
+      if (isTRUE(table$full)) {
+        header <- encode(table[!names(table) %in% c("names", "columns")])
+        flush(control)
+        status <- .Call(routines()$share, marker, object_count, header, table$rows, table$names, table$columns)
+        # A broken pipe may contain a partial frame. Never send a second marker.
+        return(invisible(status > 0L))
+      }
+      encode(list(error = failure, plot = image,
+                  objects = if (is.character(command) && !identical(current, last_inventory)) current,
+                  count = object_count,
+                  attached = if (is.character(command) && !identical(attached, last_attached)) attached,
+                  packages = packages, detail = detail, help = help,
+                  table = table))
+    }, error = identity)
+    if (inherits(body, "error")) {
+      if (is.character(command)) {
+        view <<- previous
+        last_inventory <<- NULL
+      }
+      problem <- if (isTRUE(table$full)) conditionMessage(body) else "R preview could not be prepared."
+      if (!is.null(failure)) problem <- paste(failure, problem)
+      if (is.character(command))
+        problem <- paste(problem, "Code may have changed objects. Inspect before rerunning.")
+      # Never serialize the offending values again. Keep creation checks fail-closed.
+      body <- encode(list(error = problem, count = object_count, objects = if (is.character(command)) list()))
+    } else if (is.character(command)) {
+      if (!is.null(image)) path <- NULL # The host now owns the completed PNG.
+      last_inventory <<- current
+      last_attached <<- attached
+    }
+    send(body)
+  }
+
+  send(encode(list(pid = Sys.getpid(), version = R.version.string)))
+  repeat {
+    line <- readLines(input, n = 1L)
+    if (!length(line)) break
+    if (identical(run(jsonlite::parse_json(line), line), FALSE)) break
+  }
+}

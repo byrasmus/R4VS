@@ -1,0 +1,2150 @@
+use super::{
+    HISTORY_LIMIT, change, escape, execution, help, highlight, history_cursor, next_window,
+    split_topic, topic_at, view_call,
+};
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::fmt::Write;
+use std::ops::Range;
+use wasm_bindgen::{JsCast, prelude::*};
+use web_sys::{HtmlElement, HtmlInputElement, HtmlTextAreaElement, KeyboardEvent, MouseEvent};
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace=window,js_name=r4vsSend)]
+    fn send_event(value: JsValue);
+    #[wasm_bindgen(js_namespace=window,js_name=r4vsTerminal)]
+    fn open_terminal();
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum Action<'a> {
+    Start,
+    StopShiny {
+        session: &'a str,
+        id: u32,
+    },
+    Selection {
+        version: u32,
+        start: u32,
+        end: u32,
+    },
+    Clear {
+        session: &'a str,
+    },
+    Save,
+    Explorer,
+    Plot {
+        action: &'a str,
+        id: usize,
+        session: &'a str,
+    },
+    Detail {
+        session: &'a str,
+        command: u32,
+        name: &'a str,
+    },
+    Packages {
+        session: &'a str,
+    },
+    Csv {
+        text: &'a str,
+    },
+    Displayed {
+        generation: u32,
+    },
+    Table {
+        filters: &'a [Filter],
+        facet: Option<usize>,
+        row: usize,
+        col: usize,
+        sort: Option<usize>,
+        down: bool,
+        search: &'a str,
+    },
+    Help {
+        topic: &'a str,
+        package: Option<&'a str>,
+    },
+    Execute {
+        code: &'a str,
+        session: &'a str,
+        prompt: bool,
+        continuation: Option<u32>,
+        cancel: bool,
+    },
+    Respond {
+        session: &'a str,
+        execution: u32,
+        prompt: Option<u32>,
+        answer: Option<&'a str>,
+        interrupt: bool,
+    },
+    Edit {
+        version: u32,
+        from: usize,
+        to: usize,
+        text: &'a str,
+    },
+}
+
+fn send(action: Action) {
+    send_event(serde_wasm_bindgen::to_value(&action).unwrap());
+}
+
+#[derive(Deserialize)]
+struct InputRequest {
+    prompt: u32,
+    kind: String,
+    question: String,
+}
+
+#[derive(Deserialize)]
+struct Binding {
+    name: String,
+    kind: String,
+    rows: Option<usize>,
+    cols: Option<usize>,
+    preview: Option<String>,
+    sample: Option<String>,
+    length: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct Detail {
+    total: usize,
+    fields: Vec<Binding>,
+}
+
+impl Detail {
+    fn html(&self) -> String {
+        let mut html = String::new();
+        for field in &self.fields {
+            let name = escape(&field.name);
+            let value = escape(field.preview.as_deref().unwrap_or_default());
+            write!(
+                html,
+                "<div class='member'><code title='{name}'>{name}</code>\
+                <small>{}</small><span title='{value}'>{value}</span></div>",
+                escape(&field.kind)
+            )
+            .unwrap();
+        }
+        if self.total == 0 {
+            html.push_str("Empty object");
+        } else if self.total > self.fields.len() {
+            write!(html, "Showing {} of {}", self.fields.len(), self.total).unwrap();
+        }
+        html
+    }
+}
+
+#[derive(Deserialize)]
+struct Column {
+    shape: String,
+    name: String,
+    kind: String,
+    cells: Vec<Option<String>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Filter {
+    col: usize,
+    name: String,
+    min: Option<f64>,
+    max: Option<f64>,
+    text: String,
+    values: Vec<String>,
+    missing: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct Facet {
+    col: usize,
+    missing: usize,
+    distinct: usize,
+    values: Vec<(String, usize)>,
+    bins: Vec<Bin>,
+}
+
+#[derive(Deserialize)]
+struct Bin {
+    count: usize,
+    min: f64,
+    max: f64,
+}
+
+fn select_box(id: &str) -> web_sys::HtmlSelectElement {
+    el(id).unchecked_into()
+}
+
+fn column_index() -> Option<usize> {
+    select_box("column").value().parse().ok()
+}
+
+// One window of the table R is viewing.
+#[derive(Deserialize)]
+struct Table {
+    facet: Option<Facet>,
+    open: bool,
+    automatic: bool,
+    title: String,
+    total: usize,
+    rows: usize,
+    cols: usize,
+    row: usize,
+    col: usize,
+    names: Vec<String>,
+    columns: Vec<Column>,
+}
+
+impl Table {
+    fn name_width(&self) -> usize {
+        if self.automatic {
+            (self.total.to_string().len() * 7 + 16).max(34)
+        } else {
+            116
+        }
+    }
+
+    fn loaded_rows(&self) -> Range<usize> {
+        self.row..self.row + self.names.len()
+    }
+    fn loaded_cols(&self) -> Range<usize> {
+        self.col..self.col + self.columns.len()
+    }
+}
+
+#[derive(Deserialize)]
+struct Package {
+    name: String,
+    version: String,
+    title: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Command {
+    id: u32,
+    text: String,
+    origin: String,
+    started: String,
+    status: String,
+    duration_ms: Option<u32>,
+    #[serde(default)]
+    submitted: bool,
+}
+
+impl Command {
+    fn outcome(&self) -> String {
+        match self.duration_ms {
+            Some(ms) => format!("{} · {ms} ms", self.status),
+            None => self.status.clone(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum Message {
+    Refresh,
+    Shiny {
+        id: Option<u32>,
+    },
+    Preferences {
+        keys: bool,
+        sharing: bool,
+    },
+    Shared {
+        id: usize,
+    },
+    Document {
+        text: String,
+        version: u32,
+        name: String,
+        crlf: bool,
+    },
+    Ack {
+        version: u32,
+    },
+    State {
+        phase: String,
+        label: String,
+        session: String,
+        continuation: Option<u32>,
+        execution: Option<u32>,
+        request: Option<InputRequest>,
+        #[serde(default, rename = "preserveDraft")]
+        preserve_draft: bool,
+    },
+    Snapshot {
+        objects: Option<Vec<Binding>>,
+        count: usize,
+        attached: Option<Vec<String>>,
+    },
+    Detail {
+        name: Option<String>,
+        detail: Option<Detail>,
+        error: Option<String>,
+    },
+    Plot {
+        id: Option<usize>,
+        png: Option<String>,
+        shared: bool,
+        page: usize,
+        total: usize,
+    },
+    Packages {
+        session: String,
+        packages: Option<Vec<Package>>,
+        error: Option<String>,
+    },
+    Table {
+        filters: Option<Vec<Filter>>,
+        generation: Option<u32>,
+        #[serde(default)]
+        failed: bool,
+        search: Option<String>,
+        sort: Option<usize>,
+        down: Option<bool>,
+        table: Option<Table>,
+        error: Option<String>,
+    },
+    Help {
+        topic: String,
+        package: Option<String>,
+        html: Option<String>,
+        error: Option<String>,
+    },
+    Command(Command),
+    History {
+        commands: Vec<Command>,
+    },
+    Finished {
+        id: u32,
+        status: String,
+        #[serde(rename = "durationMs")]
+        duration_ms: u32,
+    },
+    Rejected {
+        session: String,
+    },
+    Output {
+        text: String,
+    },
+    Error {
+        text: String,
+    },
+    Clear,
+}
+
+#[derive(Default, PartialEq)]
+enum PackageLoad {
+    #[default]
+    Idle,
+    Waiting,
+    Reading,
+}
+
+#[derive(Default)]
+struct Ui {
+    version: u32,
+    synced: String,
+    selection: Option<(u32, u32, u32)>,
+    pending: Option<String>,
+    save: bool,
+    crlf: bool,
+    keys: bool,
+    session: String,
+    shiny: Option<u32>,
+    ready: bool,
+    continuation: Option<u32>,
+    execution: Option<u32>,
+    prompt: Option<u32>,
+    restore_console: bool,
+    submitted: Option<String>,
+    history: Vec<Command>,
+    cursor: usize,
+    draft: String,
+    objects: Vec<Binding>,
+    expanded: Option<(String, String)>,
+    plot_id: Option<usize>,
+    sharing: bool,
+    shared: bool,
+    packages: Vec<Package>,
+    attached: Vec<String>,
+    package_load: PackageLoad,
+    visited: Vec<(String, Option<String>)>,
+    place: usize,
+    table: Option<Table>,
+    sort: Option<(usize, bool)>,
+    filters: Vec<Filter>,
+    card_row: usize,
+    loading: bool,
+    stale: bool,
+}
+
+// These sizes match the table rules in workbench.css and table_window in session.R.
+const ROW_HEIGHT: usize = 22;
+const HEADER_HEIGHT: usize = 52;
+// Horizontal window offsets must remain stable even for columns outside the loaded slice.
+const COLUMN_WIDTH: usize = 88;
+const WINDOW_ROWS: usize = 100;
+const WINDOW_COLS: usize = 30;
+// Browsers clip elements taller than about 33 million pixels.
+const MAX_ROWS: usize = 1_200_000;
+
+const TABS: [&str; 11] = [
+    "environment",
+    "history",
+    "connections",
+    "build",
+    "console",
+    "terminal",
+    "jobs",
+    "plots",
+    "packages",
+    "help",
+    "viewer",
+];
+
+thread_local! { static UI: RefCell<Ui> = RefCell::default(); }
+
+fn el(id: &str) -> HtmlElement {
+    web_sys::window()
+        .unwrap()
+        .document()
+        .unwrap()
+        .get_element_by_id(id)
+        .unwrap()
+        .unchecked_into()
+}
+fn area(id: &str) -> HtmlTextAreaElement {
+    el(id).unchecked_into()
+}
+fn field(id: &str) -> HtmlInputElement {
+    el(id).unchecked_into()
+}
+fn empty(icon: &str, title: &str, hint: &str) -> String {
+    format!(
+        "<div class='empty'><svg><use href='#i-{icon}'/></svg><strong>{title}</strong><span>{hint}</span></div>"
+    )
+}
+fn disabled(id: &str, yes: bool) {
+    el(id).toggle_attribute_with_force("disabled", yes).unwrap();
+}
+fn focus(id: &str) {
+    let _ = el(id).focus();
+}
+fn listen<E: FromWasmAbi + 'static>(
+    target: &web_sys::EventTarget,
+    name: &str,
+    handler: impl FnMut(E) + 'static,
+) {
+    let callback = Closure::<dyn FnMut(E)>::new(handler);
+    target
+        .add_event_listener_with_callback(name, callback.as_ref().unchecked_ref())
+        .unwrap();
+    callback.forget();
+}
+use wasm_bindgen::convert::FromWasmAbi;
+
+fn click(id: &str, f: impl Fn() + 'static) {
+    listen(&el(id), "click", move |_: web_sys::Event| f());
+}
+
+fn paint(value: &str) {
+    let plain = value.len() > 32_768;
+    el("editor")
+        .class_list()
+        .toggle_with_force("plain", plain)
+        .unwrap();
+    if plain {
+        el("paint").set_text_content(None);
+        el("gutter").set_text_content(None);
+        el("gutter").remove_attribute("data-lines").unwrap();
+    } else {
+        el("paint").set_inner_html(&(highlight(value) + "\n"));
+        let lines = value.split('\n').count();
+        let gutter = el("gutter");
+        if gutter.get_attribute("data-lines").as_deref() == Some(&lines.to_string()) {
+            scroll_source();
+            return;
+        }
+        gutter
+            .set_attribute("data-lines", &lines.to_string())
+            .unwrap();
+        let numbers = (1..=lines)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        gutter.set_text_content(Some(&numbers));
+    }
+    scroll_source();
+}
+
+fn scroll_source() {
+    let source = el("script");
+    el("paint").set_scroll_top(source.scroll_top());
+    el("paint").set_scroll_left(source.scroll_left());
+    el("gutter").set_scroll_top(source.scroll_top());
+}
+
+fn row_index(event: &MouseEvent, attribute: &str) -> Option<usize> {
+    let target = event.target()?.unchecked_into::<HtmlElement>();
+    let row = target.closest(&format!("[{attribute}]")).unwrap()?;
+    row.get_attribute(attribute)?.parse().ok()
+}
+
+// Selects a tab without loading its content, so it is safe while UI is borrowed.
+fn select(name: &str) {
+    let selected = el(&format!("tab-{name}"));
+    let tabs = selected.parent_element().unwrap().children();
+    for i in 0..tabs.length() {
+        let tab: HtmlElement = tabs.item(i).unwrap().unchecked_into();
+        let on = tab == selected;
+        tab.set_attribute("aria-selected", if on { "true" } else { "false" })
+            .unwrap();
+        tab.set_tab_index(if on { 0 } else { -1 });
+        el(&tab.get_attribute("aria-controls").unwrap()).set_hidden(!on);
+    }
+}
+
+fn show(name: &str) {
+    select(name);
+    match name {
+        "terminal" => open_terminal(),
+        "history" => UI.with_borrow(Ui::history),
+        "packages" => UI.with_borrow_mut(Ui::load_packages),
+        _ => {}
+    }
+}
+
+fn show_and_focus(name: &str) {
+    show(name);
+    focus(&format!("tab-{name}"));
+}
+
+fn visible(offset: i32, length: i32, unit: usize) -> Range<usize> {
+    let offset = offset.max(0) as usize;
+    let length = length.max(0) as usize;
+    offset / unit..(offset + length).div_ceil(unit)
+}
+
+fn ask_help(topic: &str) {
+    show("help");
+    if topic.is_empty() {
+        focus("topic");
+        return;
+    }
+    let (package, topic) = split_topic(topic);
+    send(Action::Help { topic, package });
+}
+
+fn show_grid() {
+    el("editor").set_hidden(true);
+    el("source-header").set_hidden(true);
+    el("data").set_hidden(false);
+    focus("grid");
+}
+
+fn show_console() {
+    show("console");
+    focus(if el("response").hidden() {
+        "input"
+    } else {
+        "answer"
+    });
+}
+
+fn append(class: &str, text: &str) {
+    let session = el("session");
+    let follow = session.scroll_top() + session.client_height() >= session.scroll_height() - 8;
+    let log = el("log");
+    let line = log.owner_document().unwrap().create_element("div").unwrap();
+    line.set_class_name(class);
+    if matches!(class, "command" | "agent") {
+        line.set_inner_html(&format!("<div>{}</div>", highlight(text)));
+    } else {
+        line.set_text_content(Some(text));
+    }
+    if log.child_element_count() >= 40 {
+        log.first_element_child().unwrap().remove();
+    }
+    log.append_child(&line).unwrap();
+    if follow {
+        session.set_scroll_top(session.scroll_height());
+    }
+}
+
+fn set_input(value: &str) {
+    area("input").set_value(value);
+}
+
+mod viewer;
+use viewer::{column_tools, mode, step, viewer_events};
+
+impl Ui {
+    fn publish_selection(&mut self) {
+        let script = area("script");
+        let start = script.selection_start().ok().flatten().unwrap_or_default();
+        let end = script.selection_end().ok().flatten().unwrap_or_default();
+        let selected = start < end && self.pending.is_none() && el("conflict").hidden();
+        let next = selected.then_some((self.version, start, end));
+        if self.selection != next {
+            self.selection = next;
+            send(Action::Selection {
+                version: self.version,
+                start,
+                end: if selected { end } else { start },
+            });
+        }
+    }
+
+    fn sync_edit(&mut self, value: Option<String>) {
+        if self.pending.is_some() || !el("conflict").hidden() {
+            return;
+        }
+        let mut text = value.unwrap_or_else(|| area("script").value());
+        if self.crlf {
+            text = text.replace('\n', "\r\n")
+        }
+        if text != self.synced {
+            let (from, to, insert) = change(&self.synced, &text);
+            send(Action::Edit {
+                version: self.version,
+                from,
+                to,
+                text: insert,
+            });
+            self.pending = Some(text);
+        } else if self.save {
+            self.save = false;
+            send(Action::Save);
+        }
+    }
+
+    fn execute(&mut self, source: bool, advance: bool) {
+        if self.submitted.is_some() || !self.ready && (source || self.continuation.is_none()) {
+            return;
+        }
+        let editor = area(if source { "script" } else { "input" });
+        let value = editor.value();
+        let (code, next) = if source {
+            execution(
+                &value,
+                editor.selection_start().unwrap().unwrap(),
+                editor.selection_end().unwrap().unwrap(),
+                advance,
+            )
+        } else {
+            (value.as_str(), None)
+        };
+        if code.trim().is_empty() && self.continuation.is_none() {
+            return;
+        }
+        let draft = if source { String::new() } else { value.clone() };
+        self.submit(code, draft);
+        if let Some(n) = next {
+            editor.set_selection_range(n, n).unwrap();
+        }
+    }
+
+    fn submit(&mut self, code: &str, draft: String) {
+        el("state").set_inner_text("Waiting for R…");
+        send(Action::Execute {
+            code,
+            session: &self.session,
+            prompt: !draft.is_empty(),
+            continuation: self.continuation,
+            cancel: self.continuation.is_some() && code.trim().is_empty(),
+        });
+        self.submitted = Some(draft);
+    }
+
+    fn cancel_input(&mut self) {
+        if self.continuation.is_some() && self.submitted.is_none() {
+            self.submit("", area("input").value());
+        }
+    }
+
+    fn respond(&mut self, interrupt: bool) {
+        if !interrupt && self.prompt.is_none() {
+            return;
+        }
+        let Some(execution) = self.execution.take() else {
+            return;
+        };
+        let answer = field("answer");
+        send(Action::Respond {
+            session: &self.session,
+            execution,
+            prompt: self.prompt,
+            answer: (!interrupt).then(|| answer.value()).as_deref(),
+            interrupt,
+        });
+        answer.set_value("");
+        self.restore_console = self.prompt.is_some();
+        answer.set_disabled(true);
+        disabled("send-answer", true);
+        disabled("interrupt", true);
+        el("state").set_inner_text(if interrupt {
+            "Requesting interrupt…"
+        } else {
+            "Sending input…"
+        });
+    }
+
+    fn view(&mut self, index: usize) {
+        if self.ready
+            && self.submitted.is_none()
+            && let Some(item) = self.objects.get(index)
+        {
+            let code = view_call(&item.name);
+            self.submit(&code, String::new());
+        }
+    }
+
+    // Loads the rows and columns around the viewport. One request runs at a time.
+    fn load_table(&mut self) {
+        if self.loading || !self.ready || el("data").hidden() {
+            return;
+        }
+        let Some(table) = &self.table else {
+            self.request_table(0, 0);
+            return;
+        };
+        let grid = el("grid");
+        let rows = if grid.hidden() {
+            self.card_row..self.card_row + step()
+        } else {
+            visible(
+                grid.scroll_top(),
+                grid.client_height() - HEADER_HEIGHT as i32,
+                ROW_HEIGHT,
+            )
+        };
+        let cols = if grid.hidden() || table.cols <= WINDOW_COLS {
+            table.loaded_cols()
+        } else {
+            visible(
+                grid.scroll_left(),
+                grid.client_width() - table.name_width() as i32,
+                COLUMN_WIDTH,
+            )
+        };
+        let total = table.rows.min(MAX_ROWS);
+        let row = next_window(rows, 10, table.loaded_rows(), WINDOW_ROWS, total);
+        let col = if grid.hidden() {
+            None
+        } else {
+            next_window(cols, 2, table.loaded_cols(), WINDOW_COLS, table.cols)
+        };
+        if !self.stale && row.is_none() && col.is_none() {
+            return;
+        }
+        self.request_table(row.unwrap_or(table.row), col.unwrap_or(table.col));
+    }
+
+    fn request_table(&mut self, row: usize, col: usize) {
+        self.stale = false;
+        self.loading = true;
+        el("grid").set_attribute("aria-busy", "true").unwrap();
+        el("data-size").set_inner_text("Loading rows…");
+        disabled("export-data", true);
+        send(Action::Table {
+            filters: &self.filters,
+            facet: if el("distribution").hidden() {
+                None
+            } else {
+                column_index()
+            },
+            row,
+            col,
+            sort: self.sort.map(|(column, _)| column),
+            down: self.sort.is_some_and(|(_, down)| down),
+            search: &field("data-filter").value(),
+        });
+    }
+
+    fn reload_table_from_top(&mut self) {
+        disabled("reset-data", false);
+        self.card_row = 0;
+        el("grid").set_scroll_top(0);
+        self.stale = true;
+        el("data-size").set_inner_text("Waiting for R…");
+        self.load_table();
+    }
+
+    fn sort_by(&mut self, column: usize) {
+        self.sort = match self.sort {
+            Some((current, false)) if current == column => Some((column, true)),
+            Some((current, true)) if current == column => None,
+            _ => Some((column, false)),
+        };
+        self.reload_table_from_top();
+    }
+
+    fn receive_table(&mut self, table: Table, generation: Option<u32>, failed: bool) {
+        self.loading = false;
+        if self.stale && !table.open {
+            self.load_table();
+            return;
+        }
+        el("grid").remove_attribute("aria-busy").unwrap();
+        el("data-error").set_hidden(true);
+        disabled("export-data", false);
+        el("data-title").set_inner_text(&table.title);
+        if table.open {
+            self.stale = false;
+            self.sort = None;
+            self.filters.clear();
+            self.card_row = 0;
+            column_tools(false, false);
+            mode(false);
+            field("data-filter").set_value("");
+            show_grid();
+            el("grid").set_scroll_top(0);
+            el("grid").set_scroll_left(0);
+        }
+        let changed = table.open
+            || self.table.as_ref().is_none_or(|old| {
+                old.col != table.col
+                    || !old
+                        .columns
+                        .iter()
+                        .map(|c| (&c.name, &c.shape))
+                        .eq(table.columns.iter().map(|c| (&c.name, &c.shape)))
+            });
+        self.card_row = self.card_row.min(table.rows.saturating_sub(1));
+        let mut size = format!(
+            "{} row{} × {} column{}",
+            table.total,
+            if table.total == 1 { "" } else { "s" },
+            table.cols,
+            if table.cols == 1 { "" } else { "s" }
+        );
+        if table.rows != table.total {
+            write!(size, " · {} matching", table.rows).unwrap();
+        }
+        if table.rows > MAX_ROWS {
+            write!(size, " · first {MAX_ROWS} shown").unwrap();
+        }
+        el("data-size").set_inner_text(&size);
+        el("data-size").set_title(&size);
+        el("data-title").set_title(&table.title);
+        el("no-rows").set_hidden(table.rows != 0);
+        el("no-rows").set_inner_text(if table.total == 0 {
+            "This table has no rows."
+        } else {
+            "No matching rows. Try changing the filters."
+        });
+        self.table = Some(table);
+        self.controls(changed);
+        self.draw_table();
+        if let Some(generation) = generation {
+            send(Action::Displayed { generation });
+        }
+        if failed {
+            self.table_error("The last refresh failed. Showing previous results.");
+            return;
+        }
+        self.load_table();
+    }
+
+    fn table_error(&mut self, error: &str) {
+        self.loading = false;
+        el("grid").remove_attribute("aria-busy").unwrap();
+        disabled("export-data", true);
+        el("data-error").set_inner_text(error);
+        el("data-error").set_hidden(false);
+        el("data-size").set_inner_text("Previous results · refresh failed");
+        if self.stale {
+            self.load_table();
+        }
+    }
+
+    fn draw_table(&self) {
+        let Some(table) = &self.table else { return };
+        if el("grid").hidden() {
+            self.pager();
+            self.cards();
+            return;
+        }
+        let row_label = if table.automatic { "#" } else { "Row name" };
+        let mut html = String::new();
+        let mut sheet_width = table.name_width();
+        if table.cols <= WINDOW_COLS {
+            write!(html, "<colgroup><col width='{sheet_width}'>").unwrap();
+            for col in &table.columns {
+                let min = match col.shape.as_str() {
+                    "number" => 64,
+                    "time" => 152,
+                    _ => 96,
+                };
+                let width = min.max(30 + 7 * col.name.chars().take(20).count());
+                write!(html, "<col width='{width}'>").unwrap();
+                sheet_width += width;
+            }
+            html.push_str("</colgroup>");
+        } else {
+            sheet_width += table.cols * COLUMN_WIDTH;
+        }
+        write!(
+            html,
+            "<thead><tr><th scope='col' aria-label='Row'>{row_label}</th>"
+        )
+        .unwrap();
+        for (i, column) in table.columns.iter().enumerate() {
+            let index = table.col + i;
+            let (order, arrow) = match self.sort {
+                Some((current, down)) if current == index => {
+                    if down {
+                        ("descending", "↓")
+                    } else {
+                        ("ascending", "↑")
+                    }
+                }
+                _ => ("none", "<svg><use href='#i-sort'/></svg>"),
+            };
+            let name = escape(&column.name);
+            let filter = self.filters.iter().find(|f| f.col == index);
+            let criterion = filter.map_or_else(|| "Filter".to_owned(), Filter::criterion);
+            write!(
+                html,
+                "<th scope='col' aria-sort='{order}'><button data-index='{index}' aria-label='Sort by {name}' title='Sort by {name}'>\
+                 <span>{name}<small>{}</small></span>{arrow}</button>\
+                 <button data-filter-col='{index}' aria-label='Filter {name}' title='{name} · {criterion}' aria-pressed='{}'>\
+                 <svg><use href='#i-filter'/></svg><span>{criterion}</span></button></th>",
+                escape(&column.kind),
+                filter.is_some()
+            )
+            .unwrap();
+        }
+        html.push_str("</tr></thead><tbody>");
+        for (i, name) in table.names.iter().enumerate() {
+            write!(
+                html,
+                "<tr><th scope='row' title='{0}'>{0}</th>",
+                escape(name)
+            )
+            .unwrap();
+            for column in &table.columns {
+                let number = matches!(column.kind.as_str(), "numeric" | "integer");
+                match &column.cells[i] {
+                    Some(text) if number => {
+                        write!(
+                            html,
+                            "<td class='number' title='{0}'>{0}</td>",
+                            escape(text)
+                        )
+                    }
+                    Some(text)
+                        if matches!(column.kind.as_str(), "factor" | "logical" | "ordered") =>
+                    {
+                        write!(
+                            html,
+                            "<td><span class='category' title='{0}'>{0}</span></td>",
+                            escape(text)
+                        )
+                    }
+                    Some(text) => write!(html, "<td title='{0}'>{0}</td>", escape(text)),
+                    None if number => write!(html, "<td class='number missing'>NA</td>"),
+                    None => write!(html, "<td class='missing'>NA</td>"),
+                }
+                .unwrap();
+            }
+            html.push_str("</tr>");
+        }
+        html.push_str("</tbody>");
+
+        let focused = el("data").owner_document().unwrap().active_element();
+        let focused = focused
+            .filter(|element| element.closest("#cells").unwrap().is_some())
+            .and_then(|element| element.get_attribute("data-index"));
+        let cells = el("cells");
+        cells.set_inner_html(&html);
+        if let Some(index) = focused
+            && let Some(button) = cells
+                .query_selector(&format!("[data-index='{index}']"))
+                .unwrap()
+        {
+            let _ = button.unchecked_into::<HtmlElement>().focus();
+        }
+        let place = |id: &str, name: &str, pixels: usize| {
+            el(id)
+                .style()
+                .set_property(name, &format!("{pixels}px"))
+                .unwrap();
+        };
+        place("cells", "top", table.row * ROW_HEIGHT);
+        place("cells", "left", table.col * COLUMN_WIDTH);
+        place(
+            "sheet",
+            "height",
+            table.rows.min(MAX_ROWS) * ROW_HEIGHT + HEADER_HEIGHT,
+        );
+        place("sheet", "width", sheet_width);
+        place("cells", "--row-name", table.name_width());
+        place(
+            "cells",
+            "width",
+            if table.cols <= WINDOW_COLS {
+                sheet_width
+            } else {
+                table.name_width() + table.columns.len() * COLUMN_WIDTH
+            },
+        );
+        cells
+            .class_list()
+            .toggle_with_force("fit", table.cols <= WINDOW_COLS)
+            .unwrap();
+        cells
+            .class_list()
+            .toggle_with_force("indexed", table.automatic)
+            .unwrap();
+        self.pager();
+    }
+
+    fn load_packages(&mut self) {
+        if self.package_load == PackageLoad::Reading {
+            return;
+        }
+        let status = el("package-status");
+        status.set_hidden(false);
+        el("retry-packages").set_hidden(true);
+        if self.ready {
+            self.package_load = PackageLoad::Reading;
+            status.set_inner_text("Loading packages…");
+            send(Action::Packages {
+                session: &self.session,
+            });
+        } else {
+            self.package_load = PackageLoad::Waiting;
+            status.set_inner_text(if self.session.is_empty() {
+                "Start R to see installed packages."
+            } else {
+                "Waiting for R…"
+            });
+        }
+    }
+
+    fn toggle_package(&mut self, index: usize) {
+        if !self.ready || self.submitted.is_some() {
+            return;
+        }
+        let Some(Package { name, .. }) = self.packages.get(index) else {
+            return;
+        };
+        let code = if self.attached.contains(name) {
+            format!("detach(\"package:{name}\", unload = TRUE)")
+        } else {
+            format!("library({name})")
+        };
+        self.submit(&code, String::new());
+    }
+
+    fn library(&self) {
+        let query = field("package-filter").value().to_lowercase();
+        let mut rows = String::new();
+        let mut count = 0;
+        for (i, package) in self.packages.iter().enumerate() {
+            let title = package.title.as_deref().unwrap_or_default();
+            if !package.name.to_lowercase().contains(&query)
+                && !title.to_lowercase().contains(&query)
+            {
+                continue;
+            }
+            count += 1;
+            let fixed = if package.name == "base" {
+                " disabled"
+            } else {
+                ""
+            };
+            let (name, title) = (escape(&package.name), escape(title));
+            write!(
+                rows,
+                "<div class='package'>\
+                 <button role='checkbox' aria-label='Attach {name}' data-package='{i}'{fixed}></button>\
+                 <button data-index='{i}'>{name}</button><small>{title}</small><small>{}</small></div>",
+                escape(&package.version)
+            )
+            .unwrap();
+        }
+        if rows.is_empty() && !self.packages.is_empty() {
+            rows = empty("search", "No matches", "Try another name.");
+        }
+        el("package-count").set_inner_text(&if self.packages.is_empty() {
+            String::new()
+        } else {
+            count.to_string()
+        });
+        el("library").set_inner_html(&rows);
+        self.check_attached();
+    }
+
+    // Updates the boxes in place so a toggled package keeps keyboard focus.
+    fn check_attached(&self) {
+        let boxes = el("library").query_selector_all("[data-package]").unwrap();
+        for i in 0..boxes.length() {
+            let item: HtmlElement = boxes.item(i).unwrap().unchecked_into();
+            let index: usize = item.get_attribute("data-package").unwrap().parse().unwrap();
+            let on = self.attached.contains(&self.packages[index].name);
+            item.set_attribute("aria-checked", if on { "true" } else { "false" })
+                .unwrap();
+        }
+    }
+
+    fn visit(
+        &mut self,
+        topic: String,
+        package: Option<String>,
+        html: Option<&str>,
+        error: Option<&str>,
+    ) {
+        let label = match &package {
+            Some(package) if topic.is_empty() => package.clone(),
+            Some(package) => format!("{package}::{topic}"),
+            None => topic.clone(),
+        };
+        field("topic").set_value(&label);
+        let article = el("article");
+        if let Some(html) = html {
+            help::render(&article, package.as_deref().unwrap_or_default(), html);
+        } else {
+            let (title, hint) = match error {
+                Some(error) => ("Help is unavailable", escape(error)),
+                None => (
+                    "Nothing found",
+                    format!("No installed package documents {}.", escape(&topic)),
+                ),
+            };
+            article.set_inner_html(&empty("help", title, &hint));
+        }
+        let page = (topic, package);
+        if self.visited.get(self.place) != Some(&page) {
+            self.visited.truncate(self.place + 1);
+            self.visited.push(page);
+            self.place = self.visited.len() - 1;
+        }
+        self.navigation();
+    }
+
+    fn navigation(&self) {
+        disabled("back", self.place == 0);
+        disabled("forward", self.place + 1 >= self.visited.len());
+    }
+
+    fn revisit(&mut self, place: usize) {
+        if let Some((topic, package)) = self.visited.get(place)
+            && self.ready
+        {
+            send(Action::Help {
+                topic,
+                package: package.as_deref(),
+            });
+            self.place = place;
+        }
+    }
+
+    fn history(&self) {
+        let mut rows = String::new();
+        for (i, command) in self.history.iter().enumerate().rev() {
+            let agent = command.origin == "agent";
+            // Only a single line is visible. Keep full commands for recall outside the DOM.
+            let preview = match command.text.char_indices().nth(160) {
+                Some((end, _)) => escape(&command.text[..end]) + "…",
+                None => escape(&command.text),
+            };
+            write!(
+                rows,
+                "<button data-index='{i}' title='Copy to Console'><span><b>{}</b> {} UTC \
+                 <span id='outcome-{}'>{}</span></span><code>{}</code></button>",
+                if agent { "Agent" } else { "You" },
+                escape(command.started.get(11..19).unwrap_or_default()),
+                command.id,
+                escape(&command.outcome()),
+                preview
+            )
+            .unwrap();
+        }
+        if rows.is_empty() {
+            rows = empty(
+                "clock",
+                "No commands yet",
+                "Commands from this session appear here.",
+            );
+        }
+        el("commands").set_inner_html(&rows);
+    }
+
+    fn environment(&self) {
+        let query = field("filter").value().to_lowercase();
+        let mut groups = [String::new(), String::new(), String::new(), String::new()];
+        let mut counts = [0; 4];
+        for (i, item) in self.objects.iter().enumerate() {
+            if !query.is_empty()
+                && !item.name.to_lowercase().contains(&query)
+                && !item.kind.to_lowercase().contains(&query)
+                && !item
+                    .preview
+                    .as_ref()
+                    .is_some_and(|p| p.to_lowercase().contains(&query))
+            {
+                continue;
+            }
+            let table = item.kind == "data.frame";
+            let (index, kind) = match item.kind.as_str() {
+                "data.frame" => (
+                    0,
+                    format!(
+                        "{} × {}",
+                        item.rows.unwrap_or_default(),
+                        item.cols.unwrap_or_default()
+                    ),
+                ),
+                "lm" | "glm" | "summary.lm" => (1, escape(&item.kind)),
+                "closure" => (2, "function".to_owned()),
+                _ => (
+                    3,
+                    match item.length {
+                        Some(n) if n != 1 => format!("{} [{n}]", escape(&item.kind)),
+                        _ => escape(&item.kind),
+                    },
+                ),
+            };
+            counts[index] += 1;
+            let name = escape(&item.name);
+            let preview = item
+                .sample
+                .as_ref()
+                .or(item.preview.as_ref())
+                .map(|v| escape(v))
+                .unwrap_or_default();
+            let open = self
+                .expanded
+                .as_ref()
+                .filter(|(name, _)| name == &item.name);
+            let expandable = table || index == 1 || item.kind == "list" || item.length.is_some();
+            let row = &mut groups[index];
+            let line = format!("<code>{name}</code><small>{kind}</small><span>{preview}</span>");
+            if expandable {
+                let arrow = "<svg aria-hidden='true'><use href='#i-arrow'/></svg>";
+                let toggle = format!(
+                    "id='binding-{i}' data-detail='{i}' data-name='{name}' aria-expanded='{}' aria-label='Inspect {name}'",
+                    open.is_some()
+                );
+                if table {
+                    write!(row, "<div class='binding'><button class='disclose' title='Inspect {name}' {toggle}>{arrow}</button>\
+                        <button class='row' data-index='{i}' title='View {name} · {kind}  {preview}'>\
+                        {line}<svg aria-hidden='true'><use href='#i-table'/></svg></button></div>").unwrap();
+                } else {
+                    write!(
+                        row,
+                        "<button class='binding' {toggle} title='{name} · {kind}  {preview}'>\
+                        {arrow}<span class='row'>{line}</span></button>"
+                    )
+                    .unwrap();
+                }
+            } else {
+                write!(row, "<div class='binding'><span></span><span class='row' title='{name}  {preview}'>{line}</span></div>").unwrap();
+            }
+            if let Some((_, html)) = open {
+                write!(
+                    row,
+                    "<div class='members' role='region' aria-live='polite' aria-label='{name} preview'>{html}</div>"
+                )
+                .unwrap();
+            }
+        }
+        let mut html = String::new();
+        for ((name, rows), count) in ["Data", "Models", "Functions", "Values"]
+            .iter()
+            .zip(groups)
+            .zip(counts)
+        {
+            if !rows.is_empty() {
+                write!(html, "<h3>{name} <span>{count}</span></h3>{rows}").unwrap()
+            }
+        }
+        if html.is_empty() {
+            let (title, hint) = if query.is_empty() {
+                ("No objects yet", "Objects you create in R appear here.")
+            } else {
+                ("No matches", "Try another name or type.")
+            };
+            html = empty("box", title, hint)
+        }
+        let objects = el("objects");
+        let doc = objects.owner_document().unwrap();
+        let focus = doc
+            .active_element()
+            .and_then(|e| e.get_attribute("data-name"));
+        objects.set_inner_html(&html);
+        if let Some(name) = focus
+            && let Some(i) = self.objects.iter().position(|o| o.name == name)
+            && let Some(button) = doc.get_element_by_id(&format!("binding-{i}"))
+        {
+            let _ = button.unchecked_into::<HtmlElement>().focus();
+        }
+    }
+
+    fn sharing_status(&self) {
+        let status = el("sharing");
+        status.set_hidden(self.plot_id.is_none());
+        let (label, hint) = if !self.sharing {
+            (
+                "Sharing off",
+                "Enable agent tools and plot sharing in R4VS settings",
+            )
+        } else if self.shared {
+            (
+                "Shared with agent",
+                "The native agent tool received this image.",
+            )
+        } else {
+            (
+                "On request",
+                "Copilot can request the selected plot in Chat. No image has been shared yet.",
+            )
+        };
+        el("share-label").set_inner_text(label);
+        status.set_title(hint);
+        status
+            .class_list()
+            .toggle_with_force("shared", self.shared && self.sharing)
+            .unwrap();
+    }
+
+    fn plot(
+        &mut self,
+        id: Option<usize>,
+        png: Option<String>,
+        page: usize,
+        total: usize,
+        shared: bool,
+    ) {
+        self.plot_id = id;
+        self.shared = shared;
+        self.sharing_status();
+        el("empty").set_hidden(total != 0);
+        let img = el("image");
+        img.set_hidden(total == 0);
+        disabled("prev", page <= 1);
+        disabled("next", page >= total);
+        for button in ["zoom", "export", "clear-plot"] {
+            disabled(button, png.is_none());
+        }
+        if let Some(png) = png {
+            el("page").set_inner_text(&format!("{page} / {total}"));
+            img.set_attribute("src", &png).unwrap();
+        } else {
+            img.remove_attribute("src").unwrap();
+            el("page").set_inner_text("");
+            el("desk").class_list().remove_1("zoom").unwrap();
+        }
+    }
+}
+
+#[wasm_bindgen]
+pub fn grid_resized() {
+    if !el("grid").hidden() {
+        UI.with_borrow_mut(|ui| {
+            ui.pager();
+            ui.load_table();
+        });
+    }
+}
+
+#[wasm_bindgen]
+pub fn receive(value: JsValue) -> Result<(), JsValue> {
+    let message: Message = serde_wasm_bindgen::from_value(value)?;
+    UI.with_borrow_mut(|ui| match message {
+        Message::Refresh => {
+            show_grid();
+            ui.load_table();
+        }
+        Message::Shiny { id } => ui.shiny = id,
+        Message::Preferences { keys, sharing } => {
+            ui.keys = keys;
+            ui.sharing = sharing;
+            ui.sharing_status();
+        }
+        Message::Shared { id } => {
+            if ui.plot_id == Some(id) {
+                ui.shared = true;
+                ui.sharing_status();
+            }
+        }
+        Message::Document {
+            text,
+            version,
+            name,
+            crlf,
+        } => {
+            if ui.pending.is_some()
+                && text
+                    != area("script")
+                        .value()
+                        .replace('\n', if crlf { "\r\n" } else { "\n" })
+            {
+                el("conflict").set_hidden(false);
+                return;
+            }
+            ui.version = version;
+            ui.crlf = crlf;
+            ui.pending = None;
+            ui.synced = text;
+            el("filename").set_inner_text(&name);
+            let script = area("script");
+            let pos = script.selection_start().unwrap().unwrap_or_default();
+            script.set_value(&ui.synced);
+            script.set_selection_range(pos, pos).unwrap();
+            ui.publish_selection();
+            paint(&script.value());
+        }
+        Message::Ack { version } => {
+            if let Some(text) = ui.pending.take() {
+                ui.synced = text;
+                ui.version = version;
+                ui.sync_edit(None);
+                ui.publish_selection();
+            }
+        }
+        Message::State {
+            phase,
+            label,
+            session,
+            continuation,
+            execution,
+            request,
+            preserve_draft,
+        } => {
+            let focused = el("console")
+                .owner_document()
+                .unwrap()
+                .active_element()
+                .map(|e| e.id());
+            let prompt = request.as_ref().map(|r| r.prompt);
+            if ui.session != session || ui.execution != execution || ui.prompt != prompt {
+                field("answer").set_value("");
+            }
+            ui.execution = execution;
+            ui.prompt = prompt;
+            el("interrupt").set_hidden(execution.is_none());
+            disabled("interrupt", false);
+            el("response").set_hidden(request.is_none());
+            el("question").set_text_content(None);
+            if let Some(request) = request {
+                let question = if request.question.trim().is_empty() {
+                    "R input"
+                } else {
+                    &request.question
+                };
+                el("question").set_text_content(Some(question));
+                el("warning").set_inner_text(if request.kind == "code" {
+                    "R may execute this as code. It can change objects and appear in output."
+                } else {
+                    "R can save this answer in objects or print it in output."
+                });
+                field("answer").set_disabled(false);
+                disabled("send-answer", false);
+            }
+            let off = phase == "off";
+            ui.ready = phase == "ready";
+            if continuation.is_some() && continuation != ui.continuation {
+                if let Some(mut sent) = ui.submitted.take()
+                    && sent == area("input").value()
+                {
+                    sent.push('\n');
+                    set_input(&sent);
+                }
+            } else if ui.ready
+                && ui.continuation.is_some()
+                && let Some(sent) = ui.submitted.take()
+                && sent == area("input").value()
+            {
+                set_input("");
+            }
+            // A rejected replacement can restore the same prompt. Do not append another newline.
+            if phase != "cancelling" && phase != "checking" {
+                ui.continuation = continuation;
+            }
+            el("prompt-mark").set_inner_text(if continuation.is_some() { "+" } else { ">" });
+            el("cancel-input").set_hidden(continuation.is_none());
+            ui.session = session;
+            if ui.ready && ui.package_load == PackageLoad::Waiting {
+                ui.load_packages();
+            }
+            if ui.ready {
+                ui.load_table();
+            }
+            el("desk").set_attribute("data-phase", &phase).unwrap();
+            let status = el("state");
+            status.set_title(&label);
+            status.set_inner_text(match phase.as_str() {
+                "starting" => "Starting R…",
+                "checking" => "Checking input…",
+                "cancelling" => "Cancelling input…",
+                "waiting" if prompt.is_some() => "R needs input",
+                "waiting" => "Waiting for input in another tab",
+                "responding" => "Sending input…",
+                "interrupting" => "Interrupt requested · waiting for R…",
+                "continuation" if continuation.is_some() => "Continue expression",
+                "continuation" => "Waiting for input in another tab",
+                "busy" => "Running…",
+                "ready" => label.split("  ·").next().unwrap_or_default(),
+                _ => "",
+            });
+            el("offline").set_hidden(!off);
+            el("prompt").set_hidden(off || phase == "starting" || prompt.is_some());
+            if prompt.is_some()
+                && focused.as_deref() == Some("input")
+                && area("input").value().is_empty()
+            {
+                focus("answer");
+            }
+            if ui.restore_console && !matches!(phase.as_str(), "responding" | "interrupting") {
+                ui.restore_console = false;
+                if !off && focused.as_deref() == Some("") && !el("console").hidden() {
+                    focus(if prompt.is_some() { "answer" } else { "input" });
+                }
+            }
+            disabled("execute", !ui.ready);
+            if off {
+                ui.history.clear();
+                ui.expanded = None;
+                ui.draft.clear();
+                ui.cursor = 0;
+                ui.objects.clear();
+                ui.plot(None, None, 0, 0, false);
+                ui.submitted = None;
+                ui.packages.clear();
+                ui.package_load = PackageLoad::Idle;
+                el("package-status").set_hidden(true);
+                el("retry-packages").set_hidden(true);
+                if !el("packages").hidden() {
+                    ui.load_packages();
+                }
+                ui.attached.clear();
+                ui.visited.clear();
+                ui.place = 0;
+                ui.library();
+                ui.navigation();
+                field("topic").set_value("");
+                el("article").set_inner_html(&empty(
+                    "help",
+                    "R documentation",
+                    "Search above, or press F1 on a function in Source or the Console.",
+                ));
+                field("filter").set_value("");
+                if !preserve_draft {
+                    set_input("");
+                }
+                el("log").set_inner_text("");
+                el("count").set_inner_text("0");
+                ui.history();
+                ui.environment();
+            }
+        }
+        Message::History { commands } => {
+            ui.history = commands;
+            ui.cursor = ui.history.len();
+            if !el("history").hidden() {
+                ui.history();
+            }
+        }
+        Message::Finished {
+            id,
+            status,
+            duration_ms,
+        } => {
+            if let Some(command) = ui.history.last_mut().filter(|command| command.id == id) {
+                command.status = status;
+                command.duration_ms = Some(duration_ms);
+                if !el("history").hidden() {
+                    el(&format!("outcome-{id}")).set_inner_text(&command.outcome());
+                }
+            }
+        }
+        Message::Rejected { session } => {
+            if ui.session == session {
+                ui.submitted = None;
+            }
+        }
+        Message::Command(command) => {
+            // The host discards any outstanding window when execution starts.
+            ui.loading = false;
+            ui.stale = true;
+            if ui.table.is_some() {
+                el("data-size").set_inner_text("Previous results · waiting for R…");
+                disabled("export-data", true);
+            }
+            let submitted_prompt = command.submitted
+                && ui
+                    .submitted
+                    .take()
+                    .is_some_and(|sent| !sent.is_empty() && sent == area("input").value());
+            if submitted_prompt {
+                set_input("");
+            }
+            append(
+                if command.origin == "agent" {
+                    "agent"
+                } else {
+                    "command"
+                },
+                &command.text,
+            );
+            ui.cursor = history_cursor(ui.cursor, ui.history.len(), submitted_prompt);
+            if ui.history.len() == HISTORY_LIMIT {
+                ui.history.remove(0);
+            }
+            ui.history.push(command);
+            if !el("history").hidden() {
+                ui.history();
+            }
+        }
+        Message::Packages {
+            session,
+            packages,
+            error,
+        } => {
+            if session != ui.session || ui.package_load != PackageLoad::Reading {
+                return;
+            }
+            ui.package_load = PackageLoad::Idle;
+            let status = el("package-status");
+            if let Some(mut packages) = packages {
+                packages.sort_by_cached_key(|package| package.name.to_lowercase());
+                ui.packages = packages;
+                status.set_hidden(!ui.packages.is_empty());
+                status.set_inner_text("No installed packages found.");
+                ui.library();
+            } else {
+                let reason = error.as_deref().unwrap_or("No package list returned.");
+                status.set_inner_text(&if ui.packages.is_empty() {
+                    reason.to_owned()
+                } else {
+                    format!("Showing previous packages. {reason}")
+                });
+                el("retry-packages").set_hidden(false);
+            }
+        }
+        Message::Table {
+            table: Some(table),
+            generation,
+            failed,
+            search,
+            filters,
+            sort,
+            down,
+            ..
+        } => {
+            if let Some(ref search) = search {
+                if el("data").hidden() {
+                    show_grid();
+                }
+                ui.filters = filters.unwrap_or_default();
+                ui.card_row = 0;
+                column_tools(table.facet.is_some(), table.facet.is_some());
+                field("data-filter").set_value(search);
+                ui.sort = sort.map(|col| (col, down.unwrap_or_default()));
+                ui.stale = false;
+                el("grid").set_scroll_top(0);
+                el("grid").set_scroll_left(0);
+            }
+            ui.receive_table(table, generation, failed);
+            if search.is_some() {
+                ui.filter_fields();
+            }
+        }
+        Message::Table { error, .. } => {
+            ui.table_error(error.as_deref().unwrap_or("No table result."));
+        }
+        Message::Help {
+            topic,
+            package,
+            html,
+            error,
+        } => {
+            select("help");
+            ui.visit(topic, package, html.as_deref(), error.as_deref());
+        }
+        Message::Output { text } => append("output", &text),
+        Message::Error { text } => append("error", &text),
+        Message::Clear => el("log").set_inner_text(""),
+        Message::Plot {
+            id,
+            png,
+            page,
+            total,
+            shared,
+        } => {
+            ui.plot(id, png, page, total, shared);
+            show("plots");
+        }
+        Message::Detail {
+            name,
+            detail,
+            error,
+        } => {
+            ui.expanded = name.map(|name| {
+                let html = match (detail, error) {
+                    (Some(detail), _) => detail.html(),
+                    (_, Some(message)) => {
+                        format!("<span class='error'>{}</span>", escape(&message))
+                    }
+                    _ => "Loading preview…".to_owned(),
+                };
+                (name, html)
+            });
+            ui.environment();
+        }
+        Message::Snapshot {
+            objects,
+            count,
+            attached,
+        } => {
+            if let Some(names) = attached {
+                ui.attached = names;
+                ui.check_attached();
+            }
+            if let Some(mut rows) = objects {
+                rows.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+                ui.objects = rows;
+                el("count").set_inner_text(&if count > ui.objects.len() {
+                    format!("{} / {count}", ui.objects.len())
+                } else {
+                    count.to_string()
+                });
+                ui.environment();
+            }
+        }
+    });
+    Ok(())
+}
+
+fn clear_console() {
+    UI.with_borrow(|ui| {
+        send(Action::Clear {
+            session: &ui.session,
+        })
+    });
+}
+
+fn keyboard(event: KeyboardEvent) {
+    if event.is_composing() {
+        return;
+    }
+    let target = event.target().unwrap().unchecked_into::<HtmlElement>();
+    let id = target.id();
+    let key = event.key();
+    let ctrl = event.ctrl_key() || event.meta_key();
+    if target.closest("#terminal-screen").ok().flatten().is_some() {
+        return;
+    }
+    let profile = UI.with_borrow(|ui| ui.keys);
+    let terminal_key = profile
+        && matches!(key.as_str(), "m" | "M")
+        && event.shift_key()
+        && event.alt_key()
+        && !ctrl;
+    if terminal_key || (profile && event.ctrl_key() && matches!(key.as_bytes(), [b'1'..=b'9'])) {
+        el("expand-data")
+            .set_attribute("aria-pressed", "false")
+            .unwrap();
+        el("desk").class_list().remove_1("zoom").unwrap();
+    }
+    match (id.as_str(), key.as_str()) {
+        (_, "Escape")
+            if el("expand-data").get_attribute("aria-pressed").as_deref() == Some("true") =>
+        {
+            el("expand-data")
+                .set_attribute("aria-pressed", "false")
+                .unwrap();
+            focus("expand-data");
+        }
+        (_, "Escape") if el("desk").class_list().contains("zoom") => {
+            el("desk").class_list().remove_1("zoom").unwrap();
+            focus("zoom");
+        }
+        _ if terminal_key => show("terminal"),
+        ("filter", "Escape") => {
+            field("filter").set_value("");
+            UI.with_borrow(Ui::environment);
+            focus("filter");
+        }
+        (_, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") if profile && event.ctrl_key() => {
+            match key.as_str() {
+                "1" => focus(if el("data").hidden() {
+                    "script"
+                } else {
+                    "grid"
+                }),
+                "2" => show_console(),
+                "3" => show_and_focus("help"),
+                "4" => show_and_focus("history"),
+                "5" if event.alt_key() || event.shift_key() || event.meta_key() => return,
+                "5" => send(Action::Explorer),
+                "6" => show_and_focus("plots"),
+                "7" => show_and_focus("packages"),
+                "8" => show_and_focus("environment"),
+                _ => show_and_focus("viewer"),
+            }
+        }
+        (id, "ArrowLeft" | "ArrowRight") if id.starts_with("tab-") => {
+            let tabs = target.parent_element().unwrap();
+            let next = if key == "ArrowLeft" {
+                target
+                    .previous_element_sibling()
+                    .or_else(|| tabs.last_element_child())
+            } else {
+                target
+                    .next_element_sibling()
+                    .or_else(|| tabs.first_element_child())
+            };
+            let next = next.unwrap().unchecked_into::<HtmlElement>();
+            if !next.hidden() {
+                show_and_focus(next.id().trim_start_matches("tab-"));
+            }
+        }
+        ("script", "Enter") if profile && (ctrl || event.alt_key()) => {
+            show("console");
+            UI.with_borrow_mut(|ui| ui.execute(true, !event.alt_key()));
+        }
+        ("script" | "input", "F1") if profile => {
+            let editor = area(&id);
+            let position = editor.selection_start().unwrap().unwrap();
+            ask_help(topic_at(&editor.value(), position));
+        }
+        ("topic", "Enter") => ask_help(field("topic").value().trim()),
+        ("script", "s") if ctrl => UI.with_borrow_mut(|ui| {
+            ui.save = true;
+            ui.sync_edit(None);
+        }),
+        ("answer", "Enter")
+            if !event.repeat() && !ctrl && !event.alt_key() && !event.shift_key() =>
+        {
+            UI.with_borrow_mut(|ui| ui.respond(false));
+        }
+        ("answer" | "input", "Escape")
+            if profile
+                && !ctrl
+                && !event.alt_key()
+                && !event.shift_key()
+                && !event.repeat()
+                && UI.with_borrow(|ui| ui.execution.is_some()) =>
+        {
+            UI.with_borrow_mut(|ui| ui.respond(true));
+        }
+        ("input", "Enter") if !event.shift_key() => {
+            if !event.repeat() {
+                UI.with_borrow_mut(|ui| ui.execute(false, false))
+            }
+        }
+        ("input", "Escape") if profile && UI.with_borrow(|ui| ui.continuation.is_some()) => {
+            UI.with_borrow_mut(Ui::cancel_input);
+        }
+        ("input", "Escape")
+            if profile && !ctrl && !event.alt_key() && !event.shift_key() && !event.repeat() =>
+        {
+            let Some(id) =
+                UI.with_borrow(|ui| ui.shiny.filter(|_| ui.ready && ui.submitted.is_none()))
+            else {
+                return;
+            };
+            UI.with_borrow(|ui| {
+                send(Action::StopShiny {
+                    session: &ui.session,
+                    id,
+                })
+            });
+        }
+        ("input", "l") if profile && event.ctrl_key() && !event.alt_key() && !event.shift_key() => {
+            clear_console()
+        }
+        ("input", "ArrowUp" | "ArrowDown") => {
+            let value = area("input").value();
+            let pos =
+                super::byte_at_utf16(&value, area("input").selection_start().unwrap().unwrap());
+            let up = key == "ArrowUp";
+            if (if up { &value[..pos] } else { &value[pos..] }).contains('\n') {
+                return;
+            }
+            UI.with_borrow_mut(|ui| {
+                if ui.cursor == ui.history.len() {
+                    ui.draft = value
+                }
+                ui.cursor = if up {
+                    ui.cursor.saturating_sub(1)
+                } else {
+                    (ui.cursor + 1).min(ui.history.len())
+                };
+                set_input(
+                    ui.history
+                        .get(ui.cursor)
+                        .map_or(&ui.draft, |command| &command.text),
+                );
+            });
+        }
+        _ => return,
+    }
+    event.prevent_default();
+    event.stop_propagation();
+}
+
+fn splitters() {
+    let win = web_sys::window().unwrap();
+    let desk = el("desk");
+    for (id, prop, initial) in [
+        ("split-x", "--width", 40),
+        ("split-y", "--left", 60),
+        ("split-z", "--right", 49),
+    ] {
+        let handle = el(id);
+        listen(&handle, "mousedown", move |e: MouseEvent| {
+            e.prevent_default();
+            el("desk").set_attribute("data-resize", prop).unwrap();
+        });
+        listen(&handle, "keydown", move |e: KeyboardEvent| {
+            let delta = match e.key().as_str() {
+                "ArrowLeft" | "ArrowUp" => -2,
+                "ArrowRight" | "ArrowDown" => 2,
+                _ => return,
+            };
+            let style = el("desk").style();
+            let current = style.get_property_value(prop).unwrap();
+            let initial = if prop == "--left" && !el("data").hidden() {
+                71
+            } else {
+                initial
+            };
+            let n = current
+                .trim_end_matches('%')
+                .parse::<i32>()
+                .unwrap_or(initial);
+            adjust(prop, n + if prop == "--width" { -delta } else { delta });
+        });
+    }
+    listen(&win, "mousemove", move |e: MouseEvent| {
+        if let Some(prop) = desk.get_attribute("data-resize") {
+            if e.buttons() == 0 {
+                desk.remove_attribute("data-resize").unwrap();
+                return;
+            }
+            let value = if prop == "--width" {
+                100 - e.client_x() * 100 / desk.client_width().max(1)
+            } else {
+                e.client_y() * 100 / desk.client_height().max(1)
+            };
+            adjust(&prop, value);
+        }
+    });
+    listen(&win, "mouseup", |_: MouseEvent| {
+        el("desk").remove_attribute("data-resize").unwrap()
+    });
+}
+fn adjust(prop: &str, value: i32) {
+    let size = if prop == "--width" {
+        format!("{}%", value.clamp(22, 55))
+    } else {
+        value.clamp(20, 80).to_string()
+    };
+    el("desk").style().set_property(prop, &size).unwrap();
+}
+
+#[wasm_bindgen(start)]
+pub fn mount() {
+    let document = web_sys::window().unwrap().document().unwrap();
+    document
+        .body()
+        .unwrap()
+        .set_inner_html(include_str!("workbench.html"));
+    for name in TABS {
+        click(&format!("tab-{name}"), move || show(name));
+    }
+    click("start", || {
+        send(Action::Start);
+        focus("script")
+    });
+    click("execute", || {
+        show("console");
+        focus("script");
+        UI.with_borrow_mut(|ui| ui.execute(true, true))
+    });
+    click("erase", || {
+        clear_console();
+        show_console()
+    });
+    click("send-answer", || UI.with_borrow_mut(|ui| ui.respond(false)));
+    click("interrupt", || UI.with_borrow_mut(|ui| ui.respond(true)));
+    // Single-line inputs strip line breaks before Rust can check the original text.
+    listen(&el("answer"), "paste", |event: web_sys::ClipboardEvent| {
+        let text = event
+            .clipboard_data()
+            .and_then(|data| data.get_data("text/plain").ok());
+        if text.is_none_or(|value| value.contains(['\r', '\n', '\0'])) {
+            event.prevent_default();
+            el("state").set_inner_text("Paste refused · use one line");
+        }
+    });
+    listen(&el("answer"), "drop", |event: web_sys::Event| {
+        event.prevent_default();
+        el("state").set_inner_text("Drop refused · enter one line");
+    });
+    click("cancel-input", || {
+        UI.with_borrow_mut(Ui::cancel_input);
+        focus("input");
+    });
+    for action in ["prev", "next", "export", "clear-plot"] {
+        click(action, move || {
+            UI.with_borrow(|ui| {
+                if let Some(id) = ui.plot_id {
+                    send(Action::Plot {
+                        action: if action == "clear-plot" {
+                            "clear"
+                        } else {
+                            action
+                        },
+                        id,
+                        session: &ui.session,
+                    });
+                }
+            })
+        });
+    }
+    for id in ["zoom", "image"] {
+        click(id, || {
+            el("desk").class_list().toggle("zoom").unwrap();
+            focus("zoom")
+        });
+    }
+    listen(&el("objects"), "click", |e: MouseEvent| {
+        if let Some(index) = row_index(&e, "data-index") {
+            UI.with_borrow_mut(|ui| ui.view(index));
+        } else if let Some(index) = row_index(&e, "data-detail") {
+            UI.with_borrow(|ui| {
+                if ui.ready
+                    && let (Some(item), Some(command)) = (ui.objects.get(index), ui.history.last())
+                {
+                    send(Action::Detail {
+                        session: &ui.session,
+                        command: command.id,
+                        name: &item.name,
+                    });
+                }
+            });
+        }
+    });
+    listen(&el("cells"), "click", |e: MouseEvent| {
+        if let Some(index) = row_index(&e, "data-index") {
+            UI.with_borrow_mut(|ui| ui.sort_by(index));
+        } else if let Some(index) = row_index(&e, "data-filter-col") {
+            UI.with_borrow_mut(|ui| {
+                column_tools(true, true);
+                select_box("column").set_value(&index.to_string());
+                ui.filter_fields();
+                ui.stale = true;
+                ui.load_table();
+                focus(if field("contains").hidden() {
+                    "minimum"
+                } else {
+                    "contains"
+                });
+            });
+        }
+    });
+    listen(&el("grid"), "scroll", |_: web_sys::Event| {
+        UI.with_borrow_mut(|ui| {
+            ui.pager();
+            ui.load_table();
+        })
+    });
+    listen(&el("data-filter"), "input", |_: web_sys::Event| {
+        UI.with_borrow_mut(Ui::reload_table_from_top)
+    });
+    click("expand-data", || {
+        let button = el("expand-data");
+        let expanded = button.get_attribute("aria-pressed").as_deref() == Some("true");
+        button
+            .set_attribute("aria-pressed", if expanded { "false" } else { "true" })
+            .unwrap();
+    });
+    click("reset-data", || {
+        field("data-filter").set_value("");
+        UI.with_borrow_mut(|ui| {
+            ui.filters.clear();
+            ui.sort = None;
+            ui.filter_fields();
+            ui.reload_table_from_top();
+        });
+        focus("data-filter");
+    });
+    viewer_events();
+    listen(&el("commands"), "click", |e: MouseEvent| {
+        if let Some(index) = row_index(&e, "data-index") {
+            UI.with_borrow_mut(|ui| {
+                if let Some(command) = ui.history.get(index) {
+                    if ui.cursor == ui.history.len() {
+                        ui.draft = area("input").value();
+                    }
+                    ui.cursor = index;
+                    set_input(&command.text);
+                }
+            });
+            show_console();
+        }
+    });
+    click("back", || {
+        UI.with_borrow_mut(|ui| ui.revisit(ui.place.saturating_sub(1)))
+    });
+    click("forward", || {
+        UI.with_borrow_mut(|ui| ui.revisit(ui.place + 1))
+    });
+    listen(&el("article"), "click", |e: MouseEvent| {
+        let target = e.target().unwrap().unchecked_into::<HtmlElement>();
+        if let Some(link) = target.closest("[data-topic]").unwrap() {
+            e.prevent_default();
+            send(Action::Help {
+                topic: &link.get_attribute("data-topic").unwrap(),
+                package: link.get_attribute("data-package").as_deref(),
+            });
+        }
+    });
+    click("retry-packages", || UI.with_borrow_mut(Ui::load_packages));
+    listen(&el("library"), "click", |e: MouseEvent| {
+        if let Some(index) = row_index(&e, "data-package") {
+            UI.with_borrow_mut(|ui| ui.toggle_package(index));
+        } else if let Some(index) = row_index(&e, "data-index") {
+            UI.with_borrow(|ui| {
+                send(Action::Help {
+                    topic: "",
+                    package: ui.packages.get(index).map(|package| package.name.as_str()),
+                })
+            });
+        }
+    });
+    listen(&el("package-filter"), "input", |_: web_sys::Event| {
+        UI.with_borrow(Ui::library)
+    });
+    listen(&el("filter"), "input", |_: web_sys::Event| {
+        UI.with_borrow(Ui::environment)
+    });
+    listen(&el("script"), "selectionchange", |_: web_sys::Event| {
+        UI.with_borrow_mut(Ui::publish_selection);
+    });
+    listen(&el("script"), "input", |_: web_sys::Event| {
+        let text = area("script").value();
+        paint(&text);
+        UI.with_borrow_mut(|ui| ui.sync_edit(Some(text)))
+    });
+    listen(&el("script"), "scroll", |_: web_sys::Event| scroll_source());
+    listen(&el("input"), "input", |_: web_sys::Event| {
+        let session = el("session");
+        session.set_scroll_top(session.scroll_height());
+    });
+    listen(&document, "keydown", keyboard);
+    splitters();
+}

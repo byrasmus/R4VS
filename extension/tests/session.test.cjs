@@ -42,6 +42,23 @@ async function start(t, env = process.env, executable = binary) {
   return { send, read, session, pid: ready.pid, directory, stdout:child.stdout, exited };
 }
 
+if (process.env.R4VS_INSTALLED) test('installed preview starts with base R and keeps its helper private', async t => {
+  const out = path.join(process.env.R4VS_INSTALLED, 'out');
+  const r = await start(t, {...process.env, R_LIBS:'NULL', R_LIBS_USER:'NULL', R_LIBS_SITE:'NULL'},
+    path.join(out, path.basename(binary)));
+  r.send(`lib <- dirname(getNamespaceInfo("jsonlite", "path"))
+    stopifnot(!lib %in% .libPaths(), !"package:jsonlite" %in% search())
+    cat(normalizePath(lib))
+    View(data.frame(x = 1:4))`);
+  const first = await r.read();
+  assert.equal(first.result.error, null);
+  assert.equal(path.resolve(first.output), path.resolve(out, 'r-library'));
+  r.send({table:{row:0,col:0,down:false,search:'',filters:[],full:true}}, 'agent');
+  assert.deepEqual((await r.read()).result.table.columns[0].cells, ['1','2','3','4']);
+  r.send('cat(mean(1:4), Sys.getpid())');
+  assert.equal((await r.read()).output, '2.5 ' + r.pid);
+});
+
 test('a lost Console reply pipe still cleans up the R session', {timeout:10000}, async t => {
   const r = await start(t);
   r.send('cat(tempdir())');

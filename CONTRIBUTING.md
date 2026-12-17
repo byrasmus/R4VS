@@ -4,12 +4,64 @@ Thank you for your interest in R4VS. The project is an early engineering preview
 
 ## Before you start
 
-- Build with the [instructions in the README](README.md#build-from-source).
+- Follow the [build instructions](#build-from-source) below.
 - Keep each change to one coherent, observable outcome, and match the scope of testing to the changed behavior.
 - Prefer deleting or reusing code over adding layers. Remove superseded paths in the same change.
 - Performance-sensitive work belongs in the Rust runtime or workbench. TypeScript bridges the VS Code API.
 - Every feature must work both by hand and through native GitHub Copilot tools in the same live R session.
 - Use synthetic data only, in code, tests, issues and screenshots.
+
+## Build from source
+
+You need stable Rust with Cargo, the platform linker and the `wasm32-unknown-unknown` target, wasm-bindgen CLI 0.2.130, Node.js 24 with npm, Microsoft VS Code 1.142 or later, and R with the `jsonlite` package. The wasm-bindgen CLI must match the version pinned in [the workbench manifest](workbench/Cargo.toml).
+
+1. Install R. The runtime searches PATH, then the location registered by the R installer on Windows. To use another version, set an absolute executable path in the machine setting `r4vs.rPath`.
+2. Check that `Rscript --vanilla -e "library(jsonlite)"` succeeds. Install missing packages yourself in the intended R library. The extension never changes it.
+3. Build from the repository root. The data viewer library is compiled against the matching 64-bit R headers and R shared library. Use the matching MSVC Build Tools on Windows or `R CMD SHLIB` on Unix (untested so far). Put `Rscript` and `R` on PATH or set `R_HOME`. The build places the runtime and viewer library together in `extension/out`.
+
+```sh
+npm --prefix extension ci --ignore-scripts
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+npm --prefix extension run build
+```
+
+Open an isolated development window with the included synthetic analysis. This PowerShell 7.3+ example removes the disposable profile when the window closes.
+
+```powershell
+$profileDir = [IO.Directory]::CreateTempSubdirectory('r4vs-preview-')
+try {
+    code --wait --new-window --user-data-dir "$profileDir" --extensions-dir "$profileDir/extensions" --extensionDevelopmentPath="$PWD/extension" "$PWD/fixtures/analysis.R"
+} finally {
+    $profileDir.Delete($true)
+}
+```
+
+## Test an installed preview
+
+Use the build prerequisites above and Microsoft's [vsce](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#platformspecific-extensions) CLI on PATH (tested with `@vscode/vsce` 4.1.1). Build on the target host with matching Node, Rust, R and jsonlite architecture. Supply a trusted, reviewed, installed jsonlite directory for that R build. Packaging executes its code and includes its native library. Use only a disposable local profile under the [distribution hold](docs/DEPENDENCIES.md#distribution-hold).
+
+```powershell
+$previous = $env:R4VS_INSTALLED
+$preview = [IO.Directory]::CreateTempSubdirectory('r4vs-install-')
+try {
+    $codec = Rscript --vanilla -e "cat(find.package('jsonlite'))"
+    npm --prefix extension run package -- "$codec" "$preview/r4vs.vsix"
+    if ($LASTEXITCODE) { throw 'Packaging failed' }
+    code --user-data-dir "$preview/profile" --extensions-dir "$preview/extensions" --install-extension "$preview/r4vs.vsix"
+    if ($LASTEXITCODE) { throw 'Installation failed' }
+    $installed = @(Get-ChildItem "$preview/extensions" -Directory -Filter 'r4vs-local.r4vs-*')
+    if ($installed.Count -ne 1) { throw 'Expected one installed R4VS preview' }
+    $env:R4VS_INSTALLED = $installed[0].FullName
+    node --test --test-name-pattern "installed preview" extension/tests/session.test.cjs
+    if ($LASTEXITCODE) { throw 'Installed preview check failed' }
+} finally {
+    $env:R4VS_INSTALLED = $previous
+    $preview.Delete($true)
+}
+```
+
+The local identity is `r4vs-local.r4vs`. The owner selects the public publisher before release. The package includes the supervisor, viewer, compiled workbench, terminal assets and a private jsonlite fallback. Installation needs no compiler, npm or changes to the user's R library.
 
 ## Tests
 

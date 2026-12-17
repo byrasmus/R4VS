@@ -239,6 +239,8 @@ test('Console keeps callback answers separate from commands and the next prompt'
   await expect(draft).toHaveValue('x <- 10');
   expect(await page.evaluate(() => window.execute?.code)).toBeUndefined();
   await state('busy',43);
+  // The state arrives as a message, so wait until it shows before pressing Escape.
+  await expect(interrupt).toBeVisible();
   await draft.press('Escape');
   expect(await page.evaluate(() => window.respond)).toMatchObject({execution:43,interrupt:true,prompt:undefined});
 });
@@ -246,7 +248,7 @@ test('Console keeps callback answers separate from commands and the next prompt'
 test('Terminal stays in the Console pane and rejects output from the previous shell', async ({page}) => {
   const draft = page.locator('#input');
   await draft.fill('sum(x,');
-  await page.getByRole('tab', {name:'Terminal'}).click();
+  await draft.press('Shift+Alt+m');
   const screen = page.locator('#terminal-screen');
   await expect(screen.locator('textarea')).toBeFocused();
   const first = await page.evaluate(() => window.shell.id);
@@ -255,8 +257,18 @@ test('Terminal stays in the Console pane and rejects output from the previous sh
   await expect(screen).toContainText('shell ready');
   await page.getByRole('tab', {name:'R Console'}).click();
   await expect(draft).toHaveValue('sum(x,');
-  await draft.press('Shift+Alt+m');
+  await page.getByRole('tab', {name:'Terminal'}).click();
   await expect(screen).toContainText('shell ready');
+  // The shell keeps its keys, but pane keys leave it instead of reaching VS Code.
+  const shell = screen.locator('textarea');
+  await expect(shell).toBeFocused();
+  await shell.press('Control+l');
+  expect(await page.evaluate(() => window.shell)).toMatchObject({action:'write', data:'\u000c'});
+  await expect(shell).toBeFocused();
+  await shell.press('Control+2');
+  await expect(draft).toBeFocused();
+  await draft.press('Shift+Alt+m');
+  await expect(shell).toBeFocused();
   await post({id:first, reason:'Terminal closed.'});
   await page.getByRole('button', {name:'New terminal'}).click();
   await expect.poll(() => page.evaluate(() => window.shell.id)).not.toBe(first);

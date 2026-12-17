@@ -56,7 +56,9 @@ window.r4vsTerminal = async () => {
     send('open', {rows:term.rows, cols:term.cols});
     term.onResize(size => send('resize', size));
     term.onData(data => send('write', {data}));
-    if (document.activeElement === origin) term.focus();
+    // Focus the new shell unless the user moved on. Switching tabs can hide the origin and
+    // leave focus on the body.
+    if (document.activeElement === origin || document.activeElement === document.body) term.focus();
   } catch (error) {
     info('Cannot load terminal. ' + error.message, true);
   } finally {

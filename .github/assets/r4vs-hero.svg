@@ -1,121 +1,45 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 430" role="img" aria-labelledby="t d">
-  <title id="t">R4VS workbench, schematic illustration</title>
-  <desc id="d">Schematic illustration of the intended R4VS workflow, not a screenshot: native Copilot Chat on the left asks for approval to change a plot title, while the Rust workbench shows Source, R Console, Environment and Plots for one live R session.</desc>
-  <style>
-    .ui { font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif }
-    .mono { font-family: "Cascadia Code", "SF Mono", Menlo, Consolas, monospace; font-variant-ligatures: none; white-space: pre }
-    .head { font-size: 10px; letter-spacing: .6px; fill: #9aa0a8; font-weight: 600 }
-    .on { fill: #d4d7dc }
-    .txt { font-size: 11px; fill: #d4d7dc }
-    .dim { fill: #8a9099 }
-    .kw { fill: #c3a5ff } .fn { fill: #92bcff } .str { fill: #6edbc3 } .num { fill: #f3be82 }
-  </style>
-  <rect x="1" y="1" width="958" height="428" rx="10" fill="#17191d" stroke="#2c3038"/>
-  <!-- title bar -->
-  <path d="M1 11a10 10 0 0 1 10-10h938a10 10 0 0 1 10 10v21H1z" fill="#1f2227"/>
-  <text x="480" y="21" text-anchor="middle" class="ui txt dim">analysis.R — R4VS — Visual Studio Code</text>
-  <g fill="none" stroke="#8a9099" stroke-width="1.2">
-    <path d="M866 17h10"/><rect x="896" y="12" width="9" height="9"/><path d="M926 12l9 9M935 12l-9 9"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 280" role="img" aria-labelledby="title desc">
+  <title id="title">R4VS · R for Visual Studio Code</title>
+  <desc id="desc">A mint curve follows a rising scatter of observations against a midnight blue background.</desc>
+  <defs>
+    <linearGradient id="sky" x2="1" y2=".4">
+      <stop stop-color="#10192e"/>
+      <stop offset="1" stop-color="#12334a"/>
+    </linearGradient>
+    <linearGradient id="band" x2="0" y2="1">
+      <stop stop-color="#5affd6" stop-opacity=".28"/>
+      <stop offset="1" stop-color="#5affd6" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <circle cx="16" cy="16" r="1.5" fill="#a2cde9" opacity=".23"/>
+    </pattern>
+    <clipPath id="frame"><rect width="1080" height="280" rx="22"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1080" height="280" fill="url(#sky)"/>
+    <rect x="464" width="616" height="280" fill="url(#grid)"/>
+    <path d="M448 239C567 239 598 87 710 123S854 180 936 93S1062 50 1100 41V280H448Z" fill="url(#band)"/>
+    <g fill="#89b8ff">
+      <circle cx="488" cy="209" r="5"/><circle cx="521" cy="240" r="7"/>
+      <circle cx="552" cy="181" r="6"/><circle cx="574" cy="203" r="5"/>
+      <circle cx="589" cy="126" r="7"/><circle cx="626" cy="168" r="6"/>
+      <circle cx="650" cy="88" r="5"/><circle cx="682" cy="151" r="7"/>
+      <circle cx="729" cy="103" r="6"/><circle cx="766" cy="180" r="6"/>
+      <circle cx="804" cy="122" r="5"/><circle cx="843" cy="183" r="7"/>
+      <circle cx="884" cy="107" r="6"/><circle cx="911" cy="142" r="5"/>
+      <circle cx="931" cy="54" r="7"/><circle cx="978" cy="89" r="6"/>
+      <circle cx="1031" cy="24" r="5"/><circle cx="1043" cy="74" r="7"/>
+    </g>
+    <g stroke="#65f5ce" stroke-width="5" fill="#12334a">
+      <path d="M448 239C567 239 598 87 710 123S854 180 936 93S1062 50 1100 41" fill="none" stroke-linecap="round"/>
+      <circle cx="710" cy="123" r="10"/><circle cx="936" cy="93" r="10"/>
+    </g>
   </g>
-  <!-- activity bar -->
-  <rect x="1" y="32" width="42" height="396" fill="#1b1e22"/>
-  <rect x="1" y="44" width="2" height="22" fill="#92bcff"/>
-  <g fill="none" stroke="#c8ccd2" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M14 49h16v10h-9l-4 4v-4h-3z"/>
+  <g fill="none" stroke="#f4f9ff" stroke-width="20" transform="translate(78 78)">
+    <path d="M0 94V0H39a25 25 0 0 1 0 50H0m34 0 33 44"/>
+    <path d="M148 94V-1h-9L93 59v3h76" stroke="#65f5ce"/>
+    <path d="M186 -4l31 88h10l31-88"/>
+    <path d="M344 11C329 -6 284 -6 284 19c0 34 61 14 61 48 0 29-48 27-66 8"/>
   </g>
-  <g fill="none" stroke="#6b717a" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M15 84h6l2 2h7v12H15z"/>
-    <circle cx="21" cy="121" r="5"/><path d="M25 125l5 5"/>
-    <circle cx="17" cy="152" r="2.5"/><circle cx="28" cy="158" r="2.5"/><circle cx="17" cy="166" r="2.5"/><path d="M17 155v8M28 155c0-4-4-4-8-4"/>
-    <path d="M15 188h6v6h-6zM23 188h6v6h-6zM15 196h6v6h-6zM24 197l3-3 3 3-3 3z"/>
-  </g>
-  <!-- chat sidebar -->
-  <rect x="43" y="32" width="214" height="396" fill="#1c1f24"/>
-  <text x="58" y="54" class="ui head">CHAT</text>
-  <rect x="96" y="68" width="148" height="44" rx="8" fill="#2a3040"/>
-  <text x="108" y="86" class="ui txt">I don't like the title</text>
-  <text x="108" y="101" class="ui txt">on my plot.</text>
-  <text x="58" y="134" class="ui txt"><tspan class="fn">◆</tspan> Copilot</text>
-  <text x="58" y="153" class="ui txt dim">Inspected the selected plot</text>
-  <text x="58" y="168" class="ui txt dim">with your approval.</text>
-  <rect x="56" y="180" width="188" height="140" rx="8" fill="#20242a" stroke="#353a43"/>
-  <text x="68" y="200" class="ui txt">Run R in the live session?</text>
-  <rect x="68" y="210" width="164" height="62" rx="4" fill="#15171b"/>
-  <g class="mono" font-size="10">
-    <text x="76" y="230"><tspan class="fn">title</tspan><tspan class="on">(</tspan></text>
-    <text x="76" y="246" xml:space="preserve"><tspan class="on">  main = </tspan><tspan class="str">"Dose response"</tspan></text>
-    <text x="76" y="262"><tspan class="on">)</tspan></text>
-  </g>
-  <rect x="68" y="284" width="56" height="22" rx="4" fill="#3b6fd1"/>
-  <text x="96" y="299" text-anchor="middle" class="ui" font-size="11" fill="#fff">Allow</text>
-  <rect x="132" y="284" width="56" height="22" rx="4" fill="none" stroke="#4a505a"/>
-  <text x="160" y="299" text-anchor="middle" class="ui txt">Skip</text>
-  <text x="58" y="344" class="ui txt dim">Checked the new plot after</text>
-  <text x="58" y="359" class="ui txt dim">it ran in your session.</text>
-  <rect x="56" y="386" width="188" height="28" rx="6" fill="#20242a" stroke="#353a43"/>
-  <text x="68" y="404" class="ui txt dim">Ask about your R session…</text>
-  <!-- source -->
-  <rect x="257" y="32" width="2" height="396" fill="#2c3038"/>
-  <rect x="259" y="32" width="390" height="24" fill="#1b1e22"/>
-  <rect x="259" y="32" width="96" height="24" fill="#17191d"/>
-  <rect x="259" y="54" width="96" height="2" fill="#92bcff"/>
-  <text x="272" y="48" class="ui txt">analysis.R</text>
-  <g class="mono" font-size="11">
-    <text x="270" y="80" class="dim">1</text><text x="294" y="80" class="on">df <tspan class="kw">&lt;-</tspan> <tspan class="fn">data.frame</tspan>(dose = <tspan class="num">1</tspan>:<tspan class="num">40</tspan>)</text>
-    <text x="270" y="98" class="dim">2</text><text x="294" y="98" class="on">df<tspan class="dim">$</tspan>y <tspan class="kw">&lt;-</tspan> <tspan class="num">2</tspan> + <tspan class="num">0.6</tspan> * df<tspan class="dim">$</tspan>dose + <tspan class="fn">rnorm</tspan>(<tspan class="num">40</tspan>)</text>
-    <rect x="288" y="106" width="350" height="18" fill="#243049"/>
-    <text x="270" y="119" class="dim">3</text><text x="294" y="119" class="on">model <tspan class="kw">&lt;-</tspan> <tspan class="fn">lm</tspan>(y ~ dose, data = df)</text>
-    <text x="270" y="140" class="dim">4</text><text x="294" y="140" class="on">results <tspan class="kw">&lt;-</tspan> <tspan class="fn">summary</tspan>(model)</text>
-    <text x="270" y="158" class="dim">5</text><text x="294" y="158" class="on"><tspan class="fn">plot</tspan>(df<tspan class="dim">$</tspan>dose, df<tspan class="dim">$</tspan>y)</text>
-    <text x="270" y="176" class="dim">6</text><text x="294" y="176" class="on"><tspan class="fn">abline</tspan>(model, col = <tspan class="str">"steelblue"</tspan>)</text>
-  </g>
-  <!-- R session -->
-  <rect x="259" y="236" width="390" height="1" fill="#2c3038"/>
-  <rect x="259" y="237" width="390" height="24" fill="#1b1e22"/>
-  <text x="272" y="253" class="ui head on">R CONSOLE</text>
-  <rect x="270" y="259" width="58" height="1.5" fill="#92bcff"/>
-  <text x="348" y="253" class="ui head">TERMINAL</text>
-  <text x="420" y="253" class="ui head">JOBS</text>
-  <text x="636" y="253" text-anchor="end" class="ui" font-size="10" fill="#6edbc3">R 4.4.2 · idle</text>
-  <g class="mono" font-size="11">
-    <text x="270" y="284" class="on"><tspan class="fn">&gt;</tspan> <tspan class="fn">coef</tspan>(model)</text>
-    <text x="270" y="302" class="dim" xml:space="preserve">(Intercept)        dose</text>
-    <text x="270" y="320" class="dim" xml:space="preserve">  2.0817342   0.5964221</text>
-    <text x="270" y="338" class="on"><tspan class="fn">&gt;</tspan> <tspan class="fn">title</tspan>(main = <tspan class="str">"Dose response"</tspan>)</text>
-    <text x="270" y="356" class="on"><tspan class="fn">&gt;</tspan> ▍</text>
-  </g>
-  <!-- workspace -->
-  <rect x="649" y="32" width="2" height="396" fill="#2c3038"/>
-  <rect x="651" y="32" width="308" height="24" fill="#1b1e22"/>
-  <text x="664" y="48" class="ui head on">ENVIRONMENT</text>
-  <rect x="664" y="54" width="74" height="1.5" fill="#92bcff"/>
-  <text x="752" y="48" class="ui head">HISTORY</text>
-  <text x="808" y="48" class="ui head">CONNECTIONS</text>
-  <text x="890" y="48" class="ui head">BUILD</text>
-  <g class="ui" font-size="11">
-    <text x="664" y="80" fill="#6edbc3">df</text><text x="740" y="80" class="txt dim">40 obs. of 2 variables</text>
-    <text x="664" y="100" fill="#92bcff">model</text><text x="740" y="100" class="txt dim">List of 12 · lm</text>
-    <text x="664" y="120" fill="#f3be82">results</text><text x="740" y="120" class="txt dim">List of 11 · summary.lm</text>
-  </g>
-  <!-- output -->
-  <rect x="651" y="140" width="308" height="1" fill="#2c3038"/>
-  <rect x="651" y="141" width="308" height="24" fill="#1b1e22"/>
-  <text x="664" y="157" class="ui head on">PLOTS</text>
-  <rect x="664" y="163" width="38" height="1.5" fill="#92bcff"/>
-  <text x="716" y="157" class="ui head">PACKAGES</text>
-  <text x="784" y="157" class="ui head">HELP</text>
-  <text x="822" y="157" class="ui head">VIEWER</text>
-  <text x="944" y="157" text-anchor="end" class="ui" font-size="10" fill="#8a9099">2 of 2</text>
-  <rect x="666" y="178" width="278" height="236" rx="4" fill="#f7f7f5"/>
-  <text x="805" y="200" text-anchor="middle" class="ui" font-size="12" font-weight="600" fill="#222">Dose response</text>
-  <path d="M694 214v176h236" fill="none" stroke="#555" stroke-width="1"/>
-  <g fill="none" stroke="#333" stroke-width="1">
-    <circle cx="704" cy="378" r="2.5"/><circle cx="714" cy="370" r="2.5"/><circle cx="722" cy="374" r="2.5"/><circle cx="731" cy="360" r="2.5"/>
-    <circle cx="740" cy="356" r="2.5"/><circle cx="748" cy="348" r="2.5"/><circle cx="757" cy="352" r="2.5"/><circle cx="766" cy="334" r="2.5"/>
-    <circle cx="774" cy="330" r="2.5"/><circle cx="783" cy="322" r="2.5"/><circle cx="792" cy="326" r="2.5"/><circle cx="800" cy="306" r="2.5"/>
-    <circle cx="809" cy="300" r="2.5"/><circle cx="818" cy="296" r="2.5"/><circle cx="826" cy="284" r="2.5"/><circle cx="835" cy="286" r="2.5"/>
-    <circle cx="844" cy="266" r="2.5"/><circle cx="852" cy="262" r="2.5"/><circle cx="861" cy="254" r="2.5"/><circle cx="870" cy="250" r="2.5"/>
-    <circle cx="878" cy="236" r="2.5"/><circle cx="887" cy="238" r="2.5"/><circle cx="896" cy="224" r="2.5"/><circle cx="905" cy="220" r="2.5"/>
-  </g>
-  <path d="M700 382L912 218" stroke="#4682b4" stroke-width="2"/>
+  <text x="68" y="221" fill="#cfdeef" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="29" letter-spacing="1">R for Visual Studio Code</text>
 </svg>

@@ -37,9 +37,13 @@ try {
 }
 ```
 
-## Refresh RStudio shortcuts
+## Map an RStudio command
 
-Run `./workbench/refresh-shortcuts.ps1` in PowerShell 7.3+ to regenerate [the default bindings](workbench/src/shortcuts.txt). Only this maintainer step accesses GitHub. Each row gives the RStudio command ID, Windows/Linux keys and macOS keys. Review the pinned tag, digest, platform conditions and [Posit reference](https://docs.posit.co/ide/user/ide/reference/shortcuts.html) before updating. For a new operation, map its ID and scope in [shortcuts.rs](workbench/src/shortcuts.rs), run the script with `-Add commandId`, then test the resulting action and focus. Missing, conditional or ambiguous bindings require review.
+1. Find the exact ID in the [offline catalog](workbench/src/rstudio.txt). Run `cargo test --locked -p r4vs-workbench command_coverage -- --nocapture` to print the operation or `unmapped` for every ID. The test rejects duplicate or unknown mappings.
+2. Add one row to [COMMANDS](workbench/src/commands.rs). For example, `("previousPlot", Button("plots", "prev"))` reuses the control, disabled state and selection checks. `Tab("history")` uses the existing pane. Commands without defaults can receive imported keys. Only introduce a new operation when the workbench needs different behavior. Define its [scope](workbench/src/shortcuts.rs) and [dispatch](workbench/src/ui.rs) and check the corresponding agent operation.
+3. Test both platform columns and actual behavior, including focus, disabled controls and stale targets. See the [command mapping decision](docs/ARCHITECTURE.md#rstudio-keyboard-profile).
+
+Run `./workbench/refresh-commands.ps1` in PowerShell 7.3+ when refreshing the pinned RStudio release. Only this maintainer step accesses GitHub. Review the tag, digest, platform conditions and [Posit reference](https://docs.posit.co/ide/user/ide/reference/shortcuts.html). Rows with defaults have Windows/Linux and macOS columns. A vertical bar separates alternatives, `-` means no default and `?` requires review of conditional or multi-step shortcuts. The anonymous F1 binding is associated with `goToHelp` locally. Keep unreviewed operations unmapped.
 
 ## Test an installed preview
 

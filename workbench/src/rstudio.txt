@@ -1,0 +1,680 @@
+activateBackgroundJobs
+activateBuild Ctrl+F2 Meta+F2
+activateChat Ctrl+Shift+I Ctrl+Meta+i
+activateCompilePDF
+activateConnections Ctrl+F5 -
+activateConsole Ctrl+2 Ctrl+2
+activateConsolePane
+activateData
+activateDatabricks
+activateDeployContent
+activateEnvironment Ctrl+8 Ctrl+8
+activateFiles Ctrl+5 Ctrl+5
+activateFindInFiles Ctrl+F6 Meta+F6
+activateHelp Ctrl+3 Ctrl+3
+activateHistory Ctrl+4 Ctrl+4
+activateMarkers
+activatePackages Ctrl+7 Ctrl+7
+activatePlots Ctrl+6 Ctrl+6
+activatePresentation
+activatePresentation2 Ctrl+F8 Meta+F8
+activateRMarkdown
+activateSQLResults
+activateSource Ctrl+1 Ctrl+1
+activateSourceCpp
+activateTerminal Alt+Shift+M Alt+Shift+M
+activateTutorial
+activateVcs Ctrl+F1 Meta+F1
+activateViewer Ctrl+9 Ctrl+9
+activateWorkbenchJobs
+addCursorAbove Ctrl+Alt+Up Ctrl+Alt+Up
+addCursorBelow Ctrl+Alt+Down Ctrl+Alt+Down
+assistantAcceptNextEditSuggestion Ctrl+; Meta+;
+assistantAcceptNextWord
+assistantDiagnostics
+assistantDismissNextEditSuggestion Ctrl+Shift+; Meta+Shift+;
+assistantPaneToggle
+assistantRequestCompletions
+assistantRequestSuggestions Ctrl+Backslash Meta+Backslash
+assistantSignIn
+assistantSignOut
+assistantStatus
+assistantToggleAutomaticCompletions
+authoringRPresentationsHelp
+browseAddins
+browseCheatSheets
+buildAll Ctrl+Shift+B Meta+Shift+B
+buildBinaryPackage
+buildFull
+buildIncremental
+buildSourcePackage
+buildToolsProjectSetup
+changeSpellingLanguage
+checkForPositAssistantUpdates
+checkForUpdates
+checkPackage Ctrl+Shift+E Meta+Shift+E
+checkSpelling F7 F7
+cleanAll
+clearBackgroundJobs
+clearBuild
+clearCommandPaletteMru
+clearHelpHistory
+clearHistory
+clearKnitrCache
+clearPlots
+clearPrerenderedOutput
+clearPresentationCache
+clearRecentFiles
+clearRecentProjects
+clearTerminalScrollbackBuffer
+clearUserPrefs
+clearWorkspace
+closeAllSourceDocs Ctrl+Shift+W Meta+Shift+W
+closeAllTerminals
+closeOtherSourceDocs Ctrl+Shift+Alt+W Meta+Shift+Alt+W
+closeProject
+closeSourceDoc Ctrl+W Ctrl+W|Meta+W
+closeTerminal
+codeCompletion
+commentUncomment Ctrl+Shift+C Meta+Shift+C
+compileNotebook
+compilePDF Ctrl+Shift+K Ctrl+Shift+K|Meta+Shift+K
+consoleActivatePython
+consoleActivateR
+consoleClear Ctrl+L Ctrl+L
+consoleFind
+copyDummy
+copyFile
+copyFileTo
+copyFilesPaneCurrentDirectory
+copyLinesDown
+copyPlotToClipboard
+copyRStudioVersion
+copySourceDocPath
+crashDesktopApplication
+cutDummy
+debugBreakpoint Shift+F9 Shift+F9
+debugClearBreakpoints
+debugContinue Shift+F5 Shift+F5
+debugDumpContents
+debugFinish Shift+F7 Shift+F7
+debugHelp
+debugImportDump
+debugStep F10 F10
+debugStepInto Shift+F4 Shift+F4
+debugStop Shift+F8 Shift+F8
+deleteFiles
+devtoolsLoadAll Ctrl+Shift+L Meta+Shift+L|Ctrl+Shift+L
+diagnosticsReport
+disconnectConnection
+editCodeSnippets
+editLinesFromStart Ctrl+Alt+Shift+A Ctrl+Alt+Shift+A
+editRmdFormatOptions
+editUserPrefs
+enableProsemirrorDevTools
+errorsBreak
+errorsMessage
+errorsTraceback
+executeAllCode Ctrl+Alt+R Meta+Alt+R
+executeCode Ctrl+Enter Meta+Enter
+executeCodeWithoutFocus
+executeCodeWithoutMovingCursor Alt+Enter Alt+Enter
+executeCurrentChunk Ctrl+Alt+C|Ctrl+Shift+Enter Meta+Alt+C|Meta+Shift+Enter
+executeCurrentFunction Ctrl+Alt+F Meta+Alt+F
+executeCurrentLine
+executeCurrentParagraph
+executeCurrentSection Ctrl+Alt+T Meta+Alt+T
+executeCurrentStatement
+executeFromCurrentLine Ctrl+Alt+E Meta+Alt+E
+executeLastCode Ctrl+Alt+P Meta+Alt+P
+executeNextChunk Ctrl+Alt+N Meta+Alt+N
+executePreviousChunks Ctrl+Alt+Shift+P Meta+Alt+Shift+P
+executeSetupChunk
+executeSubsequentChunks
+executeToCurrentLine Ctrl+Alt+B Meta+Alt+B
+expandRaggedSelection
+expandSelection Ctrl+Shift+Up Meta+Alt+Shift+Up
+expandToLine
+expandToMatching Ctrl+Shift+Alt+E Ctrl+Shift+E
+exportFiles
+extractFunction Ctrl+Alt+X Meta+Alt+X
+extractLocalVariable Ctrl+Alt+V Meta+Alt+V
+findAll
+findBuild
+findFromSelection Ctrl+F3 Meta+E
+findInFiles Ctrl+Shift+F Meta+Shift+F
+findNext ? ?
+findPrevious ? ?
+findReplace Meta+F|Ctrl+F Meta+F
+findSelectAll
+findUsages Ctrl+Alt+U Meta+Alt+U
+firstTab Ctrl+Alt+Shift+Left|Ctrl+Shift+F11 Ctrl+Alt+Shift+Left|Ctrl+Shift+F11
+fitPlotToPane
+focusCenterSeparator
+focusConsoleOutputEnd Alt+Shift+2|Ctrl+` Ctrl+Alt+2|Ctrl+`
+focusLeftSeparator
+focusMainToolbar Alt+Shift+Y Ctrl+Alt+Y
+focusNextPane F6 F6
+focusOtherEditorSplit
+focusPreviousPane Shift+F6 Shift+F6
+focusRightSeparator
+focusSidebarSeparator
+focusSourceColumnSeparator
+fold Alt+L Meta+Alt+L
+foldAll Alt+O Meta+Alt+O
+forceQuitSession
+freeUnusedMemory
+goToDefinition
+goToEndOfCurrentScope
+goToFileFunction Ctrl+. Ctrl+.
+goToHelp
+goToLine Shift+Alt+G Meta+Shift+Alt+G
+goToNextChunk
+goToNextSection Ctrl+PageDown Meta+PageDown
+goToPrevChunk
+goToPrevSection Ctrl+PageUp Meta+PageUp
+goToStartOfCurrentScope
+goToWorkingDir
+gotoProfileSource
+helpBack Shift+Alt+F2 Shift+Alt+F2
+helpForward Shift+Alt+F3 Shift+Alt+F3
+helpHome
+helpKeyboardShortcuts Alt+Shift+K Alt+Shift+K
+helpPopout
+helpSearch Ctrl+Alt+F1 Ctrl+Alt+F1
+helpUsingRStudio
+hideToolbar
+historyDismissContext
+historyDismissResults
+historyRemoveEntries
+historySendToConsole
+historySendToSource
+historyShowContext
+importDatasetFromCsv
+importDatasetFromCsvUsingBase
+importDatasetFromCsvUsingReadr
+importDatasetFromFile
+importDatasetFromSAS
+importDatasetFromSAV
+importDatasetFromStata
+importDatasetFromURL
+importDatasetFromXLS
+insertAssignmentOperator Alt+- Alt+-
+insertChunk Ctrl+Alt+I Meta+Alt+I
+insertChunkBash
+insertChunkD3
+insertChunkGraphViz
+insertChunkJulia
+insertChunkMermaid
+insertChunkPython
+insertChunkR
+insertChunkRCPP
+insertChunkSQL
+insertChunkStan
+insertPipeOperator Ctrl+Shift+M Meta+Shift+M
+insertRoxygenSkeleton Ctrl+Shift+Alt+R Meta+Shift+Alt+R
+insertSection Ctrl+Shift+R Meta+Shift+R|Ctrl+Shift+R
+insertSnippet
+installPackage
+interruptR
+interruptTerminal
+joinLines
+jumpTo Shift+Alt+J Meta+Shift+Alt+J
+jumpToMatching Ctrl+P Ctrl+P
+knitDocument Ctrl+Shift+K Ctrl+Shift+K|Meta+Shift+K
+knitWithParameters
+lastTab Ctrl+Alt+Shift+Right|Ctrl+Shift+F12 Ctrl+Alt+Shift+Right|Ctrl+Shift+F12
+layoutConsoleOnLeft
+layoutConsoleOnRight
+layoutEndZoom ? ?
+layoutZoomBuild Ctrl+Shift+F2 Ctrl+Shift+F2
+layoutZoomChat
+layoutZoomConnections Ctrl+Shift+F5 Ctrl+Shift+F5
+layoutZoomConsole Ctrl+Shift+2 Ctrl+Shift+2
+layoutZoomConsolePane
+layoutZoomCurrentPane
+layoutZoomEnvironment Ctrl+Shift+8 Ctrl+Shift+8
+layoutZoomFiles Ctrl+Shift+5 Ctrl+Shift+5
+layoutZoomHelp Ctrl+Shift+3 Ctrl+Shift+3
+layoutZoomHistory Ctrl+Shift+4 Ctrl+Shift+4
+layoutZoomLeftColumn Ctrl+Alt+Shift+F12 Ctrl+Alt+Shift+F12
+layoutZoomPackages Ctrl+Shift+7 Ctrl+Shift+7
+layoutZoomPlots Ctrl+Shift+6 Ctrl+Shift+6
+layoutZoomPresentation2 Ctrl+Shift+F7 Ctrl+Shift+F7
+layoutZoomRightColumn Ctrl+Alt+Shift+F11 Ctrl+Alt+Shift+F11
+layoutZoomSidebar Ctrl+Alt+Shift+F10 Ctrl+Alt+Shift+F10
+layoutZoomSource Ctrl+Shift+1 Ctrl+Shift+1
+layoutZoomTutorial Ctrl+Shift+F6 Ctrl+Shift+F6
+layoutZoomVcs Ctrl+Shift+F1 Ctrl+Shift+F1
+layoutZoomViewer Ctrl+Shift+9 Ctrl+Shift+9
+loadHistory
+loadServerHome
+loadWorkspace
+logFocusedElement Ctrl+Shift+` Ctrl+Shift+`
+macPreferences
+markdownHelp
+maximizeConsole
+maximizeSource
+maximizeTabSet1
+maximizeTabSet2
+modifyKeyboardShortcuts
+moveFiles
+moveLinesDown
+moveLinesUp
+moveTabLeft
+moveTabRight
+moveTabToFirst
+moveTabToLast
+mru0
+mru1
+mru10
+mru11
+mru12
+mru13
+mru14
+mru2
+mru3
+mru4
+mru5
+mru6
+mru7
+mru8
+mru9
+newCDoc
+newConnection
+newCppDoc
+newCssDoc
+newD3Doc
+newFolder
+newHeaderDoc
+newHtmlDoc
+newJavaScriptDoc
+newMarkdownDoc
+newProject
+newPythonDoc
+newQuartoDoc
+newQuartoPres
+newRDocumentationDoc
+newRHTMLDoc
+newRMarkdownDoc
+newRNotebook
+newRPlumberDoc
+newRPresentationDoc
+newRShinyApp
+newSession
+newShellDoc
+newSourceColumn Ctrl+F7 Meta+F7
+newSourceDoc ? ?
+newSqlDoc
+newStanDoc
+newSweaveDoc
+newTerminal Alt+Shift+R Alt+Shift+R
+newTextDoc
+nextPlot Ctrl+Shift+PageDown|Ctrl+Alt+F12 Meta+Shift+PageDown|Meta+Alt+F12
+nextTab ? ?
+nextTerminal Shift+Alt+F12 Shift+Alt+F12
+notebookClearAllOutput
+notebookClearOutput
+notebookCollapseAllOutput
+notebookExpandAllOutput
+notebookToggleExpansion
+openDataImportCheatSheet
+openDataTransformationCheatSheet
+openDataVisualizationCheatSheet
+openDataWranglingCheatSheet
+openDeveloperConsole
+openEachFileInColumns
+openFilesInSinglePane
+openHtmlExternal
+openNewTerminalAtEditorLocation
+openNewTerminalAtFilePaneLocation
+openNextFileOnFilesystem
+openPackageDevelopmentCheatSheet
+openPreviousFileOnFilesystem
+openProfile
+openProfileInBrowser
+openProject
+openProjectInNewWindow
+openPurrrCheatSheet
+openRMarkdownCheatSheet
+openRMarkdownReferenceGuide
+openRStudioIDECheatSheet
+openRoxygenQuickReference
+openSharedProject
+openShinyCheatSheet
+openSourceDoc Ctrl+O Ctrl+O|Meta+O
+openSourceDocNewColumn
+openSparklyrCheatSheet
+packratBootstrap
+packratBundle
+packratCheckStatus
+packratClean
+packratHelp
+packratOptions
+paneLayout
+pasteDummy
+pasteLastYank Ctrl+Y Ctrl+Y
+pasteWithIndentDummy
+plumberRunInBrowser
+plumberRunInPane
+plumberRunInViewer
+popOutChat
+popoutDoc
+presentation2Edit
+presentation2Home
+presentation2Next
+presentation2Present
+presentation2PresentFromBeginning
+presentation2Prev
+presentation2Print
+presentationEdit
+presentationFullscreen
+presentationHome
+presentationNext
+presentationPrev
+presentationSaveAsStandalone
+presentationViewInBrowser
+previewHTML Ctrl+Shift+K Ctrl+Shift+K|Meta+Shift+K
+previewJS Ctrl+Shift+Enter Meta+Shift+Enter
+previewSql Ctrl+Shift+Enter Meta+Shift+Enter
+previousPlot Ctrl+Shift+PageUp|Ctrl+Alt+F11 Meta+Shift+PageUp|Meta+Alt+F11
+previousTab ? ?
+previousTerminal Shift+Alt+F11 Shift+Alt+F11
+printCppCompletions
+printHelp
+printSourceDoc
+profileCode
+profileCodeWithoutFocus
+profileHelp
+projectMru0
+projectMru1
+projectMru10
+projectMru11
+projectMru12
+projectMru13
+projectMru14
+projectMru2
+projectMru3
+projectMru4
+projectMru5
+projectMru6
+projectMru7
+projectMru8
+projectMru9
+projectOptions - Shift+Meta+,
+projectSweaveOptions
+publishHTML
+quartoRenderDocument Ctrl+Shift+K Ctrl+Shift+K|Meta+Shift+K
+quickAddNext
+quitSession ? ?
+raiseException
+raiseException2
+rcppHelp
+redoDummy
+reflowComment Ctrl+Shift+/ Ctrl+Shift+/
+reformatCode Ctrl+Shift+A Meta+Shift+A
+reformatDocument
+refreshConnection
+refreshEnvironment
+refreshFiles
+refreshFindInFiles
+refreshHelp
+refreshHtmlPreview
+refreshPackages
+refreshPlot
+refreshPresentation
+refreshPresentation2
+refreshSuperDevMode Ctrl+Shift+F9 Meta+Shift+F9
+refreshWorkspace
+reindent Ctrl+I Meta+I
+reloadPlumberAPI
+reloadShinyApp
+reloadUi
+removeConnection
+removeEditorSplit
+removeLine
+removePlot
+renameFile
+renameInScope Ctrl+Alt+Shift+M Meta+Alt+Shift+M
+renameSourceDoc
+renameTerminal
+renvHelp
+renvRestore
+renvSnapshot
+reopenSourceDocWithEncoding
+replaceAndFind Ctrl+Shift+J Meta+Shift+J
+restartR Ctrl+Shift+F10 Meta+Shift+0
+restartRClearOutput
+restartRRunAllChunks
+restoreDefaultPaneAndTabLayout
+restoreDefaultPaneAndTabLayoutNoPrompt
+returnChatToMain
+returnDocToMain
+roxygenizePackage Ctrl+Shift+D Meta+Shift+D|Ctrl+Shift+D
+rsconnectConfigure
+rsconnectDeploy
+rsconnectManageAccounts
+rstudioCommunityForum
+rstudioLicense
+rstudioSupport
+runDocumentFromServerDotR Ctrl+Shift+K Ctrl+Shift+K|Meta+Shift+K
+runSelectionAsBackgroundJob
+runSelectionAsWorkbenchJob
+saveAllSourceDocs Ctrl+Alt+S Meta+Alt+S
+saveHistory
+saveHtmlPreviewAs
+saveHtmlPreviewAsLocalFile
+savePlotAsImage
+savePlotAsPdf
+saveProfileAs
+saveSourceDoc Ctrl+S Ctrl+S|Meta+S
+saveSourceDocAs
+saveSourceDocWithEncoding
+saveWorkspace
+selectAllDummy
+selectCurrentStatement Ctrl+Alt+Shift+S Ctrl+Alt+Shift+S
+sendFilenameToTerminal
+sendTerminalToEditor
+sendToTerminal Ctrl+Alt+Enter Meta+Alt+Enter
+serveQuartoSite
+setAsWorkingDir
+setTerminalToCurrentDirectory
+setWorkingDir Ctrl+Shift+H Ctrl+Shift+H
+setWorkingDirToActiveDoc
+setWorkingDirToFilesPane
+setWorkingDirToProjectDir
+shareProject
+shinyCompareTest
+shinyRecordTest
+shinyRunAllTests
+shinyRunInBrowser
+shinyRunInPane
+shinyRunInViewer
+showA11yDiagnostics
+showAboutDialog
+showAccessibilityHelp
+showAccessibilityOptions
+showActiveDocDirInFiles
+showAppearanceOptions
+showAssistantOptions
+showBuildMenu Alt+Shift+B Ctrl+Alt+B
+showCodeMenu Alt+Shift+C Ctrl+Alt+C
+showCodeOptions
+showCommandPalette ? ?
+showConsoleOptions
+showDebugMenu Alt+Shift+U Ctrl+Alt+U
+showDiagnosticsActiveDocument
+showDiagnosticsProject Ctrl+Shift+Alt+D Meta+Shift+Alt+D
+showDomElements
+showEditMenu Alt+Shift+E Ctrl+Alt+I
+showFileMenu Alt+Shift+F Ctrl+Alt+F
+showFolder
+showGpuDiagnostics
+showHelpMenu Alt+Shift+H Ctrl+Alt+H
+showHtmlPreviewLog
+showLicenseDialog
+showLogFiles
+showManipulator
+showMemoryUsageReport
+showOptions ? ?
+showPackagesOptions
+showPdfExternal
+showPlotsMenu Alt+Shift+P Ctrl+Alt+P
+showProfileMenu Alt+Shift+I Ctrl+Alt+O
+showPublishingOptions
+showPythonOptions
+showRMarkdownOptions
+showReleaseNotes
+showRequestLog
+showSessionMenu Alt+Shift+S Ctrl+Alt+S
+showShortcutCommand
+showSpellingOptions
+showSplashScreen
+showSweaveOptions
+showTerminalInfo
+showTerminalOptions
+showToolbar
+showToolsMenu Alt+Shift+T Ctrl+Alt+T
+showTrustRequestDialog
+showVcsOptions
+showViewMenu Alt+Shift+V Ctrl+Alt+V
+showWarningBar
+shrinkSelection Ctrl+Shift+Down Meta+Alt+Shift+Down
+signOut
+sortWorkbenchJobsRecorded
+sortWorkbenchJobsState
+sourceActiveDocument Ctrl+Shift+S Meta+Shift+S
+sourceActiveDocumentWithEcho Ctrl+Shift+Enter Meta+Shift+Enter
+sourceAsJob
+sourceAsWorkbenchJob
+sourceFile Ctrl+Alt+G Ctrl+Alt+G
+sourceNavigateBack Ctrl+F9 Meta+F9
+sourceNavigateForward Ctrl+F10 Meta+F10
+sparkHelp
+sparkLog
+sparkUI
+speakEditorLocation Alt+Shift+1 Ctrl+Alt+1
+splitEditorDown
+splitEditorRight
+splitIntoLines Ctrl+Alt+A Ctrl+Alt+A
+startJob
+startProfiler
+startWorkbenchJob
+stopBuild
+stopProfiler
+suspendSession
+switchFocusSourceConsole
+switchToChunkBash
+switchToChunkPython
+switchToChunkR
+switchToChunkRCPP
+switchToChunkSQL
+switchToChunkStan
+switchToTab Ctrl+Shift+. ?
+synctexSearch
+terminateR
+testPackage ? ?
+testShinytestFile
+testTestthatFile
+toggleDetectMissingPackages
+toggleDocumentOutline Ctrl+Shift+O Meta+Shift+O
+toggleEditorSplit
+toggleEditorTokenInfo
+toggleFullScreen ? ?
+toggleGpuDriverBugWorkarounds
+toggleGpuExclusionList
+toggleRainbowFencedDivs
+toggleRainbowParens
+toggleRmdVisualMode Ctrl+Shift+F4 Meta+Shift+F4
+toggleScreenReaderSupport Alt+Shift+/ Ctrl+Shift+U
+toggleShowMemoryUsage
+toggleSidebar
+toggleSidebarLocation
+toggleSoftWrapMode
+toggleTabKeyMovesFocus Alt+Shift+[ Ctrl+Alt+[
+toggleToolbar
+touchCDoc
+touchCppDoc
+touchCssDoc
+touchD3Doc
+touchHeaderDoc
+touchHtmlDoc
+touchJavaScriptDoc
+touchMarkdownDoc
+touchPythonDoc
+touchQuartoDoc
+touchRHTMLDoc
+touchRMarkdownDoc
+touchShellDoc
+touchSourceDoc
+touchSqlDoc
+touchStanDoc
+touchSweaveDoc
+touchTextDoc
+tutorialBack
+tutorialForward
+tutorialHome
+tutorialPopout
+tutorialRefresh
+tutorialStop
+tutorialZoom
+undoDummy
+unfold Shift+Alt+L Meta+Shift+Alt+L
+unfoldAll Shift+Alt+O Meta+Shift+Alt+O
+updateCredentials
+updatePackages
+uploadFile
+useFixedPlotSize
+usingRMarkdownHelp
+vcsAddFiles
+vcsBlameOnGitHub
+vcsCleanup
+vcsCommit Ctrl+Alt+M Ctrl+Alt+M
+vcsDiff
+vcsFileDiff Ctrl+Alt+D Ctrl+Alt+D
+vcsFileLog
+vcsFileRevert
+vcsIgnore
+vcsNewWorktree
+vcsNextChange Ctrl+Alt+PageDown Meta+Alt+PageDown
+vcsOpen
+vcsPreviousChange Ctrl+Alt+PageUp Meta+Alt+PageUp
+vcsPull
+vcsPullRebase
+vcsPush
+vcsRefresh
+vcsRefreshNoError
+vcsRemoveFiles
+vcsRemoveWorktree
+vcsResolve
+vcsRevert
+vcsRevertChange
+vcsShowChange
+vcsShowChangesSideBySide
+vcsShowHistory
+vcsViewOnGitHub
+versionControlHelp
+versionControlOptions
+versionControlProjectSetup
+versionControlShowRsaKey
+viewAllPrefs
+viewerBack
+viewerClear
+viewerClearAll
+viewerCopyToClipboard
+viewerEditSource
+viewerForward
+viewerPopout
+viewerRefresh
+viewerSaveAllAndRefresh Ctrl+Shift+F5 Meta+Shift+F5
+viewerSaveAsImage
+viewerSaveAsWebPage
+viewerStop
+viewerZoom
+wordCount
+yankAfterCursor Ctrl+K Ctrl+K
+yankBeforeCursor Ctrl+U Ctrl+U
+zoomActualSize ? ?
+zoomIn ? ?
+zoomOut ? ?
+zoomPlot

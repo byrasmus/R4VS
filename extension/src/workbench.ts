@@ -13,6 +13,7 @@ export type Selection = { sort?: number; down: boolean; search: string; filters:
 type Window = Selection & { row: number; col: number; full?: boolean };
 type SourceRange = {version: number; start: number; end: number};
 type Shortcuts = [string, string][];
+type ShortcutReview = {accepted: string[]; unmapped: string[]};
 
 async function reviewShortcuts(panel: vscode.WebviewPanel, uri: vscode.Uri, token: vscode.CancellationToken) {
   const bytes = await vscode.workspace.fs.readFile(uri);
@@ -26,13 +27,15 @@ async function reviewShortcuts(panel: vscode.WebviewPanel, uri: vscode.Uri, toke
       Object.entries(data).some(([id, value]) => !/^[a-zA-Z][a-zA-Z0-9_]*$/.test(id) || typeof value !== 'string'))
     throw new Error('Expected rstudio_bindings.json with command names and shortcut strings.');
   const bindings: Shortcuts = Object.entries(data);
-  const ids = await resolveShortcuts(panel, bindings, true, token);
-  if (!ids) return;
-  const accepted = bindings.filter(([id]) => ids.includes(id));
-  const skipped = bindings.filter(([id]) => !ids.includes(id)).map(([id]) => id);
-  if (!accepted.length) throw new Error('No supported RStudio commands found. ' + skipped.join(', '));
+  const review = await resolveShortcuts(panel, bindings, true, token);
+  if (!review) return;
+  const accepted = bindings.filter(([id]) => review.accepted.includes(id));
+  const known = new Set([...review.accepted, ...review.unmapped]);
+  const unknown = bindings.filter(([id]) => !known.has(id)).map(([id]) => id);
   const lines = accepted.map(([id, value]) => id + ' → ' + (value || 'Unbound'));
-  if (skipped.length) lines.push('\nUnsupported commands skipped: ' + skipped.join(', '));
+  if (review.unmapped.length) lines.push('\nNot yet mapped in R4VS: ' + review.unmapped.join(', '));
+  if (unknown.length) lines.push('\nUnknown RStudio IDs: ' + unknown.join(', '));
+  if (!accepted.length) throw new Error('No supported RStudio commands found.' + lines.join('\n'));
   return {accepted, detail:lines.join('\n')};
 }
 
@@ -40,11 +43,12 @@ async function resolveShortcuts(panel: vscode.WebviewPanel, bindings: Shortcuts,
                                 token: vscode.CancellationToken) {
   if (token.isCancellationRequested) return;
   const request = randomBytes(16).toString('hex');
-  const review = Promise.withResolvers<string[] | undefined>();
+  const review = Promise.withResolvers<ShortcutReview | undefined>();
   const listener = panel.webview.onDidReceiveMessage(message => {
     if (message?.type !== 'shortcuts' || message.request !== request) return;
     if (typeof message.error === 'string') review.reject(new Error(message.error));
-    else if (Array.isArray(message.accepted)) review.resolve(message.accepted);
+    else if (Array.isArray(message.accepted) && Array.isArray(message.unmapped) &&
+      [...message.accepted, ...message.unmapped].every(id => typeof id === 'string')) review.resolve(message);
     else review.reject(new Error('Invalid shortcut review.'));
   });
   const closed = panel.onDidDispose(() => review.resolve(undefined));
@@ -516,7 +520,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       const applied = await vscode.window.withProgress({
         title:'Applying RStudio shortcuts…', location:vscode.ProgressLocation.Notification, cancellable:true
       }, (_, token) => Promise.all([...this.panels.keys()].map(p => resolveShortcuts(p, accepted, false, token))));
-      if (applied.some(ids => ids?.length !== accepted.length))
+      if (applied.some(review => review?.accepted.length !== accepted.length))
         throw new Error('Could not verify every workbench.');
       void vscode.window.showInformationMessage(reset ? 'RStudio defaults restored.' :
         'Imported shortcuts for ' + accepted.length + ' RStudio commands.');

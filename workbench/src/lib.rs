@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(any(test, target_arch = "wasm32"))]
 
+mod commands;
 #[cfg(target_arch = "wasm32")]
 mod help;
 mod shortcuts;

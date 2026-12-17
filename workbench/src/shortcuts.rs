@@ -1,3 +1,5 @@
+use super::commands::{COMMANDS, Operation, catalog};
+
 // Where a key press lands in the workbench.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Surface {
@@ -7,56 +9,27 @@ pub(super) enum Surface {
     Other,
 }
 
-// What an RStudio profile shortcut does. Pane names are the workbench pane ids.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Hotkey {
-    Run { advance: bool },
-    InsertAssignment,
-    InsertPipe,
-    CommentLines,
-    BlockExternalTerminal,
-    Help,
-    ClearConsole,
-    ShowTerminal,
-    Pane(&'static str),
-}
-
 pub(super) const CTRL: u8 = 1;
 pub(super) const ALT: u8 = 2;
 pub(super) const SHIFT: u8 = 4;
 // Cmd on macOS, the Windows key elsewhere.
 pub(super) const META: u8 = 8;
 
-impl Hotkey {
-    fn command(id: &str) -> Option<Self> {
-        Some(match id {
-            "executeCode" => Self::Run { advance: true },
-            "executeCodeWithoutMovingCursor" => Self::Run { advance: false },
-            "insertAssignmentOperator" => Self::InsertAssignment,
-            "insertPipeOperator" => Self::InsertPipe,
-            "commentUncomment" => Self::CommentLines,
-            "consoleClear" => Self::ClearConsole,
-            "activateTerminal" => Self::ShowTerminal,
-            "activateSource" => Self::Pane("source"),
-            "activateConsole" => Self::Pane("console"),
-            "activateHelp" => Self::Pane("help"),
-            "activateHistory" => Self::Pane("history"),
-            "activateFiles" => Self::Pane("explorer"),
-            "activatePlots" => Self::Pane("plots"),
-            "activatePackages" => Self::Pane("packages"),
-            "activateEnvironment" => Self::Pane("environment"),
-            "activateViewer" => Self::Pane("viewer"),
-            _ => return None,
-        })
-    }
-
+impl Operation {
     fn surfaces(self) -> &'static [Surface] {
         use Surface::*;
         match self {
             Self::Run { .. } | Self::CommentLines => &[Source],
             Self::ClearConsole | Self::BlockExternalTerminal => &[Console],
-            Self::Pane(_) | Self::ShowTerminal => &[Source, Console, Terminal, Other],
-            _ => &[Source, Console],
+            Self::Tab(_) | Self::FocusSource | Self::Explorer => {
+                &[Source, Console, Terminal, Other]
+            }
+            Self::HelpSearch | Self::Button(..) | Self::RefreshPackages => {
+                &[Source, Console, Other]
+            }
+            Self::InsertPipe | Self::InsertAssignment | Self::Help | Self::SwitchEditor => {
+                &[Source, Console]
+            }
         }
     }
 }
@@ -90,10 +63,11 @@ fn parse(text: &str, mac: bool) -> Option<Chord> {
         .is_some_and(|n| !n.starts_with('0') && matches!(n.parse::<u8>(), Ok(1..=24)));
     let editing = matches!(modifiers, CTRL | META)
         && matches!(key.as_str(), "s" | "a" | "x" | "c" | "v" | "z" | "y");
+    let text_key = key == "-" || (key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric());
     let modified = modifiers & (CTRL | META | ALT) != 0
-        && (matches!(key.as_str(), "-" | "enter" | "return")
-            || (key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric()));
-    if editing || (!function && !modified) || (!mac && modifiers & (CTRL | ALT) == CTRL | ALT) {
+        && (text_key || matches!(key.as_str(), "enter" | "return" | "pageup" | "pagedown"));
+    let alt_gr = !mac && text_key && modifiers & (CTRL | ALT) == CTRL | ALT;
+    if editing || (!function && !modified) || alt_gr {
         return None;
     }
     Some(Chord {
@@ -104,51 +78,56 @@ fn parse(text: &str, mac: bool) -> Option<Chord> {
 
 struct Binding {
     id: &'static str,
-    action: Hotkey,
+    action: Operation,
     chord: Chord,
 }
 
 #[derive(Default)]
 pub(super) struct Keymap(Vec<Binding>);
 
+#[derive(Default)]
+pub(super) struct Review {
+    pub accepted: Vec<&'static str>,
+    pub unmapped: Vec<&'static str>,
+}
+
 impl Keymap {
     pub(super) fn resolve(
         overrides: &[(String, String)],
         mac: bool,
-    ) -> Result<(Self, Vec<&'static str>), String> {
-        // F1 has no command ID in RStudio's shortcut declarations.
-        let mut bindings = vec![Binding {
-            id: "F1",
-            action: Hotkey::Help,
-            chord: Chord {
-                modifiers: 0,
-                key: "f1".into(),
-            },
-        }];
-        let mut accepted = Vec::new();
+    ) -> Result<(Self, Review), String> {
+        let mut bindings: Vec<Binding> = Vec::new();
+        let mut report = Review::default();
         let mut console_guard = None;
-        for line in include_str!("shortcuts.txt").lines() {
-            let mut fields = line.split_whitespace();
-            let id = fields.next().ok_or("Missing shortcut command")?;
-            let action = Hotkey::command(id).ok_or_else(|| format!("Unknown default {id}"))?;
-            let default = fields
-                .nth(usize::from(mac))
-                .ok_or("Missing default shortcut")?;
-            if action == Hotkey::CommentLines {
+        let custom: std::collections::BTreeMap<_, _> = overrides
+            .iter()
+            .map(|(id, keys)| (id.as_str(), keys.as_str()))
+            .collect();
+        for (id, windows, macos) in catalog() {
+            let keys = custom.get(id);
+            let Some(&(_, action)) = COMMANDS.iter().find(|(name, _)| *name == id) else {
+                if keys.is_some() {
+                    report.unmapped.push(id);
+                }
+                continue;
+            };
+            let default = if mac { macos } else { windows };
+            if action == Operation::CommentLines {
                 console_guard = Some(Binding {
                     id,
-                    action: Hotkey::BlockExternalTerminal,
+                    action: Operation::BlockExternalTerminal,
                     chord: parse(default, mac).ok_or("Missing Comment Lines shortcut")?,
                 });
             }
-            let keys = match overrides.iter().find(|(name, _)| name == id) {
-                Some((_, keys)) => {
-                    accepted.push(id);
+            let keys = match keys {
+                Some(&keys) => {
+                    report.accepted.push(id);
                     if keys.is_empty() {
                         continue;
                     }
-                    keys.as_str()
+                    keys
                 }
+                None if default == "-" => continue,
                 None => default,
             };
             for value in keys.split('|') {
@@ -169,10 +148,10 @@ impl Keymap {
         }
         // Only guard the platform default. An explicit Console action takes precedence.
         bindings.extend(console_guard);
-        Ok((Self(bindings), accepted))
+        Ok((Self(bindings), report))
     }
 
-    pub(super) fn lookup(&self, surface: Surface, key: &str, modifiers: u8) -> Option<Hotkey> {
+    pub(super) fn lookup(&self, surface: Surface, key: &str, modifiers: u8) -> Option<Operation> {
         let key = if key == "–" { "-" } else { key };
         self.0
             .iter()
@@ -189,6 +168,27 @@ impl Keymap {
 mod tests {
     use super::*;
     #[test]
+    fn plot_alternatives_and_platform_only_keys_stay_out_of_the_shell() {
+        for (mac, primary) in [(true, META), (false, CTRL)] {
+            let (keys, _) = Keymap::resolve(&[], mac).unwrap();
+            for (page, function, button) in [("PageUp", "F11", "prev"), ("PageDown", "F12", "next")]
+            {
+                let plot = Some(Operation::Button("plots", button));
+                assert_eq!(keys.lookup(Surface::Source, page, primary | SHIFT), plot);
+                assert_eq!(keys.lookup(Surface::Console, function, primary | ALT), plot);
+                assert_eq!(
+                    keys.lookup(Surface::Terminal, function, primary | ALT),
+                    None
+                );
+            }
+            assert_eq!(
+                keys.lookup(Surface::Other, "F5", CTRL),
+                (!mac).then_some(Operation::Tab("connections"))
+            );
+        }
+    }
+
+    #[test]
     fn a_source_comment_binding_can_also_clear_the_console() {
         let overrides = [
             ("commentUncomment".into(), "F8".into()),
@@ -197,16 +197,16 @@ mod tests {
         let (map, _) = Keymap::resolve(&overrides, false).unwrap();
         assert_eq!(
             map.lookup(Surface::Source, "F8", 0),
-            Some(Hotkey::CommentLines)
+            Some(Operation::CommentLines)
         );
         assert_eq!(
             map.lookup(Surface::Console, "F8", 0),
-            Some(Hotkey::ClearConsole)
+            Some(Operation::ClearConsole)
         );
     }
     #[test]
     fn import_replaces_defaults_and_checks_the_final_map() {
-        use Hotkey::*;
+        use Operation::*;
         use Surface::*;
         let overrides = [
             ("executeCode".into(), "Ctrl+R|F8".into()),
@@ -216,7 +216,7 @@ mod tests {
             ("unavailable".into(), "Ctrl+R".into()),
         ];
         let (map, ids) = Keymap::resolve(&overrides, false).unwrap();
-        assert_eq!(ids.len(), 4);
+        assert_eq!(ids.accepted.len(), 4);
         assert_eq!(map.lookup(Source, "r", CTRL), Some(Run { advance: true }));
         assert_eq!(map.lookup(Source, "F8", 0), Some(Run { advance: true }));
         assert_eq!(
@@ -252,7 +252,7 @@ mod tests {
     }
     #[test]
     fn shortcuts_follow_each_platform_exactly() {
-        use Hotkey::*;
+        use Operation::*;
         use Surface::*;
         let shortcut = |surface, key: &str, mods, mac| {
             Keymap::resolve(&[], mac)
@@ -279,7 +279,7 @@ mod tests {
         assert_eq!(shortcut(Source, "-", CTRL | ALT, win), None);
         assert_eq!(shortcut(Other, "2", CTRL | ALT, win), None);
         // Panes stay on Ctrl on macOS and work from any surface; editor keys do not.
-        assert_eq!(shortcut(Other, "8", CTRL, mac), Some(Pane("environment")));
+        assert_eq!(shortcut(Other, "8", CTRL, mac), Some(Tab("environment")));
         assert_eq!(shortcut(Other, "8", META, mac), None);
         assert_eq!(shortcut(Source, "l", CTRL, win), None);
         assert_eq!(shortcut(Console, "Enter", CTRL, win), None);
@@ -292,7 +292,7 @@ mod tests {
         }
         assert_eq!(shortcut(Other, "F1", 0, win), None);
         // The shell keeps its keys, except moving between panes.
-        assert_eq!(shortcut(Terminal, "2", CTRL, win), Some(Pane("console")));
+        assert_eq!(shortcut(Terminal, "2", CTRL, win), Some(Tab("console")));
         assert_eq!(shortcut(Terminal, "l", CTRL, win), None);
         assert_eq!(shortcut(Terminal, "c", CTRL | SHIFT, win), None);
     }

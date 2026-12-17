@@ -37,7 +37,19 @@ For example, this Windows/Linux file adds Ctrl+R for Run and clears the Console 
 }
 ```
 
-An empty string unbinds a command. The 16 supported IDs cover Run with and without advancing, assignment, pipe, comments, Clear Console and pane focus. F1 help is fixed. Conflicts and unsupported key combinations on these commands stop the import. Use one chord per alternative. Ctrl+Alt is reserved for AltGr on Windows and Linux. Multi-step sequences, editor bindings and Addins remain open.
+An empty string unbinds a command. The preview distinguishes unknown IDs from recognized commands awaiting implementation. Conflicts and unsupported combinations on mapped commands stop the import. Use one chord per alternative. Ctrl+Alt with printable keys is reserved for AltGr on Windows and Linux. Multi-step sequences, editor bindings and Addins remain open.
+
+| Action | RStudio IDs accepted in the JSON file |
+| --- | --- |
+| Run with or without moving the caret | `executeCode`, `executeCodeWithoutMovingCursor` |
+| Edit code | `insertAssignmentOperator`, `insertPipeOperator`, `commentUncomment` |
+| Clear Console or switch between Source and Console | `consoleClear`, `switchFocusSourceConsole` |
+| Focus Source, Console, Terminal or native Explorer | `activateSource`, `activateConsole`, `activateTerminal`, `activateFiles` |
+| Select a workbench tab | `activateEnvironment`, `activateHistory`, `activatePlots`, `activatePackages`, `activateHelp` |
+| Focus a placeholder tab only | `activateBackgroundJobs`, `activateBuild`, `activateConnections`, `activateViewer` |
+| Navigate or zoom plots | `previousPlot`, `nextPlot`, `zoomPlot` |
+| Look up a function, search or navigate Help | `goToHelp`, `helpSearch`, `helpBack`, `helpForward` |
+| Reload the package list | `refreshPackages` |
 
 ## Run a Shiny app
 

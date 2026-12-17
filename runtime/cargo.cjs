@@ -6,7 +6,9 @@ const path = require('node:path');
 module.exports = function cargoBuild(crate, ...args) {
   const output = execFileSync('cargo', ['build', '--locked', '--release', '-p', 'r4vs-' + crate,
     '--message-format=json-render-diagnostics', ...args], {
-    cwd:path.dirname(__dirname), encoding:'utf8', stdio:['ignore', 'pipe', 'inherit']
+    cwd:path.dirname(__dirname), encoding:'utf8', stdio:['ignore', 'pipe', 'inherit'],
+    // The JSON stream grows with the dependency graph and must not hit Node's 1 MiB default.
+    maxBuffer:Infinity
   });
   const artifacts = output.trimEnd().split('\n').map(line => JSON.parse(line))
     .filter(item => item.reason === 'compiler-artifact' && path.basename(path.dirname(item.manifest_path)) === crate);

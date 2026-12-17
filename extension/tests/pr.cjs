@@ -83,7 +83,7 @@ async function check() {
   const final = revision();
   if (final.base !== base || final.head !== head || final.tree !== tree)
     throw new Error('The checkout changed during tests. Rerun the PR check.');
-  console.log(`PR checks passed in ${process.uptime().toFixed(1)}s. Base ${base}, tree ${tree}.`);
+  console.log(`PR checks passed in ${process.uptime().toFixed(1)}s. Base ${base}, head ${head}, tree ${tree}.`);
 }
 
 check().catch(error => {

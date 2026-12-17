@@ -42,44 +42,105 @@ fn quoted(text: &str) -> Option<usize> {
     Some(text.len())
 }
 
-// Lightweight visual tokens only. R owns parsing and evaluation.
-fn highlight(mut text: &str) -> String {
-    let mut html = String::with_capacity(text.len());
-    while let Some(first) = text.chars().next() {
-        let mut end = first.len_utf8();
-        let style = match first {
-            '#' => {
-                end = text.find('\n').unwrap_or(text.len());
-                "c"
+#[derive(Clone, Copy, PartialEq)]
+enum Lexeme {
+    Newline,
+    Space,
+    Comment,
+    Text,
+    // Includes `quoted` names.
+    Name,
+    Number,
+    Open(char),
+    Close,
+    Comma,
+    Semicolon,
+    Operator,
+    Other,
+}
+
+const OPERATORS: [&str; 33] = [
+    "<<-", "->>", ":::", "|>", "<-", "->", "<=", ">=", "==", "!=", "&&", "||", "::", ":=", "**",
+    "+", "-", "*", "/", "^", "<", ">", "!", "&", "|", "~", "?", ":", "=", "$", "@", "\\", "%",
+];
+
+// The one R lexer for highlighting, statement lines and operator insertion. Lightweight
+// tokens only: R still parses and evaluates the code.
+fn lex(text: &str) -> impl Iterator<Item = (Range<usize>, Lexeme)> + '_ {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let rest = &text[at..];
+        let first = rest.chars().next()?;
+        let (length, kind) = match first {
+            '\n' => (1, Lexeme::Newline),
+            '#' => (rest.find('\n').unwrap_or(rest.len()), Lexeme::Comment),
+            c if c.is_whitespace() => {
+                let end = rest.find(|c: char| c == '\n' || !c.is_whitespace());
+                (end.unwrap_or(rest.len()), Lexeme::Space)
             }
-            _ if let Some(length) = quoted(text) => {
-                end = length;
-                "s"
+            _ if let Some(end) = quoted(rest) => {
+                let kind = if first == '`' {
+                    Lexeme::Name
+                } else {
+                    Lexeme::Text
+                };
+                (end, kind)
             }
-            ch if ch.is_alphanumeric() || ch == '.' || ch == '_' => {
-                end = text
+            c if c.is_alphanumeric() || matches!(c, '.' | '_') => {
+                let end = rest
                     .find(|c: char| !c.is_alphanumeric() && !matches!(c, '.' | '_'))
-                    .unwrap_or(text.len());
-                match &text[..end] {
-                    "if" | "else" | "for" | "while" | "function" | "return" | "TRUE" | "FALSE"
-                    | "NULL" | "NA" => "k",
-                    _ if ch.is_ascii_digit() => "n",
-                    _ if text[end..].trim_start().starts_with('(') => "f",
-                    _ => "",
-                }
+                    .unwrap_or(rest.len());
+                let number = c.is_ascii_digit()
+                    || c == '.' && rest[1..].starts_with(|c: char| c.is_ascii_digit());
+                (end, if number { Lexeme::Number } else { Lexeme::Name })
             }
-            '<' | '>' | '-' | '=' | '~' | '|' | '+' | '%' | '$' => "k",
+            '(' | '[' | '{' => (1, Lexeme::Open(first)),
+            ')' | ']' | '}' => (1, Lexeme::Close),
+            ',' => (1, Lexeme::Comma),
+            ';' => (1, Lexeme::Semicolon),
+            '%' => {
+                let line = rest[1..].split('\n').next().unwrap_or_default();
+                (line.find('%').map_or(1, |i| i + 2), Lexeme::Operator)
+            }
+            _ => match OPERATORS.iter().find(|op| rest.starts_with(**op)) {
+                Some(op) => (op.len(), Lexeme::Operator),
+                None => (first.len_utf8(), Lexeme::Other),
+            },
+        };
+        at += length;
+        Some((at - length..at, kind))
+    })
+}
+
+fn highlight(text: &str) -> String {
+    let mut html = String::with_capacity(text.len());
+    for (range, kind) in lex(text) {
+        let token = &text[range.clone()];
+        let style = match kind {
+            Lexeme::Comment => "c",
+            Lexeme::Text => "s",
+            Lexeme::Name if token.starts_with('`') => "s",
+            Lexeme::Name => match token {
+                "if" | "else" | "for" | "while" | "function" | "return" | "TRUE" | "FALSE"
+                | "NULL" | "NA" => "k",
+                _ if text[range.end..].trim_start().starts_with('(') => "f",
+                _ => "",
+            },
+            Lexeme::Number => "n",
+            Lexeme::Operator
+                if token.starts_with(['<', '>', '-', '=', '~', '|', '+', '%', '$']) =>
+            {
+                "k"
+            }
             _ => "",
         };
-        let token = &text[..end];
         if !style.is_empty() {
             write!(html, "<span class=\"{style}\">{}</span>", escape(token)).unwrap();
-        } else if first == '&' {
-            html.push_str("&amp;")
+        } else if token.contains(['&', '<', '>', '\'']) {
+            html.push_str(&escape(token))
         } else {
             html.push_str(token)
         }
-        text = &text[end..];
     }
     html
 }
@@ -124,66 +185,55 @@ fn lines(text: &str) -> Vec<Line> {
     let mut unfinished = false;
     let mut header = false;
     let mut blank = true;
-    let mut at = 0;
-    while let Some(first) = text[at..].chars().next() {
-        let rest = &text[at..];
+    for (range, kind) in lex(text) {
         let row = lines.len() - 1;
-        let mut length = first.len_utf8();
-        match first {
-            '\n' => {
+        let token = &text[range.clone()];
+        match kind {
+            Lexeme::Newline => {
                 blank = true;
                 lines.push(Line {
-                    start: at + 1,
+                    start: range.end,
                     depth: open.len(),
                     joined: unfinished || matches!(open.last(), Some(('(' | '[', ..))),
                     closes: None,
                 });
             }
-            '#' => length = rest.find('\n').unwrap_or(rest.len()),
-            c if c.is_whitespace() => {}
+            Lexeme::Space | Lexeme::Comment => {}
             _ => {
                 let starts = std::mem::replace(&mut blank, false);
                 let keyword = std::mem::take(&mut header);
                 unfinished = false;
-                match first {
-                    _ if let Some(end) = quoted(rest) => {
-                        length = end;
-                        for (i, _) in rest[..end].match_indices('\n') {
+                match kind {
+                    Lexeme::Text | Lexeme::Name if token.contains('\n') => {
+                        for (i, _) in token.match_indices('\n') {
                             lines.push(Line {
-                                start: at + i + 1,
+                                start: range.start + i + 1,
                                 depth: open.len(),
                                 joined: true,
                                 closes: None,
                             });
                         }
                     }
-                    '(' | '[' | '{' => open.push((first, row, keyword)),
-                    ')' | ']' | '}' => {
+                    Lexeme::Open(bracket) => open.push((bracket, row, keyword)),
+                    Lexeme::Close => {
                         if let Some((_, opened, condition)) = open.pop() {
                             unfinished = condition;
                             lines[row].closes = starts.then_some(opened);
                         }
                     }
-                    '%' => {
-                        let line = rest[1..].split('\n').next().unwrap_or_default();
-                        length = line.find('%').map_or(1, |i| i + 2);
+                    Lexeme::Name => {
+                        header = matches!(token, "if" | "for" | "while" | "function");
+                        unfinished = header || matches!(token, "else" | "repeat");
+                        lines[row].joined |= starts && token == "else";
+                    }
+                    Lexeme::Operator | Lexeme::Other => {
+                        header = token == "\\";
                         unfinished = true;
                     }
-                    c if c.is_alphanumeric() || matches!(c, '.' | '_') => {
-                        length = rest
-                            .find(|c: char| !c.is_alphanumeric() && !matches!(c, '.' | '_'))
-                            .unwrap_or(rest.len());
-                        let word = &rest[..length];
-                        header = matches!(word, "if" | "for" | "while" | "function");
-                        unfinished = header || matches!(word, "else" | "repeat");
-                        lines[row].joined |= starts && word == "else";
-                    }
-                    '\\' => (header, unfinished) = (true, true),
-                    c => unfinished = !matches!(c, ';' | ','),
+                    _ => {}
                 }
             }
         }
-        at += length;
     }
     lines.push(Line {
         start: text.len() + 1,
@@ -312,6 +362,192 @@ fn help_link<'a>(package: &'a str, href: &'a str) -> Option<(&'a str, &'a str)> 
     href.strip_prefix("../../")?.split_once("/help/")
 }
 
+// Insert Assignment and Insert Pipe pad the operator with one space on each side. Like
+// RStudio they add none before it after whitespace on the same line, or at the start of
+// the line without a selection.
+fn operator_insertion(before: &str, selected: bool, operator: &str) -> String {
+    let line = &before[before.rfind('\n').map_or(0, |i| i + 1)..];
+    if line.chars().next_back().is_some_and(char::is_whitespace) || !selected && line.is_empty() {
+        format!("{operator} ")
+    } else {
+        format!(" {operator} ")
+    }
+}
+
+// Some(true) for a ggplot2 layer known only by its prefix. Such a name counts only where it
+// is joined to a plot.
+fn ggplot_function(name: &str) -> Option<bool> {
+    const PREFIXES: [&str; 8] = [
+        "geom_",
+        "stat_",
+        "scale_",
+        "theme_",
+        "facet_",
+        "coord_",
+        "annotation_",
+        "transition_",
+    ];
+    // ggplot2, patchwork and gganimate calls that start or extend a plot.
+    const NAMES: &[&str] = &[
+        "ggplot",
+        "qplot",
+        "quickplot",
+        "labs",
+        "ggtitle",
+        "xlab",
+        "ylab",
+        "xlim",
+        "ylim",
+        "lims",
+        "expand_limits",
+        "guides",
+        "annotate",
+        "theme",
+        "borders",
+        "plot_layout",
+        "plot_annotation",
+        "plot_spacer",
+        "wrap_plots",
+        "wrap_elements",
+        "inset_element",
+        "ease_aes",
+        "enter_appear",
+        "enter_drift",
+        "enter_fade",
+        "enter_fly",
+        "enter_grow",
+        "enter_manual",
+        "enter_recolor",
+        "enter_recolour",
+        "enter_reset",
+        "exit_disappear",
+        "exit_drift",
+        "exit_fade",
+        "exit_fly",
+        "exit_manual",
+        "exit_recolor",
+        "exit_recolour",
+        "exit_reset",
+        "exit_shrink",
+        "shadow_mark",
+        "shadow_null",
+        "shadow_trail",
+        "shadow_wake",
+        "view_follow",
+        "view_static",
+        "view_step",
+        "view_step_manual",
+        "view_zoom",
+        "view_zoom_manual",
+    ];
+    if NAMES.contains(&name) {
+        Some(false)
+    } else if PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+        // These change the global theme rather than a plot.
+        && !matches!(name, "theme_set" | "theme_get" | "theme_update" | "theme_replace")
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+// RStudio inserts + instead of a pipe while the statement before the cursor continues a
+// ggplot2 call at the same nesting level. A pipe, an enclosing bracket, a comma, a semicolon
+// or a line break without a binary operator on either side ends the search.
+fn in_ggplot_chain(code: &str) -> bool {
+    const PIPES: [&str; 5] = ["|>", "%>%", "%<>%", "%T>%", "%$%"];
+    let mut row = 0;
+    let mut found = Vec::new();
+    for (range, kind) in lex(code) {
+        let token = &code[range];
+        match kind {
+            Lexeme::Newline => row += 1,
+            Lexeme::Space | Lexeme::Comment => {}
+            _ => {
+                found.push((row, kind, token));
+                row += token.matches('\n').count();
+            }
+        }
+    }
+    let operator = |i: Option<usize>, ops: &[&str]| {
+        i.and_then(|i| found.get(i))
+            .is_some_and(|&(_, kind, token)| kind == Lexeme::Operator && ops.contains(&token))
+    };
+    let binary = |i: usize| found[i].1 == Lexeme::Operator && found[i].2 != "!";
+    // The index of the bracket that closes the one opened at `open`.
+    let closing = |open: usize| {
+        let mut depth = 0usize;
+        (open..found.len()).find(|&j| {
+            match found[j].1 {
+                Lexeme::Open(_) => depth += 1,
+                Lexeme::Close => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0
+        })
+    };
+    let Some(mut i) = found.len().checked_sub(1) else {
+        return false;
+    };
+    loop {
+        match found[i] {
+            (_, Lexeme::Close, _) => {
+                let mut depth = 0usize;
+                loop {
+                    match found[i].1 {
+                        Lexeme::Close => depth += 1,
+                        Lexeme::Open(_) => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                    let Some(previous) = i.checked_sub(1) else {
+                        return false;
+                    };
+                    i = previous;
+                }
+            }
+            (_, Lexeme::Open(_) | Lexeme::Comma | Lexeme::Semicolon, _) => return false,
+            (_, Lexeme::Operator, token) if PIPES.contains(&token) => return false,
+            (_, Lexeme::Name, name)
+                if found
+                    .get(i + 1)
+                    .is_some_and(|next| next.1 == Lexeme::Open('('))
+                    && let Some(joined) = ggplot_function(name) =>
+            {
+                let namespaced = operator(i.checked_sub(1), &["::", ":::"]);
+                let before = i.checked_sub(if namespaced { 3 } else { 1 });
+                let after = closing(i + 1).map(|close| close + 1);
+                if !joined || operator(before, &["+", "&"]) || operator(after, &["+"]) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        let (row, leading) = (found[i].0, binary(i));
+        let Some(previous) = i.checked_sub(1) else {
+            return false;
+        };
+        i = previous;
+        if found[i].0 != row && !leading && !binary(i) {
+            return false;
+        }
+    }
+}
+
+// The operator for Insert Pipe with the selection starting at byte `position`.
+fn pipe_operator(text: &str, position: usize, native: bool) -> &'static str {
+    if in_ggplot_chain(&text[..position]) {
+        "+"
+    } else if native {
+        "|>"
+    } else {
+        "%>%"
+    }
+}
+
 fn change<'a>(old: &str, new: &'a str) -> (usize, usize, &'a str) {
     let equal = |(a, b): &(char, char)| a == b;
     let prefix: usize = old
@@ -425,6 +661,51 @@ mod tests {
         assert_eq!(help_link("stats", "00Index.html"), Some(("stats", "")));
         assert_eq!(help_link("stats", "../doc/Sweave.pdf"), None);
         assert_eq!(help_link("stats", "javascript:alert(1)"), None);
+    }
+    #[test]
+    fn operators_get_rstudio_spacing() {
+        assert_eq!(operator_insertion("x", false, "<-"), " <- ");
+        assert_eq!(operator_insertion("x ", false, "<-"), "<- ");
+        assert_eq!(operator_insertion("a\n", false, "|>"), "|> ");
+        assert_eq!(operator_insertion("", false, "<-"), "<- ");
+        assert_eq!(operator_insertion("", true, "<-"), " <- ");
+        assert_eq!(operator_insertion("a\n", true, "<-"), " <- ");
+        assert_eq!(operator_insertion("y\t", true, "%>%"), "%>% ");
+        assert_eq!(operator_insertion("ø", false, "<-"), " <- ");
+    }
+    #[test]
+    fn pipes_become_plus_inside_a_ggplot_chain_only() {
+        let pipe = |text: &str| pipe_operator(text, text.len(), true);
+        assert_eq!(pipe("ggplot(df, aes(x, y))"), "+");
+        assert_eq!(
+            pipe("ggplot(df) +\n  geom_point() +\n  # note\n  labs(x = \"(\")"),
+            "+"
+        );
+        assert_eq!(pipe("p <- ggplot2::ggplot(df)"), "+");
+        assert_eq!(pipe("df |> ggplot(aes(x))"), "+");
+        assert_eq!(pipe("ggplot(df) |> print()"), "|>");
+        assert_eq!(pipe("ggplot(df, aes(x"), "|>");
+        assert_eq!(pipe("ggplot(df);\nx"), "|>");
+        assert_eq!(pipe("ggplot(df)\nx"), "|>");
+        assert_eq!(pipe("theme_set(theme_bw())"), "|>");
+        // A name known only by its prefix needs a + or & joining it to a plot.
+        assert_eq!(pipe("theme_minimal()"), "|>");
+        assert_eq!(pipe("x <- scale_data(df)"), "|>");
+        assert_eq!(pipe("p + theme_minimal()"), "+");
+        assert_eq!(pipe("p & ggplot2::theme_bw()"), "+");
+        assert_eq!(pipe("geom_point() + p"), "+");
+        assert_eq!(pipe("geom_point"), "|>");
+        assert_eq!(pipe("f(ggplot(df))"), "|>");
+        assert_eq!(pipe("list(p = ggplot(df), data = x"), "|>");
+        assert_eq!(pipe("list(\n  ggplot(df),\n  x)"), "|>");
+        assert_eq!(pipe("x <- \"ggplot(\n\"; y"), "|>");
+        assert_eq!(pipe(""), "|>");
+        assert_eq!(pipe_operator("mtcars", 6, false), "%>%");
+        // Only code before the cursor or selection counts.
+        let text = "ggplot(df) + geom_point()";
+        assert_eq!(pipe_operator(text, 0, true), "|>");
+        assert_eq!(pipe_operator(text, 13, true), "+");
+        assert_eq!(pipe_operator("ø <- ggplot(df)", 16, true), "+");
     }
     #[test]
     fn edits_use_document_offsets() {

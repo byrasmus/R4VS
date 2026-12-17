@@ -476,7 +476,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       name: basename(doc.fileName)});
     const preferences = () => {
       const settings = vscode.workspace.getConfiguration('r4vs');
-      send({type:'preferences', keys:settings.get('rstudioKeys'),
+      send({type:'preferences', keys:settings.get('rstudioKeys'), nativePipe:settings.get('nativePipe'),
         sharing:!!settings.get('agentTools') && !!settings.get<string[]>('sharedSurfaces')?.includes('plot')});
     };
     let applying = false;

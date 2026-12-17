@@ -1,6 +1,6 @@
 use super::{
-    HISTORY_LIMIT, change, escape, execution, help, highlight, history_cursor, next_window,
-    split_topic, topic_at, view_call,
+    HISTORY_LIMIT, byte_at_utf16, change, escape, execution, help, highlight, history_cursor,
+    next_window, operator_insertion, pipe_operator, split_topic, topic_at, view_call,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -255,6 +255,8 @@ enum Message {
     Preferences {
         keys: bool,
         sharing: bool,
+        #[serde(rename = "nativePipe")]
+        native_pipe: bool,
     },
     Shared {
         id: usize,
@@ -356,6 +358,7 @@ struct Ui {
     save: bool,
     crlf: bool,
     keys: bool,
+    native_pipe: bool,
     session: String,
     shiny: Option<u32>,
     ready: bool,
@@ -1366,8 +1369,13 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             ui.load_table();
         }
         Message::Shiny { id } => ui.shiny = id,
-        Message::Preferences { keys, sharing } => {
+        Message::Preferences {
+            keys,
+            sharing,
+            native_pipe,
+        } => {
             ui.keys = keys;
+            ui.native_pipe = native_pipe;
             ui.sharing = sharing;
             ui.sharing_status();
         }
@@ -1734,6 +1742,43 @@ fn clear_console() {
     });
 }
 
+// The editing command replaces the selection like typing does, so the change takes the
+// normal input path and joins the editor's undo history.
+fn insert_operator(id: &str, pipe: bool) {
+    let editor = area(id);
+    let text = editor.value();
+    let start = editor.selection_start().ok().flatten().unwrap_or_default();
+    let end = editor.selection_end().ok().flatten().unwrap_or_default();
+    let backward = editor.selection_direction().ok().flatten().as_deref() == Some("backward");
+    let cursor = byte_at_utf16(&text, if backward { start } else { end });
+    let operator = if pipe {
+        let from = byte_at_utf16(&text, start);
+        UI.with_borrow(|ui| pipe_operator(&text, from, ui.native_pipe))
+    } else {
+        "<-"
+    };
+    let insertion = operator_insertion(&text[..cursor], start != end, operator);
+    let document: web_sys::HtmlDocument = editor.owner_document().unwrap().unchecked_into();
+    // VS Code webviews run Chromium, which implements insertText for text areas. Report a
+    // refusal instead of dropping the key silently.
+    let inserted = document
+        .exec_command_with_show_ui_and_value("insertText", false, &insertion)
+        .unwrap_or(false);
+    if !inserted {
+        append("error", &format!("Could not insert {operator} here."));
+    }
+}
+
+// RStudio uses Cmd on macOS and Ctrl elsewhere for its Ctrl and Cmd shortcuts.
+fn primary(event: &KeyboardEvent) -> bool {
+    let navigator = web_sys::window().unwrap().navigator();
+    if navigator.platform().is_ok_and(|p| p.starts_with("Mac")) {
+        event.meta_key() && !event.ctrl_key()
+    } else {
+        event.ctrl_key() && !event.meta_key()
+    }
+}
+
 fn keyboard(event: KeyboardEvent) {
     if event.is_composing() {
         return;
@@ -1809,6 +1854,17 @@ fn keyboard(event: KeyboardEvent) {
             if !next.hidden() {
                 show_and_focus(next.id().trim_start_matches("tab-"));
             }
+        }
+        // Option+- types an en dash on macOS layouts.
+        ("script" | "input", "-" | "–")
+            if profile && event.alt_key() && !ctrl && !event.shift_key() =>
+        {
+            insert_operator(&id, false)
+        }
+        ("script" | "input", "m" | "M")
+            if profile && primary(&event) && event.shift_key() && !event.alt_key() =>
+        {
+            insert_operator(&id, true)
         }
         ("script", "Enter") if profile && (ctrl || event.alt_key()) => {
             show("console");

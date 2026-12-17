@@ -101,6 +101,11 @@
           "default": true,
           "description": "Use RStudio keyboard shortcuts in the R4VS workbench."
         },
+        "r4vs.nativePipe": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Insert Pipe Operator (Ctrl+Shift+M, Cmd+Shift+M on macOS) types R's native `|>` instead of magrittr's `%>%`. Inside a ggplot2 chain it types `+`."
+        },
         "r4vs.sharedSurfaces": {
           "type": "array",
           "scope": "application",

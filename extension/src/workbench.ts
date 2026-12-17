@@ -1,7 +1,6 @@
 import * as vscode from 'vscode';
 import type { Reply } from './reply';
 import { EmbeddedTerminal } from './terminal';
-import { basename } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
 type Binding = { name: string; kind: string; rows?: number; cols?: number; preview?: string; sample?: string; length?: number };
@@ -472,8 +471,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     web.options = { enableScripts: true, localResourceRoots: ['out', 'resources', 'node_modules/@xterm'].map(dir => vscode.Uri.joinPath(this.root, dir)) };
     const send = (message: object) => void web.postMessage(message);
     const terminal = new EmbeddedTerminal(web, this.root, root);
-    const sync = () => send({type: 'document', text: doc.getText(), version: doc.version, crlf: doc.eol === vscode.EndOfLine.CRLF,
-      name: basename(doc.fileName)});
+    const sync = () => send({type: 'document', text: doc.getText(), version: doc.version, crlf: doc.eol === vscode.EndOfLine.CRLF});
     const preferences = () => {
       const settings = vscode.workspace.getConfiguration('r4vs');
       send({type:'preferences', keys:settings.get('rstudioKeys'), nativePipe:settings.get('nativePipe'),

@@ -264,7 +264,6 @@ enum Message {
     Document {
         text: String,
         version: u32,
-        name: String,
         crlf: bool,
     },
     Ack {
@@ -1388,7 +1387,6 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
         Message::Document {
             text,
             version,
-            name,
             crlf,
         } => {
             if ui.pending.is_some()
@@ -1404,7 +1402,6 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             ui.crlf = crlf;
             ui.pending = None;
             ui.synced = text;
-            el("filename").set_inner_text(&name);
             let script = area("script");
             let pos = script.selection_start().unwrap().unwrap_or_default();
             script.set_value(&ui.synced);

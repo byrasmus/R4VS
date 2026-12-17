@@ -240,7 +240,7 @@ test('Source publishes only the UTF-16 range used by Run Selection', async ({pag
   const prefix = '# før 🌊\n';
   const code = 'x <- "Æø🧪"\nprint(x)';
   const text = (prefix + code + '\nstop()').replaceAll('\n', '\r\n');
-  await page.evaluate(text => window.postMessage({type:'document', name:'selection.R', text,
+  await page.evaluate(text => window.postMessage({type:'document', text,
     crlf:true, version:9}, location.origin), text);
   const script = page.locator('#script');
   await expect(script).toHaveValue(text.replaceAll('\r\n', '\n'));

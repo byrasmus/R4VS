@@ -73,8 +73,7 @@ header { color:var(--dim); gap:6px; padding:0 6px 0 10px }
 .toolbar { height:27px; gap:5px; padding:0 7px 0 10px; color:var(--dim); border-bottom:1px solid var(--line) }
 strong { font-weight:600; overflow:hidden; text-overflow:ellipsis }
 svg { flex:none; width:14px; height:14px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round }
-.toolbar > svg, .file-icon { color:var(--blue) }
-.file-icon { font:bold italic 16px system-ui }
+.toolbar > svg { color:var(--blue) }
 .space { flex:1 }
 button {
   background:transparent; color:var(--dim); cursor:pointer; padding:0 5px;
@@ -95,7 +94,6 @@ button:disabled { opacity:.4; cursor:default }
 pre,textarea,#log { font:var(--code); tab-size:2; font-variant-ligatures:none; letter-spacing:0; margin:0 }
 textarea { color:var(--fg); background:transparent; resize:none; border:0; padding:0; outline:none }
 #editor { position:relative; flex:1; min-height:0; overflow:hidden }
-#filename { overflow:hidden; text-overflow:ellipsis }
 #data { container-type:size; overflow:auto; font-size:11px; font-variant-numeric:tabular-nums }
 #data .toolbar { padding:0 10px; gap:6px; overflow-x:auto; scrollbar-width:thin }
 #data .toolbar > button, .modes, #column-tools, #pager > :not(.space) { flex:none }

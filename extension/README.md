@@ -22,24 +22,24 @@ For this preview, use synthetic data. R runs with your account’s permissions.
 | Revisit a command | Open **History** with **Ctrl+4**. **Ctrl+L** clears the Console display and keeps History |
 | Switch to a shell | Choose **Terminal** beside **Console**. **Ctrl+2** returns to the R prompt |
 
-## Bring your RStudio shortcuts
+## RStudio shortcuts
 
-Open an R4VS editor, run **R4VS: Import RStudio Shortcuts** from the Command Palette and pick `rstudio_bindings.json`. Look under `%APPDATA%\RStudio\keybindings` on Windows or `~/.config/rstudio/keybindings` on macOS and Linux. [RStudio saves your customizations](https://docs.posit.co/ide/user/ide/guide/productivity/custom-shortcuts.html). You can use the built-in defaults without a file.
+Shortcuts come with R4VS and work immediately in the workbench. Use **Ctrl+Enter** to run a line, **Ctrl+2** for Console and **Ctrl+1** to return to Source. On macOS, Run uses **Cmd+Return** and pane focus keeps **Ctrl**.
 
-Review the changes and skipped commands before you choose **Import**. This replaces the previous import in the extension profile. **R4VS: Reset RStudio Shortcuts** restores defaults. Turn off `r4vs.rstudioKeys` to disable the profile. VS Code's global keybindings and your RStudio file stay unchanged.
-
-For example, this Windows/Linux file adds Ctrl+R for Run and clears the Console with F8.
+To customize, run **R4VS: Open RStudio Shortcuts (JSON)** from the Command Palette. Edit `r4vs.rstudioBindings` in VS Code’s application `settings.json` and save. These overrides apply across projects and profiles. Keep your other settings. This Windows/Linux example adds Ctrl+R for Run and clears the Console with F8.
 
 ```json
 {
-  "executeCode": "Ctrl+Enter|Ctrl+R",
-  "consoleClear": "F8"
+  "r4vs.rstudioBindings": {
+    "executeCode": "Ctrl+Enter|Ctrl+R",
+    "consoleClear": "F8"
+  }
 }
 ```
 
-An empty string unbinds a command. The preview distinguishes unknown IDs from recognized commands awaiting implementation. Conflicts and unsupported combinations on mapped commands stop the import. Use one chord per alternative. Ctrl+Alt with printable keys is reserved for AltGr on Windows and Linux. Multi-step sequences, editor bindings and Addins remain open.
+An empty string unbinds a command. Remove a property to restore its default or set `r4vs.rstudioBindings` to `{}` to reset all overrides. Turn off `r4vs.rstudioKeys` to disable the profile. A conflicting or unsupported binding keeps the last valid map in an open workbench. A new workbench starts with built-in defaults. Use one chord per alternative. Ctrl+Alt with printable keys is reserved for AltGr on Windows and Linux. Multi-step sequences, editor bindings and Addins remain open.
 
-| Action | RStudio IDs accepted in the JSON file |
+| Action | RStudio IDs for settings.json |
 | --- | --- |
 | Run with or without moving the caret | `executeCode`, `executeCodeWithoutMovingCursor` |
 | Edit code | `insertAssignmentOperator`, `insertPipeOperator`, `commentUncomment` |

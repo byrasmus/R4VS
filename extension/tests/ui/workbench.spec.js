@@ -29,7 +29,6 @@ test.beforeEach(async ({page}) => {
     window.acquireVsCodeApi = () => ({
       postMessage(message) {
         if (message.type === 'ready') {
-          window.postMessage({type:'shortcuts', bindings:[]}, location.origin);
           window.postMessage({type:'preferences', keys:true, sharing:false, nativePipe:true}, location.origin);
           window.postMessage({type:'state', phase:'ready', session:'fixture', label:'R'}, location.origin);
         } else if (message.type === 'explorer') {
@@ -72,16 +71,16 @@ test('Explorer shortcut preserves the output selection and Console draft', async
   await expect(input).toHaveValue('sum(x,');
 });
 
-test('Review is inert, import replaces keys and reset restores defaults without losing a draft', async ({page}) => {
-  const notify = (bindings, request) => page.evaluate(data =>
-    window.dispatchEvent(new MessageEvent('message', {data})), {type:'shortcuts', bindings, request, preview:!!request});
-  const bindings = [['insertAssignmentOperator','F8|F9'], ['activateConsole',''], ['unknown','F10'],
-    ['sourceActiveDocument','F8']];
+test('JSON settings apply atomically and clearing overrides restores defaults without losing a draft', async ({page}) => {
+  const notify = bindings => page.evaluate(data =>
+    window.dispatchEvent(new MessageEvent('message', {data})), {type:'shortcuts', bindings});
+  const bindings = [['insertAssignmentOperator','F8|F9'], ['activateConsole','']];
   const input = page.locator('#input');
   await input.fill('ø');
-  await notify(bindings, 'preview');
-  expect(await page.evaluate(() => window.shortcuts.accepted)).toEqual(['activateConsole','insertAssignmentOperator']);
-  expect(await page.evaluate(() => window.shortcuts.unmapped)).toEqual(['sourceActiveDocument']);
+  await notify([...bindings, ['sourceActiveDocument','F7']]);
+  expect(await page.evaluate(() => window.shortcuts.error)).toContain('not yet mapped');
+  await notify([...bindings, ['unknown','F10']]);
+  expect(await page.evaluate(() => window.shortcuts.error)).toContain('Unknown RStudio command');
   await input.press('F8');
   await expect(input).toHaveValue('ø');
   await notify(bindings);
@@ -89,7 +88,7 @@ test('Review is inert, import replaces keys and reset restores defaults without 
   await expect(input).toHaveValue('ø');
   await input.press('F9');
   await expect(input).toHaveValue('ø <- ');
-  await notify([['activateSource','Ctrl+2']], 'conflict');
+  await notify([['activateSource','Ctrl+2']]);
   expect(await page.evaluate(() => window.shortcuts.error)).toContain('conflicts');
   await input.pressSequentially('x');
   await input.press('F8');

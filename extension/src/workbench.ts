@@ -12,58 +12,6 @@ type Filter = {
 export type Selection = { sort?: number; down: boolean; search: string; filters: Filter[]; facet?: number };
 type Window = Selection & { row: number; col: number; full?: boolean };
 type SourceRange = {version: number; start: number; end: number};
-type Shortcuts = [string, string][];
-type ShortcutReview = {accepted: string[]; unmapped: string[]};
-
-async function reviewShortcuts(panel: vscode.WebviewPanel, uri: vscode.Uri, token: vscode.CancellationToken) {
-  const bytes = await vscode.workspace.fs.readFile(uri);
-  let data: unknown;
-  try {
-    data = JSON.parse(new TextDecoder('utf-8', {fatal:true}).decode(bytes));
-  } catch {
-    throw new Error('Choose a valid UTF-8 JSON file exported by RStudio.');
-  }
-  if (!data || typeof data !== 'object' || Array.isArray(data) ||
-      Object.entries(data).some(([id, value]) => !/^[a-zA-Z][a-zA-Z0-9_]*$/.test(id) || typeof value !== 'string'))
-    throw new Error('Expected rstudio_bindings.json with command names and shortcut strings.');
-  const bindings: Shortcuts = Object.entries(data);
-  const review = await resolveShortcuts(panel, bindings, true, token);
-  if (!review) return;
-  const accepted = bindings.filter(([id]) => review.accepted.includes(id));
-  const known = new Set([...review.accepted, ...review.unmapped]);
-  const unknown = bindings.filter(([id]) => !known.has(id)).map(([id]) => id);
-  const lines = accepted.map(([id, value]) => id + ' → ' + (value || 'Unbound'));
-  if (review.unmapped.length) lines.push('\nNot yet mapped in R4VS: ' + review.unmapped.join(', '));
-  if (unknown.length) lines.push('\nUnknown RStudio IDs: ' + unknown.join(', '));
-  if (!accepted.length) throw new Error('No supported RStudio commands found.' + lines.join('\n'));
-  return {accepted, detail:lines.join('\n')};
-}
-
-async function resolveShortcuts(panel: vscode.WebviewPanel, bindings: Shortcuts, preview: boolean,
-                                token: vscode.CancellationToken) {
-  if (token.isCancellationRequested) return;
-  const request = randomBytes(16).toString('hex');
-  const review = Promise.withResolvers<ShortcutReview | undefined>();
-  const listener = panel.webview.onDidReceiveMessage(message => {
-    if (message?.type !== 'shortcuts' || message.request !== request) return;
-    if (typeof message.error === 'string') review.reject(new Error(message.error));
-    else if (Array.isArray(message.accepted) && Array.isArray(message.unmapped) &&
-      [...message.accepted, ...message.unmapped].every(id => typeof id === 'string')) review.resolve(message);
-    else review.reject(new Error('Invalid shortcut review.'));
-  });
-  const closed = panel.onDidDispose(() => review.resolve(undefined));
-  const cancel = token.onCancellationRequested(() => review.resolve(undefined));
-  try {
-    void panel.webview.postMessage({type:'shortcuts', bindings, request, preview}).then(sent => {
-      if (!sent) review.reject(new Error('Reopen the R4VS workbench to load shortcuts.'));
-    }, review.reject);
-    return await review.promise;
-  } finally {
-    listener.dispose();
-    closed.dispose();
-    cancel.dispose();
-  }
-}
 
 // Textareas use one UTF-16 unit per newline. VS Code counts both halves of CRLF.
 function sourcePosition(doc: vscode.TextDocument, offset: number) {
@@ -120,6 +68,14 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   private panels = new Map<vscode.WebviewPanel, vscode.TextDocument>();
   private sourceRanges = new Map<vscode.WebviewPanel, SourceRange>();
   private sourceRevision = 0;
+  private shortcutError?: string;
+
+  private reportShortcutError(error: string) {
+    if (error === this.shortcutError) return;
+    this.shortcutError = error;
+    void vscode.window.showErrorMessage('Check r4vs.rstudioBindings. ' + error, 'Open Shortcuts (JSON)')
+      .then(choice => { if (choice) void vscode.commands.executeCommand('r4vs.openShortcuts'); });
+  }
 
   private selectSource(panel: vscode.WebviewPanel, range?: SourceRange) {
     const doc = this.panels.get(panel);
@@ -478,62 +434,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
               private readonly run: (command: string | Query | ConsoleInput, doc: vscode.TextDocument, session: string,
                                      sender?: vscode.WebviewPanel) => Promise<Result>,
               private readonly stopApp: () => Promise<void>,
-              private readonly control: (command: ConsoleResponse) => Promise<void>,
-              private readonly profile: vscode.Memento) {}
-
-  private changingShortcuts = false;
-
-  async changeShortcuts(reset: boolean) {
-    if (this.changingShortcuts) throw new Error('Finish the current shortcut review first.');
-    this.changingShortcuts = true;
-    let saved = false;
-    try {
-      const current = this.profile.get<Shortcuts>('shortcuts', []);
-      let accepted: Shortcuts = [];
-      let detail = 'Remove imported shortcuts and restore the built-in RStudio profile.';
-      const panel = [...this.panels.keys()].find(p => p.active && p.visible);
-      if (!reset) {
-        if (!panel) throw new Error('Open an R4VS workbench before importing shortcuts.');
-        if (!vscode.workspace.getConfiguration('r4vs').get('rstudioKeys'))
-          throw new Error('Enable r4vs.rstudioKeys before importing shortcuts.');
-        const files = await vscode.window.showOpenDialog({
-          title:'Select rstudio_bindings.json', filters:{'RStudio shortcuts':['json']}, canSelectMany:false
-        });
-        const file = files?.[0];
-        if (!file) return 'cancelled';
-        const review = await vscode.window.withProgress({
-          title:'Checking RStudio shortcuts…', location:vscode.ProgressLocation.Notification, cancellable:true
-        }, (_, token) => reviewShortcuts(panel, file, token));
-        if (!review) return 'cancelled';
-        ({accepted, detail} = review);
-      }
-      const action = reset ? 'Reset' : 'Import';
-      if (!await vscode.window.showInformationMessage(
-        reset ? 'Reset RStudio shortcuts?' : 'Replace imported shortcuts in this R4VS profile?',
-        {modal:true, detail}, action)) return 'cancelled';
-      if (!vscode.workspace.isTrusted || (!reset && (!panel?.active || !this.panels.has(panel) ||
-          !vscode.workspace.getConfiguration('r4vs').get('rstudioKeys'))) ||
-          JSON.stringify(current) !== JSON.stringify(this.profile.get('shortcuts', [])))
-        throw new Error('Workbench or profile changed. Review the shortcuts again.');
-      await this.profile.update('shortcuts', reset ? undefined : accepted);
-      saved = true;
-      const applied = await vscode.window.withProgress({
-        title:'Applying RStudio shortcuts…', location:vscode.ProgressLocation.Notification, cancellable:true
-      }, (_, token) => Promise.all([...this.panels.keys()].map(p => resolveShortcuts(p, accepted, false, token))));
-      if (applied.some(review => review?.accepted.length !== accepted.length))
-        throw new Error('Could not verify every workbench.');
-      void vscode.window.showInformationMessage(reset ? 'RStudio defaults restored.' :
-        'Imported shortcuts for ' + accepted.length + ' RStudio commands.');
-      return reset ? 'reset' : 'imported';
-    } catch (error) {
-      // Only local UI may see paths and validation details from the chosen file.
-      void vscode.window.showErrorMessage(saved ? 'Shortcuts saved. Reopen R4VS to verify the changes.'
-        : error instanceof Error ? error.message : 'Could not import RStudio shortcuts.');
-      return saved ? 'saved but unverified' : 'unchanged';
-    } finally {
-      this.changingShortcuts = false;
-    }
-  }
+              private readonly control: (command: ConsoleResponse) => Promise<void>) {}
 
   shinyChanged(id?: number) {
     this.shinyId = id;
@@ -578,6 +479,17 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     web.options = { enableScripts: true, localResourceRoots: ['out', 'resources', 'node_modules/@xterm'].map(dir => vscode.Uri.joinPath(this.root, dir)) };
     const send = (message: object) => void web.postMessage(message);
     const terminal = new EmbeddedTerminal(web, this.root, root);
+    const shortcuts = (opening = false) => {
+      const value = vscode.workspace.getConfiguration('r4vs').get<unknown>('rstudioBindings');
+      if (!value || typeof value !== 'object' || Array.isArray(value) ||
+          Object.values(value).some(keys => typeof keys !== 'string')) {
+        this.reportShortcutError('Use an object with a shortcut string for each command.');
+        return;
+      }
+      this.shortcutError = undefined;
+      const bindings = Object.entries(value);
+      if (!opening || bindings.length) send({type:'shortcuts', bindings});
+    };
     const sync = () => send({type: 'document', text: doc.getText(), version: doc.version, crlf: doc.eol === vscode.EndOfLine.CRLF});
     const preferences = () => {
       const settings = vscode.workspace.getConfiguration('r4vs');
@@ -591,6 +503,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       if (!applying) sync();
     });
     const config = vscode.workspace.onDidChangeConfiguration(event => {
+      if (event.affectsConfiguration('r4vs.rstudioBindings')) shortcuts();
       if (event.affectsConfiguration('r4vs')) preferences();
     });
     const restore = () => {
@@ -647,7 +560,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             terminal.close();
             this.selectSource(panel);
             this.panels.set(panel, doc);
-            send({type:'shortcuts', bindings:this.profile.get('shortcuts', [])});
+            shortcuts(true);
             preferences();
             if (!viewer) sync();
             // Start R with the first workbench only. A stopped or crashed session never restarts by itself.
@@ -660,8 +573,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             break;
           }
           case 'shortcuts':
-            if (!message.request && typeof message.error === 'string')
-              void vscode.window.showErrorMessage(message.error + ' Use R4VS: Reset RStudio Shortcuts.');
+            if (typeof message.error === 'string') this.reportShortcutError(message.error);
             break;
           case 'start': await this.start(doc); break;
           case 'stopshiny':

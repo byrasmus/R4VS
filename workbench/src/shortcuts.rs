@@ -57,7 +57,7 @@ fn parse(text: &str, mac: bool) -> Option<Chord> {
         }
         modifiers |= bit;
     }
-    // Keep AltGr, plain typing, Save and core editing gestures out of imports.
+    // Keep AltGr, plain typing, Save and core editing gestures out of overrides.
     let function = key
         .strip_prefix('f')
         .is_some_and(|n| !n.starts_with('0') && matches!(n.parse::<u8>(), Ok(1..=24)));
@@ -82,32 +82,21 @@ struct Binding {
     chord: Chord,
 }
 
-#[derive(Default)]
 pub(super) struct Keymap(Vec<Binding>);
 
-#[derive(Default)]
-pub(super) struct Review {
-    pub accepted: Vec<&'static str>,
-    pub unmapped: Vec<&'static str>,
-}
-
 impl Keymap {
-    pub(super) fn resolve(
-        overrides: &[(String, String)],
-        mac: bool,
-    ) -> Result<(Self, Review), String> {
+    pub(super) fn resolve(overrides: &[(String, String)], mac: bool) -> Result<Self, String> {
         let mut bindings: Vec<Binding> = Vec::new();
-        let mut report = Review::default();
         let mut console_guard = None;
-        let custom: std::collections::BTreeMap<_, _> = overrides
+        let mut custom: std::collections::BTreeMap<_, _> = overrides
             .iter()
             .map(|(id, keys)| (id.as_str(), keys.as_str()))
             .collect();
         for (id, windows, macos) in catalog() {
-            let keys = custom.get(id);
+            let keys = custom.remove(id);
             let Some(&(_, action)) = COMMANDS.iter().find(|(name, _)| *name == id) else {
                 if keys.is_some() {
-                    report.unmapped.push(id);
+                    return Err(format!("RStudio command {id} is not yet mapped in R4VS."));
                 }
                 continue;
             };
@@ -120,8 +109,7 @@ impl Keymap {
                 });
             }
             let keys = match keys {
-                Some(&keys) => {
-                    report.accepted.push(id);
+                Some(keys) => {
                     if keys.is_empty() {
                         continue;
                     }
@@ -146,9 +134,12 @@ impl Keymap {
                 bindings.push(Binding { id, action, chord });
             }
         }
+        if let Some((id, _)) = custom.first_key_value() {
+            return Err(format!("Unknown RStudio command {id}."));
+        }
         // Only guard the platform default. An explicit Console action takes precedence.
         bindings.extend(console_guard);
-        Ok((Self(bindings), report))
+        Ok(Self(bindings))
     }
 
     pub(super) fn lookup(&self, surface: Surface, key: &str, modifiers: u8) -> Option<Operation> {
@@ -170,7 +161,7 @@ mod tests {
     #[test]
     fn plot_alternatives_and_platform_only_keys_stay_out_of_the_shell() {
         for (mac, primary) in [(true, META), (false, CTRL)] {
-            let (keys, _) = Keymap::resolve(&[], mac).unwrap();
+            let keys = Keymap::resolve(&[], mac).unwrap();
             for (page, function, button) in [("PageUp", "F11", "prev"), ("PageDown", "F12", "next")]
             {
                 let plot = Some(Operation::Button("plots", button));
@@ -194,7 +185,7 @@ mod tests {
             ("commentUncomment".into(), "F8".into()),
             ("consoleClear".into(), "F8".into()),
         ];
-        let (map, _) = Keymap::resolve(&overrides, false).unwrap();
+        let map = Keymap::resolve(&overrides, false).unwrap();
         assert_eq!(
             map.lookup(Surface::Source, "F8", 0),
             Some(Operation::CommentLines)
@@ -205,7 +196,7 @@ mod tests {
         );
     }
     #[test]
-    fn import_replaces_defaults_and_checks_the_final_map() {
+    fn settings_replace_defaults_and_check_the_final_map() {
         use Operation::*;
         use Surface::*;
         let overrides = [
@@ -213,10 +204,8 @@ mod tests {
             ("executeCodeWithoutMovingCursor".into(), "Ctrl+Enter".into()),
             ("consoleClear".into(), "Ctrl+R".into()),
             ("activateFiles".into(), String::new()),
-            ("unavailable".into(), "Ctrl+R".into()),
         ];
-        let (map, ids) = Keymap::resolve(&overrides, false).unwrap();
-        assert_eq!(ids.accepted.len(), 4);
+        let map = Keymap::resolve(&overrides, false).unwrap();
         assert_eq!(map.lookup(Source, "r", CTRL), Some(Run { advance: true }));
         assert_eq!(map.lookup(Source, "F8", 0), Some(Run { advance: true }));
         assert_eq!(
@@ -245,7 +234,7 @@ mod tests {
                 "{invalid}"
             );
         }
-        let (mac, _) =
+        let mac =
             Keymap::resolve(&[("executeCode".into(), "Cmd+R|Option+F8".into())], true).unwrap();
         assert_eq!(mac.lookup(Source, "r", META), Some(Run { advance: true }));
         assert_eq!(mac.lookup(Source, "F8", ALT), Some(Run { advance: true }));
@@ -257,7 +246,6 @@ mod tests {
         let shortcut = |surface, key: &str, mods, mac| {
             Keymap::resolve(&[], mac)
                 .unwrap()
-                .0
                 .lookup(surface, key, mods)
         };
         let (win, mac) = (false, true);

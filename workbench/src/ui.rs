@@ -1,5 +1,5 @@
 use super::commands::Operation;
-use super::shortcuts::{ALT, CTRL, Keymap, META, Review, SHIFT, Surface};
+use super::shortcuts::{ALT, CTRL, Keymap, META, SHIFT, Surface};
 use super::{
     HISTORY_LIMIT, byte_at_utf16, change, escape, execution, help, highlight, history_cursor,
     next_window, operator_insertion, pipe_operator, split_topic, toggle_comment, topic_at,
@@ -25,10 +25,7 @@ extern "C" {
 enum Action<'a> {
     Start,
     Shortcuts {
-        request: Option<&'a str>,
-        accepted: Vec<&'static str>,
-        unmapped: Vec<&'static str>,
-        error: Option<String>,
+        error: String,
     },
     StopShiny {
         session: &'a str,
@@ -259,9 +256,6 @@ impl Command {
 enum Message {
     Refresh,
     Shortcuts {
-        request: Option<String>,
-        #[serde(default)]
-        preview: bool,
         bindings: Vec<(String, String)>,
     },
     Shiny {
@@ -372,7 +366,7 @@ struct Ui {
     save: bool,
     crlf: bool,
     keys: bool,
-    shortcuts: Keymap,
+    shortcuts: Option<Keymap>,
     native_pipe: bool,
     session: String,
     shiny: Option<u32>,
@@ -1370,41 +1364,10 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             ui.load_table();
         }
         Message::Shiny { id } => ui.shiny = id,
-        Message::Shortcuts {
-            request,
-            bindings,
-            preview,
-        } => {
-            let mac = web_sys::window()
-                .unwrap()
-                .navigator()
-                .platform()
-                .is_ok_and(|p| p.starts_with("Mac"));
-            let (review, error) = match Keymap::resolve(&bindings, mac) {
-                Ok((map, review)) => {
-                    if !preview {
-                        ui.shortcuts = map;
-                    }
-                    (review, None)
-                }
-                Err(error) => {
-                    if request.is_none()
-                        && let Ok((defaults, _)) = Keymap::resolve(&[], mac)
-                    {
-                        ui.shortcuts = defaults;
-                    }
-                    (Review::default(), Some(error))
-                }
-            };
-            if request.is_some() || error.is_some() {
-                send(Action::Shortcuts {
-                    request: request.as_deref(),
-                    accepted: review.accepted,
-                    unmapped: review.unmapped,
-                    error,
-                });
-            }
-        }
+        Message::Shortcuts { bindings } => match Keymap::resolve(&bindings, mac_client()) {
+            Ok(map) => ui.shortcuts = Some(map),
+            Err(error) => send(Action::Shortcuts { error }),
+        },
         Message::Preferences {
             keys,
             sharing,
@@ -1924,7 +1887,7 @@ fn keyboard(event: KeyboardEvent) {
         if !profile || event.get_modifier_state("AltGraph") {
             return None;
         }
-        ui.shortcuts.lookup(surface, &key, modifiers)
+        ui.shortcuts.as_ref()?.lookup(surface, &key, modifiers)
     });
     if let Some(command) = command {
         dispatch(command, &id);
@@ -2103,8 +2066,20 @@ fn adjust(prop: &str, value: i32) {
     el("desk").style().set_property(prop, &size).unwrap();
 }
 
+fn mac_client() -> bool {
+    web_sys::window()
+        .unwrap()
+        .navigator()
+        .platform()
+        .is_ok_and(|p| p.starts_with("Mac"))
+}
+
 #[wasm_bindgen(start)]
 pub fn mount() {
+    match Keymap::resolve(&[], mac_client()) {
+        Ok(map) => UI.with_borrow_mut(|ui| ui.shortcuts = Some(map)),
+        Err(error) => send(Action::Shortcuts { error }),
+    }
     let document = web_sys::window().unwrap().document().unwrap();
     document
         .body()

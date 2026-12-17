@@ -14,6 +14,8 @@ Run R code, explore a data frame and refine a plot in **one live R session** ins
 
 ## Try an analysis
 
+RStudio shortcuts are built in and enabled by default. To change one, use [R4VS: Open RStudio Shortcuts (JSON)](extension/README.md#rstudio-shortcuts) in the Command Palette.
+
 Paste this into an R script, select the lines and press **Ctrl+Enter** (**Cmd+Return** on macOS).
 
 ```r

@@ -94,7 +94,7 @@ export function activate(context: vscode.ExtensionContext) {
       throw new Error('R execution has ended.');
     const reply = await dispatch(command, 'user', 'respond');
     if (!reply.accepted) throw new Error(reply.rejected ?? 'R input was refused.');
-  }, context.globalState);
+  });
   context.subscriptions.push(vscode.window.registerCustomEditorProvider('r4vs.workbench', ui, {
     webviewOptions: {retainContextWhenHidden: true}, supportsMultipleEditorsPerDocument: false
   }));
@@ -400,8 +400,11 @@ export function activate(context: vscode.ExtensionContext) {
         invalidateApprovals();
     }),
     vscode.commands.registerCommand('r4vs.setupLayout', setupLayout),
-    vscode.commands.registerCommand('r4vs.importShortcuts', () => ui.changeShortcuts(false)),
-    vscode.commands.registerCommand('r4vs.resetShortcuts', () => ui.changeShortcuts(true)),
+    vscode.commands.registerCommand('r4vs.openShortcuts', async () => {
+      await vscode.commands.executeCommand('workbench.action.openApplicationSettingsJson', {
+        revealSetting: {key:'r4vs.rstudioBindings', edit:true}
+      });
+    }),
     vscode.commands.registerCommand('r4vs.runApp', (uri?: vscode.Uri) => runApp(() => {
       if (uri && uri.toString() !== activeFile()?.toString()) throw new Error('Select the intended app.R first.');
     })),

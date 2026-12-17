@@ -51,13 +51,8 @@
         "category": "R4VS"
       },
       {
-        "command": "r4vs.importShortcuts",
-        "title": "Import RStudio Shortcuts",
-        "category": "R4VS"
-      },
-      {
-        "command": "r4vs.resetShortcuts",
-        "title": "Reset RStudio Shortcuts",
+        "command": "r4vs.openShortcuts",
+        "title": "Open RStudio Shortcuts (JSON)",
         "category": "R4VS"
       },
       {
@@ -109,7 +104,14 @@
         "r4vs.rstudioKeys": {
           "type": "boolean",
           "default": true,
-          "description": "Use RStudio keyboard shortcuts in the R4VS workbench."
+          "description": "Use the built-in RStudio keyboard shortcuts in the R4VS workbench."
+        },
+        "r4vs.rstudioBindings": {
+          "type": "object",
+          "scope": "application",
+          "default": {},
+          "additionalProperties": { "type": "string" },
+          "markdownDescription": "Override built-in RStudio shortcuts by command ID. For example, `\"executeCode\": \"F8|Ctrl+Enter\"`. An empty string unbinds a command. Remove a property to restore its default."
         },
         "r4vs.nativePipe": {
           "type": "boolean",

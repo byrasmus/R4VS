@@ -1,0 +1,480 @@
+use super::*;
+use crate::source::{Card, Function};
+
+#[derive(Default)]
+pub(super) struct Hints {
+    card: Option<Card>,
+    selected: Option<usize>,
+    cursor: Option<(u32, u32)>,
+    hover: Option<usize>,
+    composing: bool,
+    viewport: Viewport,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Viewport {
+    height: i32,
+    line: i32,
+    top: i32,
+    left: i32,
+    origin: i32,
+}
+
+impl Hints {
+    pub(super) fn dismiss(&mut self) {
+        self.card = None;
+        self.selected = None;
+        self.hover = None;
+        el("hints").set_hidden(true);
+        el("script")
+            .remove_attribute("aria-activedescendant")
+            .unwrap();
+    }
+}
+
+fn line_height() -> i32 {
+    web_sys::window()
+        .unwrap()
+        .get_computed_style(&el("script"))
+        .ok()
+        .flatten()
+        .and_then(|css| css.get_property_value("line-height").ok())
+        .and_then(|s| s.trim_end_matches("px").parse().ok())
+        .unwrap_or(1)
+        .max(1)
+}
+
+pub(super) fn selection() -> (u32, u32) {
+    let script = area("script");
+    (
+        script.selection_start().ok().flatten().unwrap_or_default(),
+        script.selection_end().ok().flatten().unwrap_or_default(),
+    )
+}
+
+impl Ui {
+    pub(super) fn live_functions(&mut self) {
+        self.source.live = self
+            .objects
+            .iter()
+            .filter(|b| b.kind == "closure" && crate::source::identifier(&b.name))
+            .filter_map(|b| {
+                let args = b.preview.as_ref()?.strip_prefix('(')?.strip_suffix(')')?;
+                if args.contains('`') {
+                    return None;
+                }
+                Some(Function {
+                    name: b.name.clone(),
+                    origin: "Environment".into(),
+                    summary: "Function in the current R session".into(),
+                    args: args
+                        .split(", ")
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                    example: String::new(),
+                    ..Function::default()
+                })
+            })
+            .collect();
+        self.hints.dismiss();
+        self.draw_source();
+        self.feedback(false, selection());
+    }
+
+    // Read layout only when the viewport moves. Measuring during input forces
+    // Chromium to lay out the entire textarea before it can draw the changes.
+    pub(super) fn source_viewport(&mut self) {
+        let script = el("script");
+        self.hints.viewport = Viewport {
+            height: script.client_height(),
+            line: line_height(),
+            top: script.scroll_top().max(0),
+            left: script.scroll_left(),
+            origin: script.offset_left() + 2,
+        };
+        self.draw_source();
+    }
+
+    pub(super) fn reposition_source(&mut self) {
+        self.source_viewport();
+        if self.hints.card.is_some() && self.hints.hover.is_none() {
+            self.show_card(self.source.byte(selection().0), false);
+        } else {
+            self.hints.dismiss();
+        }
+    }
+
+    pub(super) fn draw_source(&self) {
+        let Viewport {
+            height,
+            line: h,
+            top,
+            left,
+            ..
+        } = self.hints.viewport;
+        if height == 0 {
+            return;
+        }
+        let first = (top / h).saturating_sub(1).max(0);
+        let last = (top + height) / h + 2;
+        let (html, numbers) = self.source.paint(first as usize..last as usize);
+        let y = first * h - top;
+        let paint = el("paint");
+        // The text moves horizontally, the adjacent line numbers stay fixed.
+        paint
+            .style()
+            .set_property("clip-path", &format!("inset(0 0 0 {left}px)"))
+            .unwrap();
+        paint
+            .style()
+            .set_property("transform", &format!("translate({}px,{y}px)", -left))
+            .unwrap();
+        paint.set_inner_html(&html);
+        let gutter = el("gutter");
+        gutter
+            .style()
+            .set_property("transform", &format!("translateY({y}px)"))
+            .unwrap();
+        gutter.set_text_content(Some(&numbers));
+    }
+
+    // Only the acknowledged document can supply host diagnostics or a tool target.
+    pub(super) fn feedback(&self, changed: bool, (start, end): (u32, u32)) {
+        if self.pending.is_some() || !el("conflict").hidden() || self.hints.composing {
+            return;
+        }
+        let caret = (start == end).then_some(start as usize);
+        let card = caret.and_then(|_| self.source.inspect(self.source.byte(start), false));
+        send(Action::Feedback {
+            version: self.version,
+            snapshot: self.snapshot,
+            caret,
+            evidence: card.as_ref().map(Card::evidence),
+            environment: card.is_some_and(|c| c.environment),
+            errors: changed.then(|| {
+                self.source
+                    .issues
+                    .iter()
+                    .map(|e| {
+                        (
+                            e.offset,
+                            e.message(),
+                            e.expected.map(|c| c.to_string()).unwrap_or_default(),
+                        )
+                    })
+                    .collect()
+            }),
+        });
+    }
+
+    fn show_card(&mut self, byte: usize, hover: bool) {
+        self.hints.dismiss();
+        if self.hints.composing || !el("conflict").hidden() {
+            return;
+        }
+        let Some(card) = self.source.inspect(byte, hover) else {
+            return;
+        };
+        let view = self.hints.viewport;
+        let h = view.line;
+        let row = self.source.row(byte);
+        let top = 6 + row as i32 * h - view.top;
+        if top + h < 0 || top > view.height {
+            // An input can scroll the caret into view after the input event.
+            self.hints.card = Some(card);
+            return;
+        }
+        let panel = el("hints");
+        let x = view.origin - view.left;
+        let mut html = String::from("<div><div class='hint-head'>");
+        let style = if card.warning { "warning" } else { "" };
+        write!(
+            html,
+            "<strong class='{style}'>{}</strong>",
+            escape(&card.title)
+        )
+        .unwrap();
+        if let Some(version) = card.reference {
+            write!(html, "<span class='subtle'>R {}</span>", escape(version)).unwrap();
+        }
+        if card.topic.is_some() {
+            html.push_str("<button id='open-topic'>Open Help ↗</button>");
+        }
+        html.push_str("</div>");
+        if !card.choices.is_empty() {
+            html.push_str("<div class='choices'>");
+            for (i, (value, label)) in card.choices.iter().enumerate() {
+                write!(html,"<button id='choice-{i}' data-choice='{i}'><code>{}</code><span>{}</span></button>",escape(value),escape(label)).unwrap();
+            }
+            html.push_str("</div>");
+        }
+        html.push_str("<div class='summary'>");
+        if !card.signature.is_empty() {
+            let long = card
+                .signature
+                .iter()
+                .map(|arg| arg.len() + 2)
+                .sum::<usize>()
+                > 54;
+            if long {
+                html.push_str("<details><summary>");
+                let arg = card.signature.iter().find(|arg| card.is_active(arg));
+                if let Some(arg) = arg {
+                    write!(html, "<code><mark>{}</mark></code>", escape(arg)).unwrap();
+                }
+                html.push_str("<span>Full signature</span></summary>");
+            }
+            html.push_str("<code class='signature'>(");
+            for (i, arg) in card.signature.iter().enumerate() {
+                if i > 0 {
+                    html.push_str(", ");
+                }
+                if card.is_active(arg) {
+                    write!(html, "<b>{}</b>", escape(arg)).unwrap();
+                } else {
+                    html.push_str(&escape(arg));
+                }
+            }
+            html.push_str(")</code>");
+            if long {
+                html.push_str("</details>");
+            }
+        }
+        write!(
+            html,
+            "<div id='hint-description' role='status'>{}</div>",
+            escape(&card.detail)
+        )
+        .unwrap();
+        if !card.example.is_empty() {
+            write!(
+                html,
+                "<div class='example'><span>Example</span><code>{}</code></div>",
+                escape(&card.example)
+            )
+            .unwrap();
+        }
+        html.push_str("</div></div>");
+        let below = view.height - top - h;
+        let above = top;
+        let css = panel.style();
+        css.set_property(
+            "max-height",
+            &format!("{}px", (above.max(below) - 6).max(0)),
+        )
+        .unwrap();
+        let (edge, other, y) = if below >= above {
+            ("top", "bottom", top + h + 3)
+        } else {
+            ("bottom", "top", view.height - top + 3)
+        };
+        css.remove_property(other).unwrap();
+        css.set_property(edge, &format!("{y}px")).unwrap();
+        // Let layout anchor the card to the measured text, without a second layout read.
+        let prefix = self.source.text[..byte]
+            .rsplit('\n')
+            .next()
+            .unwrap_or_default();
+        let measure = el("measure");
+        measure.set_text_content(Some(prefix));
+        measure
+            .style()
+            .set_property("left", &format!("{x}px"))
+            .unwrap();
+        panel.set_inner_html(&html);
+        panel.set_hidden(false);
+        self.hints.hover = hover.then_some(byte);
+        self.hints.card = Some(card);
+    }
+}
+
+fn accept(index: usize) {
+    let edit = UI.with_borrow_mut(|ui| {
+        let card = ui.hints.card.as_ref()?;
+        let (insert, _) = card.choices.get(index)?;
+        let range = card.replace.clone();
+        let edit = (
+            ui.source.offset(range.start) as u32,
+            ui.source.offset(range.end) as u32,
+            insert.clone(),
+        );
+        ui.hints.dismiss();
+        Some(edit)
+    });
+    let Some((from, to, text)) = edit else { return };
+    let script = area("script");
+    focus("script");
+    script.set_selection_range(from, to).unwrap();
+    if text.is_empty() {
+        let doc: web_sys::HtmlDocument = script.owner_document().unwrap().unchecked_into();
+        if !doc.exec_command("delete").unwrap_or(false) {
+            append("error", "Could not remove the delimiter.");
+        }
+    } else {
+        type_text(&script, &text, "apply this suggestion");
+    }
+}
+
+pub(super) fn key(key: &str, profile: bool) -> bool {
+    if el("hints").hidden() {
+        return false;
+    }
+    if key == "Escape" {
+        UI.with_borrow_mut(|ui| ui.hints.dismiss());
+        focus("script");
+        return true;
+    }
+    if !profile {
+        return false;
+    }
+    let selected = UI.with_borrow(|ui| ui.hints.selected);
+    if let Some(i) = selected
+        && matches!(key, "Enter" | "Tab")
+    {
+        accept(i);
+        return true;
+    }
+    if !matches!(key, "ArrowUp" | "ArrowDown") {
+        return false;
+    }
+    UI.with_borrow_mut(|ui| {
+        let Some(card) = &ui.hints.card else {
+            return false;
+        };
+        let n = card.choices.len();
+        if n == 0 || ui.hints.hover.is_some() {
+            return false;
+        }
+        if let Some(i) = selected {
+            el(&format!("choice-{i}"))
+                .remove_attribute("aria-current")
+                .unwrap();
+        }
+        let i = if key == "ArrowDown" {
+            selected.map_or(0, |i| (i + 1) % n)
+        } else {
+            (selected.unwrap_or(0) + n - 1) % n
+        };
+        ui.hints.selected = Some(i);
+        let id = format!("choice-{i}");
+        let choice = el(&id);
+        choice.set_attribute("aria-current", "true").unwrap();
+        el("script")
+            .set_attribute("aria-activedescendant", &id)
+            .unwrap();
+        choice.scroll_into_view_with_bool(false);
+        true
+    })
+}
+
+pub(super) fn mount() {
+    let script = el("script");
+    listen(&script, "selectionchange", |_: web_sys::Event| {
+        UI.with_borrow_mut(|ui| {
+            let (start, end) = selection();
+            ui.publish_selection((start, end));
+            if ui.hints.cursor == Some((start, end)) {
+                return;
+            }
+            ui.hints.cursor = Some((start, end));
+            ui.hints.dismiss();
+            if start == end && el("script").matches(":focus").unwrap_or(false) {
+                ui.show_card(ui.source.byte(start), false);
+            }
+            ui.feedback(false, (start, end));
+        });
+    });
+    listen(&script, "input", |event: web_sys::InputEvent| {
+        UI.with_borrow_mut(|ui| {
+            ui.hints.composing = event.is_composing();
+            el("editor")
+                .class_list()
+                .toggle_with_force("composing", ui.hints.composing)
+                .unwrap();
+            ui.source.update(area("script").value());
+            ui.draw_source();
+            let cursor = selection();
+            ui.hints.cursor = Some(cursor);
+            ui.show_card(ui.source.byte(cursor.0), false);
+            ui.sync_edit();
+        })
+    });
+    listen(&script, "compositionend", |_: web_sys::Event| {
+        UI.with_borrow_mut(|ui| {
+            ui.hints.composing = false;
+            el("editor").class_list().remove_1("composing").unwrap();
+            let cursor = selection();
+            ui.show_card(ui.source.byte(cursor.0), false);
+            ui.feedback(true, cursor);
+        })
+    });
+    listen(&script, "scroll", |_: web_sys::Event| {
+        UI.with_borrow_mut(Ui::reposition_source);
+    });
+    listen(&script, "mousemove", |event: MouseEvent| {
+        if event.buttons() != 0 {
+            return;
+        }
+        let paint = el("paint");
+        let script = el("script");
+        script
+            .style()
+            .set_property("pointer-events", "none")
+            .unwrap();
+        paint
+            .style()
+            .set_property("pointer-events", "auto")
+            .unwrap();
+        let target = paint
+            .owner_document()
+            .unwrap()
+            .element_from_point(event.client_x() as f32, event.client_y() as f32);
+        paint.style().remove_property("pointer-events").unwrap();
+        script.style().remove_property("pointer-events").unwrap();
+        let byte = target
+            .and_then(|e| e.get_attribute("data-byte"))
+            .and_then(|s| s.parse().ok());
+        UI.with_borrow_mut(|ui| {
+            if byte == ui.hints.hover {
+                return;
+            }
+            if let Some(b) = byte {
+                ui.show_card(b, true);
+            } else if ui.hints.hover.is_some() {
+                let panel = el("hints").get_bounding_client_rect();
+                let y = event.client_y() as f64;
+                let gap = (line_height() + 6) as f64;
+                if y < panel.top() - gap || y > panel.bottom() + gap {
+                    ui.hints.dismiss();
+                }
+            }
+        });
+    });
+    listen(&el("hints"), "mousedown", |e: MouseEvent| {
+        let target = e.target().unwrap().unchecked_into::<HtmlElement>();
+        if target.closest("button,summary").ok().flatten().is_some() {
+            e.prevent_default();
+        }
+    });
+    listen(&el("hints"), "click", |e: MouseEvent| {
+        if let Some(i) = row_index(&e, "data-choice") {
+            accept(i);
+        } else if e.target().unwrap().unchecked_into::<HtmlElement>().id() == "open-topic" {
+            let topic = UI.with_borrow_mut(|ui| {
+                let topic = ui.hints.card.as_mut()?.topic.take();
+                ui.hints.dismiss();
+                topic
+            });
+            if let Some(topic) = topic {
+                ask_help(&topic);
+            }
+        }
+    });
+    listen(&el("desk"), "mousedown", |e: MouseEvent| {
+        let target = e.target().unwrap().unchecked_into::<HtmlElement>();
+        if target.closest("#hints").ok().flatten().is_none() {
+            UI.with_borrow_mut(|ui| ui.hints.dismiss());
+        }
+    });
+}

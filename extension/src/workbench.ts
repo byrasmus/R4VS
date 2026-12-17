@@ -26,6 +26,13 @@ type Filter = {
 export type Selection = {sort?: number; down: boolean; search: string; filters: Filter[]; facet?: number};
 type Window = Selection & {row: number; col: number; full?: boolean};
 type SourceRange = {version: number; start: number; end: number};
+type Feedback = {
+  version: number;
+  environment: boolean;
+  evidence?: string;
+  errors: number;
+  fix?: {offset: number; found: string; replacement: string};
+};
 
 // Textareas use one UTF-16 unit per newline. VS Code counts both halves of CRLF.
 function sourcePosition(doc: vscode.TextDocument, offset: number) {
@@ -145,10 +152,74 @@ type Command = {
 type Entry = Command | {type: 'output' | 'error'; text: string};
 
 export class Workbench implements vscode.CustomTextEditorProvider {
+  readonly diagnostics = vscode.languages.createDiagnosticCollection('R4VS');
+  private feedback = new Map<vscode.WebviewPanel, Feedback>();
+  private feedbackRevision = 0;
+  private snapshot = 0;
   private nextOwner = 0;
   private panels = new Map<vscode.WebviewPanel, vscode.TextDocument>();
   private sourceRanges = new Map<vscode.WebviewPanel, SourceRange>();
   private sourceRevision = 0;
+
+  private currentFeedback() {
+    const tab = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+    if (!(tab instanceof vscode.TabInputCustom) || tab.viewType !== 'r4vs.workbench') return;
+    for (const [panel, feedback] of this.feedback) {
+      const doc = this.panels.get(panel);
+      if (
+        panel.active &&
+        panel.visible &&
+        doc &&
+        !doc.isClosed &&
+        doc.version === feedback.version &&
+        doc.uri.toString() === tab.uri.toString() &&
+        this.belongs(doc)
+      )
+        return {doc, feedback};
+    }
+  }
+
+  get feedbackStatus() {
+    const target = this.currentFeedback();
+    if (target)
+      return {
+        id: target.feedback.evidence ? this.feedbackRevision : undefined,
+        version: target.feedback.version,
+        delimiterErrors: target.feedback.errors,
+        canFix: !!target.feedback.fix
+      };
+  }
+
+  feedbackTarget(id: number, fix = false) {
+    const target = this.currentFeedback();
+    if (!target?.feedback.evidence || id !== this.feedbackRevision || (fix && !target.feedback.fix))
+      throw new Error('Source feedback changed. Place the caret at the finding and refresh status.');
+    return target;
+  }
+
+  async fixDelimiter(id: number) {
+    const {doc, feedback} = this.feedbackTarget(id, true);
+    return this.replaceDelimiter(doc, feedback);
+  }
+
+  private async replaceDelimiter(doc: vscode.TextDocument, feedback: Feedback) {
+    if (!feedback.fix || doc.version !== feedback.version) throw new Error('Source changed before the fix.');
+    const {offset, found, replacement} = feedback.fix;
+    const range = new vscode.Range(sourcePosition(doc, offset), sourcePosition(doc, offset + 1));
+    if (doc.getText(range) !== found) throw new Error('The delimiter changed.');
+    const line = doc.lineAt(range.start).text;
+    const expected = line.slice(0, range.start.character) + replacement + line.slice(range.end.character);
+    if (!(await this.editSource(doc, range, replacement))) throw new Error('VS Code refused the edit.');
+    if (doc.isClosed || doc.version !== feedback.version + 1 || doc.lineAt(range.start.line).text !== expected)
+      throw new Error('Source changed during the fix. Review the document before continuing.');
+    return doc.version;
+  }
+
+  private editSource(doc: vscode.TextDocument, range: vscode.Range, text: string) {
+    const edit = new vscode.WorkspaceEdit();
+    edit.replace(doc.uri, range, text);
+    return Promise.resolve(vscode.workspace.applyEdit(edit));
+  }
   private shortcutError?: string;
 
   private reportShortcutError(error: string) {
@@ -322,6 +393,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   }
 
   invalidateApprovals() {
+    this.feedbackRevision++;
     this.revision++;
     this.sourceRevision++;
     // A pending window fetch owns its generation until it completes.
@@ -814,6 +886,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     };
     if (panel.active) void vscode.commands.executeCommand('workbench.action.closePanel');
     panel.onDidChangeViewState(() => {
+      if (!viewer) this.feedbackRevision++;
       if (!viewer) this.sourceRevision++;
     });
     const web = panel.webview;
@@ -851,10 +924,18 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       });
     };
     let applying = false;
+    const fixes = new Map<number, NonNullable<Feedback['fix']>>();
+    const clearFeedback = () => {
+      if (viewer) return;
+      this.feedback.delete(panel);
+      fixes.clear();
+      this.diagnostics.delete(doc.uri);
+    };
     const changes = viewer
       ? undefined
       : vscode.workspace.onDidChangeTextDocument(event => {
           if (event.document !== doc || !event.contentChanges.length) return;
+          clearFeedback();
           this.selectSource(panel);
           if (!applying) sync();
         });
@@ -877,7 +958,13 @@ export class Workbench implements vscode.CustomTextEditorProvider {
           send({type: 'table', ...this.selection, table: this.window, failed: this.refresh === 'failed'});
         } else send({type: 'refresh'});
       }
-      send({type: 'snapshot', objects: this.objects, count: this.count, attached: this.attached});
+      send({
+        type: 'snapshot',
+        snapshot: this.snapshot,
+        objects: this.objects,
+        count: this.count,
+        attached: this.attached
+      });
       if (this.expansion) send({type: 'detail', ...this.expansion});
       if (this.plotId) send(this.plotMessage());
     };
@@ -896,6 +983,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       send({type: 'state', phase: 'off', session: '', label: '', preserveDraft: true});
     });
     panel.onDidDispose(() => {
+      clearFeedback();
       terminal.close(null);
       this.selectSource(panel);
       this.panels.delete(panel);
@@ -918,6 +1006,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       try {
         switch (message?.type) {
           case 'ready': {
+            clearFeedback();
             terminal.close();
             this.selectSource(panel);
             this.panels.set(panel, doc);
@@ -1083,11 +1172,53 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             this.entries = [];
             this.broadcast({type: 'clear'});
             break;
+          case 'feedback': {
+            const {version, errors, caret, evidence} = message;
+            if (viewer || applying || version !== doc.version || this.panels.get(panel) !== doc) break;
+            this.feedback.delete(panel);
+            if (errors != null) {
+              if (!Array.isArray(errors)) throw new Error('Invalid Source diagnostics.');
+              fixes.clear();
+              const results = errors.map(entry => {
+                if (!Array.isArray(entry)) throw new Error('Invalid Source finding.');
+                const [offset, description, replacement] = entry;
+                if (
+                  !Number.isSafeInteger(offset) ||
+                  offset < 0 ||
+                  typeof description !== 'string' ||
+                  !['', ')', ']', '}'].includes(replacement)
+                )
+                  throw new Error('Invalid Source diagnostic.');
+                const range = new vscode.Range(sourcePosition(doc, offset), sourcePosition(doc, offset + 1));
+                const found = doc.getText(range);
+                if (![')', ']', '}'].includes(found) || found === replacement) throw new Error('Invalid Source range.');
+                fixes.set(offset, {offset, found, replacement});
+                const diagnostic = new vscode.Diagnostic(range, description, vscode.DiagnosticSeverity.Error);
+                diagnostic.source = 'R4VS';
+                return diagnostic;
+              });
+              this.diagnostics.set(doc.uri, results);
+            }
+            if (Number.isSafeInteger(caret) && caret >= 0 && (evidence == null || typeof evidence === 'string')) {
+              const environment = message.environment !== false;
+              if (environment && message.snapshot !== this.snapshot) break;
+              this.feedback.set(panel, {
+                version,
+                environment,
+                errors: fixes.size,
+                evidence,
+                fix: evidence ? (fixes.get(caret) ?? fixes.get(caret - 1)) : undefined
+              });
+              this.feedbackRevision++;
+            }
+            break;
+          }
           case 'selection':
             if (!viewer && !applying) this.selectSource(panel, message);
             break;
           case 'edit': {
             if (viewer) return;
+            clearFeedback();
             this.selectSource(panel);
             const {version, from, to, text} = message;
             if (
@@ -1100,10 +1231,9 @@ export class Workbench implements vscode.CustomTextEditorProvider {
               typeof text !== 'string'
             )
               return sync();
-            const edit = new vscode.WorkspaceEdit();
-            edit.replace(doc.uri, new vscode.Range(doc.positionAt(from), doc.positionAt(to)), text);
+            const range = new vscode.Range(sourcePosition(doc, from), sourcePosition(doc, to));
             applying = true;
-            const ok = await Promise.resolve(vscode.workspace.applyEdit(edit)).finally(() => {
+            const ok = await this.editSource(doc, range, text).finally(() => {
               applying = false;
             });
             if (ok && doc.version === version + 1) send({type: 'ack', version: doc.version});
@@ -1162,6 +1292,10 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   }
 
   status(phase: string, label: string, session: string, prompt?: {panel: vscode.WebviewPanel; id: number}) {
+    if (this.state.session !== session) {
+      this.snapshot++;
+      this.feedback.clear();
+    }
     // A manual start may finish before the first webview sends ready.
     if (phase === 'starting') this.autoStart = false;
     this.state = {type: 'state', phase, label, session};
@@ -1178,6 +1312,8 @@ export class Workbench implements vscode.CustomTextEditorProvider {
 
   log(entry: Entry, sender?: vscode.WebviewPanel) {
     if (entry.type === 'command') {
+      this.snapshot++;
+      this.feedback.clear();
       this.revision++;
       if (this.expansion) this.showObject();
       this.history.push(entry);
@@ -1216,7 +1352,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       this.selectPlot(this.plots.length - 1);
     } else this.renderPlots();
     this.count = count;
-    if (objects || attached) this.broadcast({type: 'snapshot', objects, count, attached});
+    if (objects || attached) this.broadcast({type: 'snapshot', snapshot: this.snapshot, objects, count, attached});
     if (help) this.broadcast({type: 'help', ...help});
     if (table) {
       const doc = source ?? [...this.panels.values()].find(this.belongs);

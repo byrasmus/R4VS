@@ -30,7 +30,9 @@
     </header>
     <div id="editor">
       <pre id="gutter" aria-hidden="true"></pre><pre id="paint" aria-hidden="true"></pre>
-      <textarea id="script" aria-label="R source" spellcheck="false" wrap="off" autocomplete="off" autocapitalize="off"></textarea>
+      <textarea id="script" aria-label="R source" aria-controls="hints" aria-describedby="hint-description" spellcheck="false" wrap="off" autocomplete="off" autocapitalize="off"></textarea>
+      <pre id="measure" aria-hidden="true"></pre>
+      <aside id="hints" aria-label="R code assistance" hidden></aside>
     </div>
     <div id="data" class="panel" aria-labelledby="data-title" hidden>
       <div class="toolbar dataset">

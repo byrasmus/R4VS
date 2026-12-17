@@ -62,6 +62,7 @@ exports.run = async () => {
   await assert.rejects(inspect({surface: 'plot', plot: 1}), /changed plot/);
   await assert.rejects(inspect({surface: 'data', view: 1}), /stale Data Viewer/);
   await assert.rejects(inspect({surface: 'source', source: 1, revision}), /changed Source selection/);
+  await assert.rejects(inspect({surface: 'source', feedback: 99999, fixDelimiter: true, revision}), /feedback changed/);
   const runSelection = input =>
     vscode.lm.invokeTool('r4vs_execute', {
       input: {session, revision, ...input},
@@ -181,6 +182,7 @@ exports.run = async () => {
   } finally {
     panel.dispose();
   }
+  await vscode.commands.executeCommand('workbench.action.focusFirstEditorGroup');
   const owner = {};
   const beforePrompt = ui.executionRevision;
   ui.status('continuation', '', session, {panel: owner, id: 7});
@@ -291,6 +293,10 @@ exports.run = async () => {
     await assert.rejects(inspect({surface: 'console'}), /Sharing disabled/);
     await assert.rejects(inspect({surface: 'history', revision: current.revision}), /Sharing disabled/);
     await assert.rejects(inspect({surface: 'source', source: 1, revision: current.revision}), /Sharing disabled/);
+    await assert.rejects(
+      inspect({surface: 'source', feedback: 1, fixDelimiter: true, revision: current.revision}),
+      /Sharing disabled/
+    );
     await assert.rejects(runSelection({source: 1, revision: current.revision}), /Sharing disabled/);
     await assert.rejects(inspect({surface: 'plot', plot: 1}), /Sharing disabled/);
     await assert.rejects(
@@ -380,5 +386,16 @@ exports.run = async () => {
     vscode.lm.invokeTool('r4vs_session_status', {input: {}, toolInvocationToken: undefined}),
     /original project/
   );
+  const broken = await vscode.workspace.openTextDocument({content: '# før 🌊\r\nsum(2]] + 1'});
+  const offset = '# før 🌊\nsum(2'.length;
+  const finding = {version: broken.version, fix: {offset, found: ']', replacement: ')'}};
+  await viewer.replaceDelimiter(broken, finding);
+  assert.equal(broken.getText(), '# før 🌊\r\nsum(2)] + 1');
+  await assert.rejects(viewer.replaceDelimiter(broken, finding), /changed before/);
+  await viewer.replaceDelimiter(broken, {
+    version: broken.version,
+    fix: {offset: offset + 1, found: ']', replacement: ''}
+  });
+  assert.equal(broken.getText(), '# før 🌊\r\nsum(2) + 1');
   console.log('R4VS host passed: workbench editor, failed start, live session, native tools, isolated Shiny');
 };

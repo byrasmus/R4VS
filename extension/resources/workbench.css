@@ -812,11 +812,157 @@ textarea {
   color: transparent;
   background: color-mix(in srgb, var(--blue) 25%, transparent);
 }
-#editor.plain #script {
+#paint,
+#gutter {
+  inset-block-end: auto;
+  width: max-content;
+  overflow: visible;
+  pointer-events: none;
+}
+#measure {
+  position: absolute;
+  visibility: hidden;
+  anchor-name: --source-caret;
+  width: max-content;
+}
+#gutter {
+  width: 34px;
+}
+#paint .wave {
+  text-decoration: underline wavy var(--vscode-editorError-foreground, #f14c4c);
+  text-underline-offset: 2px;
+}
+#paint .suspect {
+  text-decoration: underline dotted var(--vscode-editorWarning-foreground, var(--gold)) 2px;
+  text-underline-offset: 2px;
+}
+#editor.composing #paint :is(.wave, .suspect) {
+  text-decoration: none;
+}
+#hints {
+  position: absolute;
+  z-index: 3;
+  left: 6px;
+  left: clamp(6px, anchor(--source-caret right, 40px), max(6px, 100% - 446px));
+  width: min(440px, calc(100% - 12px));
+  border: 1px solid var(--vscode-editorHoverWidget-border, var(--line));
+  background: var(--vscode-editorHoverWidget-background, var(--bar));
+  color: var(--vscode-editorHoverWidget-foreground, var(--fg));
+  border-radius: 7px;
+  box-shadow: 0 5px 16px var(--vscode-widget-shadow, #0003);
+  font-size: max(12px, var(--code-size));
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+#hints > div {
+  max-height: inherit;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+#hints .hint-head,
+#hints .example {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+#hints .hint-head {
+  padding: 6px 12px;
+  background: var(--raised);
+}
+#hints .hint-head strong {
+  font: var(--code);
+  font-weight: 600;
+}
+#hints .summary {
+  padding: 10px 12px;
+  border-top: 1px solid var(--line);
+}
+#hints .hint-head > button {
+  margin-left: auto;
+  color: var(--blue);
+}
+#hints summary {
+  cursor: pointer;
+  color: var(--dim);
+}
+#hints summary span {
+  margin-left: 6px;
+  font-size: 11px;
+}
+#hints details[open] .signature {
+  padding: 6px 0;
+}
+#hints code {
+  font: var(--code);
+  white-space: pre-wrap;
+}
+#hints .signature {
+  display: block;
+  margin-top: 4px;
+}
+#hints strong {
+  color: var(--blue);
+}
+#hints .warning {
+  color: var(--vscode-editorWarning-foreground, var(--gold));
+}
+#hints mark,
+#hints .signature b {
+  color: var(--blue);
+  background: var(--tint);
+  font-weight: bold;
+  border-radius: 3px;
+  padding: 1px 3px;
+}
+#hint-description {
+  margin-top: 6px;
+  line-height: 1.5;
+  user-select: text;
+}
+#hints .example {
+  margin-top: 9px;
+  padding: 7px 9px;
+  background: var(--bg);
+  border-radius: 4px;
+  color: var(--mint);
+  user-select: text;
+}
+#hints .example span {
+  color: var(--dim);
+  font-size: 11px;
+}
+#hints .choices {
+  max-height: 7.5em;
+  overflow-y: auto;
+  border-top: 1px solid var(--line);
+}
+#hints .choices button {
+  width: 100%;
+  justify-content: space-between;
+  min-height: 25px;
+  height: auto;
+  padding: 4px 11px;
+  white-space: normal;
+  text-align: left;
   color: var(--fg);
 }
-#editor.plain #script::selection {
-  color: var(--fg);
+#hints .choices button[aria-current="true"] {
+  background: var(--tint);
+  outline: 1px solid var(--blue);
+  outline-offset: -1px;
+}
+#hints .choices span {
+  color: var(--dim);
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#hints .choices code {
+  flex-shrink: 0;
+  max-width: 65%;
+  color: var(--blue);
 }
 #conflict,
 .error {

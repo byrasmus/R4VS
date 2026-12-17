@@ -5,6 +5,7 @@ mod commands;
 #[cfg(target_arch = "wasm32")]
 mod help;
 mod shortcuts;
+mod source;
 #[cfg(target_arch = "wasm32")]
 mod ui;
 
@@ -115,9 +116,32 @@ fn lex(text: &str) -> impl Iterator<Item = (Range<usize>, Lexeme)> + '_ {
 }
 
 fn highlight(text: &str) -> String {
-    let mut html = String::with_capacity(text.len());
+    paint_tokens(text, 0..text.len(), None)
+}
+
+fn paint_tokens(
+    text: &str,
+    visible: Range<usize>,
+    source: Option<(&source::Source, usize)>,
+) -> String {
+    let mut html = String::with_capacity(visible.len());
+    let mut spelling = source::Spelling::default();
     for (range, kind) in lex(text) {
-        let token = &text[range.clone()];
+        if range.start >= visible.end {
+            break;
+        }
+        let suspect = source.is_some_and(|(source, base)| {
+            spelling.check(
+                source,
+                kind,
+                base + range.start..base + range.end,
+                range.end > visible.start,
+            )
+        });
+        if range.end <= visible.start {
+            continue;
+        }
+        let token = &text[range.start.max(visible.start)..range.end.min(visible.end)];
         let style = match kind {
             Lexeme::Comment => "c",
             Lexeme::Text => "s",
@@ -136,7 +160,25 @@ fn highlight(text: &str) -> String {
             }
             _ => "",
         };
-        if !style.is_empty() {
+        if let Some((source, base)) = source
+            && (kind == Lexeme::Name
+                || kind == Lexeme::Close && source.issue(base + range.start).is_some())
+        {
+            let style = if kind == Lexeme::Close {
+                "wave"
+            } else if suspect {
+                "suspect"
+            } else {
+                style
+            };
+            write!(
+                html,
+                "<span class='{style}' data-byte='{}'>{}</span>",
+                base + range.start,
+                escape(token)
+            )
+            .unwrap();
+        } else if !style.is_empty() {
             write!(html, "<span class=\"{style}\">{}</span>", escape(token)).unwrap();
         } else if token.contains(['&', '<', '>', '\'']) {
             html.push_str(&escape(token))
@@ -636,28 +678,6 @@ fn toggle_comment(text: &str, start: usize, end: usize) -> (Range<usize>, String
     (first..last, replaced, selection)
 }
 
-fn change<'a>(old: &str, new: &'a str) -> (usize, usize, &'a str) {
-    let equal = |(a, b): &(char, char)| a == b;
-    let prefix: usize = old
-        .chars()
-        .zip(new.chars())
-        .take_while(equal)
-        .map(|(c, _)| c.len_utf8())
-        .sum();
-    let suffix: usize = old[prefix..]
-        .chars()
-        .rev()
-        .zip(new[prefix..].chars().rev())
-        .take_while(equal)
-        .map(|(c, _)| c.len_utf8())
-        .sum();
-    (
-        old[..prefix].encode_utf16().count(),
-        old[..old.len() - suffix].encode_utf16().count(),
-        &new[prefix..new.len() - suffix],
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -840,6 +860,9 @@ mod tests {
     }
     #[test]
     fn edits_use_document_offsets() {
-        assert_eq!(change("🐧\r\nø <- 1", "🐧\r\nå <- 1"), (4, 5, "å"));
+        let mut source = source::Source::default();
+        source.update("🐧\r\nå <- 1".into());
+        assert_eq!(source.change("🐧\r\nø <- 1"), (4, 5, "å"));
+        assert_eq!(source.change("🐧\r\nå <- 1abc"), (10, 13, ""));
     }
 }

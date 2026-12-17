@@ -144,6 +144,7 @@ export function activate(context: vscode.ExtensionContext) {
     }
   );
   context.subscriptions.push(
+    ui.diagnostics,
     vscode.window.registerCustomEditorProvider('r4vs.workbench', ui, {
       webviewOptions: {retainContextWhenHidden: true},
       supportsMultipleEditorsPerDocument: false
@@ -427,6 +428,8 @@ export function activate(context: vscode.ExtensionContext) {
     return {code: input.code};
   }
   type Inspect = {
+    feedback?: number;
+    fixDelimiter?: boolean;
     session: string;
     surface: 'source' | 'data' | 'console' | 'environment' | 'history' | 'plot';
     object?: string;
@@ -443,6 +446,17 @@ export function activate(context: vscode.ExtensionContext) {
     if (input.session !== toolSession() || (phase === 'start' && busy()) || ui.awaitingInput)
       throw new Error('Busy or stale R session.');
     checkSharing(input.surface);
+    if (input.feedback !== undefined || input.fixDelimiter !== undefined) {
+      if (
+        input.surface !== 'source' ||
+        input.source !== undefined ||
+        typeof input.feedback !== 'number' ||
+        (input.fixDelimiter !== undefined && typeof input.fixDelimiter !== 'boolean')
+      )
+        throw new Error('Request Source feedback separately from the selection.');
+      const {feedback} = ui.feedbackTarget(input.feedback, input.fixDelimiter);
+      if (feedback.environment) checkSharing('environment');
+    }
     if (input.full !== undefined && (typeof input.full !== 'boolean' || input.surface !== 'data' || input.apply))
       throw new Error('Request the full table separately after applying any changes.');
     if (input.source !== undefined && input.surface !== 'source')
@@ -568,6 +582,7 @@ export function activate(context: vscode.ExtensionContext) {
           plot: ui.plotId,
           shiny: sharedSurfaces?.includes('shiny') ? shiny.status() : undefined,
           source: sharedSurfaces?.includes('source') ? ui.sourceId : undefined,
+          feedback: sharedSurfaces?.includes('source') ? ui.feedbackStatus : undefined,
           page: selected?.page,
           total: selected?.total,
           drawingCodeAvailable: !!selected?.code,
@@ -651,6 +666,24 @@ export function activate(context: vscode.ExtensionContext) {
             }
           };
         if (input.surface === 'source') {
+          if (input.feedback !== undefined) {
+            const {doc, feedback} = ui.feedbackTarget(input.feedback, input.fixDelimiter);
+            const message = new vscode.MarkdownString().appendText(
+              `${label} · ${vscode.workspace.asRelativePath(doc.uri)} · version ${feedback.version}\n${feedback.evidence}`
+            );
+            if (input.fixDelimiter && feedback.fix)
+              message.appendText(
+                `\nReplace '${feedback.fix.found}' at offset ${feedback.fix.offset} with '${feedback.fix.replacement}' without running R.`
+              );
+            return {
+              confirmationMessages: {
+                title: input.fixDelimiter
+                  ? 'Share this finding and edit the delimiter?'
+                  : 'Share this Source hint with Copilot?',
+                message
+              }
+            };
+          }
           const {code, lines} = ui.sourceTarget(input.source);
           return {
             confirmationMessages: {
@@ -718,6 +751,19 @@ export function activate(context: vscode.ExtensionContext) {
           return toolResult(detail);
         }
         if (input.surface === 'source') {
+          if (input.feedback !== undefined) {
+            const {feedback} = ui.feedbackTarget(input.feedback, input.fixDelimiter);
+            if (!input.fixDelimiter) return toolResult({version: feedback.version, evidence: feedback.evidence});
+            const approval = approvalRevision;
+            const version = await ui.fixDelimiter(input.feedback);
+            if (approval !== approvalRevision || input.session !== toolSession() || token.isCancellationRequested)
+              throw new Error('Edit dispatched. Review Source before continuing.');
+            return toolResult({
+              version,
+              verification:
+                'Check feedback.version and feedback.delimiterErrors in fresh session status. Missing status does not establish a fix.'
+            });
+          }
           const {code, lines} = ui.sourceTarget(input.source);
           return toolResult({source: input.source, code, lines});
         }

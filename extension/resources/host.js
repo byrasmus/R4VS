@@ -1,4 +1,4 @@
-import init, {receive, grid_resized, mount, mount_zoom, plot_resized} from '../out/r4vs_ui.js';
+import init, {receive, grid_resized, source_resized, mount, mount_zoom, plot_resized} from '../out/r4vs_ui.js';
 
 const host = acquireVsCodeApi();
 window.r4vsSend = message => host.postMessage(message);
@@ -125,6 +125,7 @@ try {
   } else {
     mount();
     new ResizeObserver(grid_resized).observe(document.getElementById('grid'));
+    new ResizeObserver(source_resized).observe(document.getElementById('script'));
     new ResizeObserver(() => plot_resized('pane')).observe(document.getElementById('plot-canvas'));
     document.getElementById('restart-terminal').onclick = window.r4vsTerminal;
   }

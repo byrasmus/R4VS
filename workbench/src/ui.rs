@@ -1,9 +1,8 @@
 use super::commands::Operation;
 use super::shortcuts::{ALT, CTRL, Keymap, META, SHIFT, Surface};
 use super::{
-    HISTORY_LIMIT, byte_at_utf16, change, escape, execution, help, highlight, history_cursor,
-    next_window, operator_insertion, pipe_operator, split_topic, toggle_comment, topic_at,
-    view_call,
+    HISTORY_LIMIT, byte_at_utf16, escape, execution, help, highlight, history_cursor, next_window,
+    operator_insertion, pipe_operator, split_topic, toggle_comment, topic_at, view_call,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -23,6 +22,14 @@ extern "C" {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Action<'a> {
+    Feedback {
+        snapshot: u32,
+        version: u32,
+        errors: Option<Vec<(usize, String, String)>>,
+        caret: Option<usize>,
+        evidence: Option<String>,
+        environment: bool,
+    },
     Start,
     Shortcuts {
         error: String,
@@ -306,6 +313,8 @@ enum Message {
         preserve_draft: bool,
     },
     Snapshot {
+        #[serde(default)]
+        snapshot: u32,
         objects: Option<Vec<Binding>>,
         count: usize,
         attached: Option<Vec<String>>,
@@ -387,12 +396,14 @@ enum PackageLoad {
 
 #[derive(Default)]
 struct Ui {
+    snapshot: u32,
+    source: crate::source::Source,
+    hints: assistance::Hints,
     version: u32,
-    synced: String,
+    synced: std::rc::Rc<String>,
     selection: Option<(u32, u32, u32)>,
-    pending: Option<String>,
+    pending: Option<std::rc::Rc<String>>,
     save: bool,
-    crlf: bool,
     keys: bool,
     shortcuts: Option<Keymap>,
     native_pipe: bool,
@@ -482,41 +493,9 @@ fn click(id: &str, f: impl Fn() + 'static) {
     listen(&el(id), "click", move |_: web_sys::Event| f());
 }
 
-fn paint(value: &str) {
-    let plain = value.len() > 32_768;
-    el("editor")
-        .class_list()
-        .toggle_with_force("plain", plain)
-        .unwrap();
-    if plain {
-        el("paint").set_text_content(None);
-        el("gutter").set_text_content(None);
-        el("gutter").remove_attribute("data-lines").unwrap();
-    } else {
-        el("paint").set_inner_html(&(highlight(value) + "\n"));
-        let lines = value.split('\n').count();
-        let gutter = el("gutter");
-        if gutter.get_attribute("data-lines").as_deref() == Some(&lines.to_string()) {
-            scroll_source();
-            return;
-        }
-        gutter
-            .set_attribute("data-lines", &lines.to_string())
-            .unwrap();
-        let numbers = (1..=lines)
-            .map(|i| i.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        gutter.set_text_content(Some(&numbers));
-    }
-    scroll_source();
-}
-
-fn scroll_source() {
-    let source = el("script");
-    el("paint").set_scroll_top(source.scroll_top());
-    el("paint").set_scroll_left(source.scroll_left());
-    el("gutter").set_scroll_top(source.scroll_top());
+#[wasm_bindgen]
+pub fn source_resized() {
+    UI.with_borrow_mut(Ui::reposition_source);
 }
 
 fn row_index(event: &MouseEvent, attribute: &str) -> Option<usize> {
@@ -610,14 +589,12 @@ fn set_input(value: &str) {
     area("input").set_value(value);
 }
 
+mod assistance;
 mod viewer;
 use viewer::{column_tools, mode, step, viewer_events};
 
 impl Ui {
-    fn publish_selection(&mut self) {
-        let script = area("script");
-        let start = script.selection_start().ok().flatten().unwrap_or_default();
-        let end = script.selection_end().ok().flatten().unwrap_or_default();
+    fn publish_selection(&mut self, (start, end): (u32, u32)) {
         let selected = start < end && self.pending.is_none() && el("conflict").hidden();
         let next = selected.then_some((self.version, start, end));
         if self.selection != next {
@@ -630,23 +607,20 @@ impl Ui {
         }
     }
 
-    fn sync_edit(&mut self, value: Option<String>) {
+    fn sync_edit(&mut self) {
         if self.pending.is_some() || !el("conflict").hidden() {
             return;
         }
-        let mut text = value.unwrap_or_else(|| area("script").value());
-        if self.crlf {
-            text = text.replace('\n', "\r\n")
-        }
-        if text != self.synced {
-            let (from, to, insert) = change(&self.synced, &text);
+        let text = &self.source.text;
+        if text != &self.synced {
+            let (from, to, insert) = self.source.change(&self.synced);
             send(Action::Edit {
                 version: self.version,
                 from,
                 to,
                 text: insert,
             });
-            self.pending = Some(text);
+            self.pending = Some(text.clone());
         } else if self.save {
             self.save = false;
             send(Action::Save);
@@ -1544,25 +1518,31 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                         .replace('\n', if crlf { "\r\n" } else { "\n" })
             {
                 el("conflict").set_hidden(false);
+                ui.hints.dismiss();
                 return;
             }
             ui.version = version;
-            ui.crlf = crlf;
             ui.pending = None;
-            ui.synced = text;
             let script = area("script");
             let pos = script.selection_start().unwrap().unwrap_or_default();
-            script.set_value(&ui.synced);
+            script.set_value(&text);
             script.set_selection_range(pos, pos).unwrap();
-            ui.publish_selection();
-            paint(&script.value());
+            let cursor = assistance::selection();
+            ui.publish_selection(cursor);
+            ui.source.update(script.value());
+            ui.synced = ui.source.text.clone();
+            ui.hints.dismiss();
+            ui.source_viewport();
+            ui.feedback(true, cursor);
         }
         Message::Ack { version } => {
             if let Some(text) = ui.pending.take() {
                 ui.synced = text;
                 ui.version = version;
-                ui.sync_edit(None);
-                ui.publish_selection();
+                ui.sync_edit();
+                let cursor = assistance::selection();
+                ui.publish_selection(cursor);
+                ui.feedback(true, cursor);
             }
         }
         Message::State {
@@ -1627,6 +1607,9 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             el("prompt-mark").set_inner_text(if continuation.is_some() { "+" } else { ">" });
             el("cancel-input").set_hidden(continuation.is_none());
             ui.session = session;
+            if ui.ready && ui.version > 0 {
+                ui.feedback(false, assistance::selection());
+            }
             if ui.ready && ui.package_load == PackageLoad::Waiting {
                 ui.load_packages();
             }
@@ -1671,6 +1654,9 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 ui.draft.clear();
                 ui.cursor = 0;
                 ui.objects.clear();
+                ui.source.live.clear();
+                ui.hints.dismiss();
+                ui.draw_source();
                 ui.plot(None, None, 0, 0, false);
                 ui.submitted = None;
                 ui.packages.clear();
@@ -1882,6 +1868,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             ui.environment();
         }
         Message::Snapshot {
+            snapshot,
             objects,
             count,
             attached,
@@ -1891,8 +1878,10 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 ui.check_attached();
             }
             if let Some(mut rows) = objects {
+                ui.snapshot = snapshot;
                 rows.sort_unstable_by(|a, b| a.name.cmp(&b.name));
                 ui.objects = rows;
+                ui.live_functions();
                 el("count").set_inner_text(&if count > ui.objects.len() {
                     format!("{} / {count}", ui.objects.len())
                 } else {
@@ -2044,6 +2033,16 @@ fn keyboard(event: KeyboardEvent) {
     let ctrl = event.ctrl_key() || event.meta_key();
     let terminal = target.closest("#terminal-screen").ok().flatten().is_some();
     let profile = UI.with_borrow(|ui| ui.keys);
+    if id == "script"
+        && !ctrl
+        && !event.alt_key()
+        && !event.shift_key()
+        && assistance::key(&key, profile)
+    {
+        event.prevent_default();
+        event.stop_propagation();
+        return;
+    }
     let surface = match id.as_str() {
         _ if terminal => Surface::Terminal,
         "script" => Surface::Source,
@@ -2107,7 +2106,7 @@ fn keyboard(event: KeyboardEvent) {
         ("topic", "Enter") => ask_help(field("topic").value().trim()),
         ("script", "s") if ctrl => UI.with_borrow_mut(|ui| {
             ui.save = true;
-            ui.sync_edit(None);
+            ui.sync_edit();
         }),
         ("answer", "Enter")
             if !event.repeat() && !ctrl && !event.alt_key() && !event.shift_key() =>
@@ -2455,15 +2454,7 @@ pub fn mount() {
     listen(&el("filter"), "input", |_: web_sys::Event| {
         UI.with_borrow(Ui::environment)
     });
-    listen(&el("script"), "selectionchange", |_: web_sys::Event| {
-        UI.with_borrow_mut(Ui::publish_selection);
-    });
-    listen(&el("script"), "input", |_: web_sys::Event| {
-        let text = area("script").value();
-        paint(&text);
-        UI.with_borrow_mut(|ui| ui.sync_edit(Some(text)))
-    });
-    listen(&el("script"), "scroll", |_: web_sys::Event| scroll_source());
+    assistance::mount();
     listen(&el("input"), "input", |_: web_sys::Event| {
         let session = el("session");
         session.set_scroll_top(session.scroll_height());

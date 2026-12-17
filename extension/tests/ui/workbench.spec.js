@@ -49,6 +49,8 @@ test.beforeEach(async ({page}) => {
         } else if (message.type === 'edit') {
           window.edit = message;
           window.postMessage({type: 'ack', version: message.version + 1}, location.origin);
+        } else if (message.type === 'feedback') {
+          window.feedback = message;
         } else if (message.type === 'plotSize') {
           window.plotSize = {...window.plotSize, [message.view]: message};
         } else if (
@@ -484,6 +486,79 @@ test('Terminal stays in the Console pane and rejects output from the previous sh
   await post({id: await page.evaluate(() => window.shell.id), bytes: 'new shell'});
   await expect(screen).toContainText('new shell');
   await expect(screen).not.toContainText('late');
+});
+
+test('Source checks and fixes calls locally, even before the host acknowledges an edit', async ({page}) => {
+  const script = page.locator('#script');
+  const hints = page.locator('#hints');
+  const wave = page.locator('#paint .wave');
+  const prefix = '# før 🌊\n';
+  await script.fill(prefix + 'data("iris"]');
+  await expect(wave).toHaveText(']');
+  await expect.poll(() => page.evaluate(() => window.feedback.errors?.[0]?.[0])).toBe(prefix.length + 11);
+  await hints.getByText('Replace ] with )').click();
+  await expect(script).toHaveValue(prefix + 'data("iris")');
+  await expect(script).toBeFocused();
+  await expect(wave).toHaveCount(0);
+  await script.fill('data("iris", pac');
+  await expect(hints.locator('mark')).toHaveText('package = NULL');
+  await expect(hints.locator('.example')).toContainText('data(');
+  await hints.locator('summary').click();
+  await expect(hints.locator('.signature')).toContainText('overwrite = TRUE');
+  await expect(script).toBeFocused();
+  await script.press('ArrowDown');
+  await script.press('Tab');
+  await expect(script).toHaveValue('data("iris", package = ');
+  await script.press('Escape');
+  await expect(hints).toBeHidden();
+  await script.fill('data("iris", pakcage = "datasets")');
+  await expect(page.locator('.suspect')).toHaveText('pakcage');
+  const rect = await page.locator('.suspect').boundingBox();
+  await page.mouse.move(rect.x + 2, rect.y + 3);
+  const choice = await hints.getByText('Did you mean package?').boundingBox();
+  await page.mouse.move(choice.x + 2, choice.y + 2, {steps: 12});
+  await hints.getByText('Did you mean package?').click();
+  await expect(script).toHaveValue('data("iris", package = "datasets")');
+  await expect(hints.locator('mark')).toHaveText('package = NULL');
+  await expect(hints).toContainText('utils::data');
+  await script.fill('maen(');
+  await hints.getByText('Did you mean mean?').click();
+  await expect(script).toHaveValue('mean(');
+  await expect(wave).toHaveCount(0);
+  await script.fill('x + '.repeat(400) + 'data(');
+  await script.press('End');
+  await expect.poll(() => script.evaluate(el => el.scrollLeft)).toBeGreaterThan(38);
+  await expect(hints).toContainText('utils::data');
+  await expect
+    .poll(() =>
+      page.locator('#paint').evaluate(paint => {
+        const gutter = document.getElementById('gutter').getBoundingClientRect();
+        paint.style.pointerEvents = 'auto';
+        const hit = document.elementFromPoint(gutter.right - 5, gutter.top + 10);
+        paint.style.removeProperty('pointer-events');
+        return paint.contains(hit);
+      })
+    )
+    .toBe(false);
+  await page.evaluate(() =>
+    window.addEventListener(
+      'message',
+      e => {
+        if (e.data.type === 'ack') e.stopImmediatePropagation();
+      },
+      true
+    )
+  );
+  await script.evaluate(el => {
+    el.value = '# large\n'.repeat(5000) + 'sum(';
+    el.dispatchEvent(new InputEvent('input'));
+  });
+  await script.press('Control+End');
+  await script.press(']');
+  await expect(wave).toHaveText(']');
+  await script.press('Backspace');
+  await expect(wave).toHaveCount(0);
+  await expect(hints).toContainText('base::sum');
 });
 
 test('Source publishes only the UTF-16 range used by Run Selection', async ({page}) => {

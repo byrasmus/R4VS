@@ -115,7 +115,11 @@ function(input) {
         kind[i] <- typeof(value)
         if (isS4(value)) next
         if (typeof(value) == "closure") {
-          preview[i] <- paste0("(", paste(names(formals(value)), collapse = ", "), ")")
+          params <- names(formals(value))
+          # A quoted formal may itself contain a comma. Keep it out of completion edits.
+          quoted <- make.names(params) != params
+          if (any(quoted)) params[quoted] <- encodeString(params[quoted], quote = "`")
+          preview[i] <- paste0("(", paste(params, collapse = ", "), ")")
           next
         }
         if (typeof(value) != "list") {

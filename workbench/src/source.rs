@@ -1,0 +1,867 @@
+mod reference;
+use super::{Lexeme, byte_at_utf16, lex, paint_tokens, split_topic};
+use std::ops::Range;
+use std::sync::LazyLock;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Issue {
+    pub byte: usize,
+    pub offset: usize,
+    pub expected: Option<char>,
+}
+
+impl Issue {
+    pub fn message(&self) -> String {
+        match self.expected {
+            Some(c) => format!("Expected '{c}' to close the innermost delimiter."),
+            None => "Unexpected closing delimiter.".into(),
+        }
+    }
+}
+
+#[derive(Default, Debug, PartialEq)]
+struct Line {
+    byte: usize,
+    offset: usize,
+    restart: bool,
+}
+
+#[derive(Default)]
+pub struct Source {
+    pub text: std::rc::Rc<String>,
+    lines: Vec<Line>,
+    pub issues: Vec<Issue>,
+    functions: Vec<(usize, Function)>,
+    pub live: Vec<Function>,
+}
+
+fn closer(open: char) -> char {
+    match open {
+        '(' => ')',
+        '[' => ']',
+        _ => '}',
+    }
+}
+
+impl Source {
+    pub fn issue(&self, byte: usize) -> Option<&Issue> {
+        self.issues
+            .binary_search_by_key(&byte, |e| e.byte)
+            .ok()
+            .map(|i| &self.issues[i])
+    }
+
+    pub fn byte(&self, offset: u32) -> usize {
+        let i = self.lines.partition_point(|l| l.offset <= offset as usize);
+        let Some(line) = self.lines.get(i.saturating_sub(1)) else {
+            return 0;
+        };
+        line.byte + byte_at_utf16(&self.text[line.byte..], offset - line.offset as u32)
+    }
+
+    pub fn row(&self, byte: usize) -> usize {
+        self.lines
+            .partition_point(|l| l.byte <= byte)
+            .saturating_sub(1)
+    }
+
+    pub fn offset(&self, byte: usize) -> usize {
+        let line = &self.lines[self.row(byte)];
+        line.offset + self.text[line.byte..byte].encode_utf16().count()
+    }
+
+    pub fn change(&self, old: &str) -> (usize, usize, &str) {
+        let new = &self.text;
+        let prefix = old.floor_char_boundary(common(old.as_bytes(), new.as_bytes(), false));
+        let same = common(&old.as_bytes()[prefix..], &new.as_bytes()[prefix..], true);
+        let end = old.ceil_char_boundary(old.len() - same);
+        let from = self.offset(prefix);
+        (
+            from,
+            from + old[prefix..end].encode_utf16().count(),
+            &new[prefix..new.len() - (old.len() - end)],
+        )
+    }
+
+    fn restart(&self, mut row: usize) -> usize {
+        while row > 0 && !self.lines[row].restart {
+            row -= 1;
+        }
+        self.lines[row].byte
+    }
+
+    // Only resume at a newline outside all strings and delimiters. A quote edit
+    // can change the meaning of every subsequent line, even with identical text.
+    pub fn update(&mut self, text: String) {
+        if self.lines.is_empty() {
+            self.lines.push(Line {
+                restart: true,
+                ..Line::default()
+            });
+        }
+        let old = std::mem::replace(&mut self.text, text.into());
+        let text = &self.text;
+        let prefix = common(old.as_bytes(), text.as_bytes(), false);
+        if prefix == old.len() && prefix == text.len() {
+            return;
+        }
+        let suffix = common(&old.as_bytes()[prefix..], &text.as_bytes()[prefix..], true);
+        let start = self.restart(self.row(prefix));
+        let first = self.row(start);
+        let mut lines = Vec::new();
+        let mut errors = Vec::new();
+        let mut functions = Vec::new();
+        let mut stack = Vec::new();
+        let mut offset = self.lines[first].offset;
+        let mut resume = self.lines.len();
+        let mut end = old.len();
+        let mut delta = 0;
+        let mut line_start = start;
+        let mut declaration = false;
+        for (r, kind) in lex(&text[start..]) {
+            let at = start + r.start;
+            let token = &text[at..start + r.end];
+            if !matches!(kind, Lexeme::Space | Lexeme::Newline) {
+                declaration = false;
+            }
+            match kind {
+                Lexeme::Open(c) => stack.push(closer(c)),
+                Lexeme::Close => {
+                    let expected = stack.pop();
+                    if !expected.is_some_and(|c| token.starts_with(c)) {
+                        errors.push(Issue {
+                            byte: at,
+                            offset,
+                            expected,
+                        });
+                    }
+                }
+                Lexeme::Name | Lexeme::Operator
+                    if stack.is_empty() && matches!(token, "function" | "\\") =>
+                {
+                    declaration = true;
+                    if let Some(f) = definition(&text[line_start..at], &text[start + r.end..]) {
+                        functions.push((at, f));
+                    }
+                }
+                _ => {}
+            }
+            if token.contains('\n') {
+                let restart = kind == Lexeme::Newline && stack.is_empty() && !declaration;
+                for (i, c) in token.char_indices() {
+                    offset += c.len_utf16();
+                    if c == '\n' {
+                        line_start = at + i + 1;
+                        lines.push(Line {
+                            byte: line_start,
+                            offset,
+                            restart,
+                        });
+                    }
+                }
+                if restart && line_start >= text.len() - suffix {
+                    let before = old.len() - (text.len() - line_start);
+                    if let Ok(index) = self.lines.binary_search_by_key(&before, |l| l.byte)
+                        && self.lines[index].restart
+                    {
+                        resume = index + 1;
+                        end = before;
+                        delta = offset as isize - self.lines[index].offset as isize;
+                        break;
+                    }
+                }
+            } else {
+                offset += token.encode_utf16().count();
+            }
+        }
+        let bytes = text.len() as isize - old.len() as isize;
+        if bytes != 0 || delta != 0 {
+            for l in &mut self.lines[resume..] {
+                l.byte = l.byte.saturating_add_signed(bytes);
+                l.offset = l.offset.saturating_add_signed(delta);
+            }
+        }
+        self.lines.splice(first + 1..resume, lines);
+        let from = self.issues.partition_point(|e| e.byte < start);
+        let to = self.issues.partition_point(|e| e.byte < end);
+        for e in &mut self.issues[to..] {
+            e.byte = e.byte.saturating_add_signed(bytes);
+            e.offset = e.offset.saturating_add_signed(delta);
+        }
+        self.issues.splice(from..to, errors);
+        let from = self.functions.partition_point(|(at, _)| *at < start);
+        let to = self.functions.partition_point(|(at, _)| *at < end);
+        for (at, _) in &mut self.functions[to..] {
+            *at = at.saturating_add_signed(bytes);
+        }
+        self.functions.splice(from..to, functions);
+    }
+
+    pub fn paint(&self, rows: Range<usize>) -> (String, String) {
+        if rows.start >= self.lines.len() {
+            return Default::default();
+        }
+        let start = self.restart(rows.start);
+        let end = self.lines.get(rows.end).map_or(self.text.len(), |l| l.byte);
+        let html = paint_tokens(
+            &self.text[start..end],
+            self.lines[rows.start].byte - start..end - start,
+            Some((self, start)),
+        );
+        let numbers = (rows.start + 1..=rows.end.min(self.lines.len()))
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        (html, numbers)
+    }
+}
+
+// Compare unchanged text a machine block at a time, including on large pastes.
+fn common(a: &[u8], b: &[u8], reverse: bool) -> usize {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    let chunk = |len: usize, i: usize, k: usize| {
+        if reverse {
+            len - i - k..len - i
+        } else {
+            i..i + k
+        }
+    };
+    while i + 64 <= n && a[chunk(a.len(), i, 64)] == b[chunk(b.len(), i, 64)] {
+        i += 64;
+    }
+    while i < n && a[chunk(a.len(), i, 1)] == b[chunk(b.len(), i, 1)] {
+        i += 1;
+    }
+    i
+}
+
+#[derive(Default, Debug, PartialEq)]
+pub struct Function {
+    pub extra: Vec<String>,
+    pub docs: Vec<(&'static str, &'static str)>,
+    pub name: String,
+    pub origin: String,
+    pub summary: String,
+    pub args: Vec<String>,
+    pub example: String,
+}
+
+fn definition(before: &str, after: &str) -> Option<Function> {
+    let before = before.trim_end();
+    let name = before
+        .strip_suffix("<-")
+        .or_else(|| before.strip_suffix('='))?
+        .trim();
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || "._".contains(c))
+    {
+        return None;
+    }
+    let body = after.trim_start().strip_prefix('(')?;
+    let mut args = Vec::new();
+    let mut start = 0;
+    let mut depth = 0;
+    for (r, k) in lex(body) {
+        match k {
+            Lexeme::Open(_) => depth += 1,
+            Lexeme::Close | Lexeme::Comma if depth == 0 => {
+                let arg = body[start..r.start].trim();
+                if !arg.is_empty() {
+                    args.push(arg.to_owned());
+                }
+                if k == Lexeme::Close {
+                    return Some(Function {
+                        name: name.into(),
+                        origin: "Source".into(),
+                        summary: "Function in this script".into(),
+                        args,
+                        example: String::new(),
+                        ..Function::default()
+                    });
+                }
+                start = r.end;
+            }
+            Lexeme::Close => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+static REFERENCE: LazyLock<Vec<Function>> = LazyLock::new(reference::functions);
+
+fn formal(arg: &str) -> &str {
+    arg.split('=').next().unwrap_or_default().trim()
+}
+
+impl Function {
+    fn unmatched(&self, arg: &str) -> bool {
+        !self.parameters().any(|n| n == arg)
+            && self
+                .args
+                .iter()
+                .map(|s| formal(s))
+                .take_while(|s| *s != "...")
+                .filter(|s| s.starts_with(arg))
+                .count()
+                != 1
+    }
+
+    fn parameters(&self) -> impl Iterator<Item = &str> {
+        self.args
+            .iter()
+            .map(|arg| formal(arg))
+            .chain(self.extra.iter().map(String::as_str))
+            .filter(|s| identifier(s))
+    }
+
+    fn detail(&self, arg: &str) -> String {
+        self.docs
+            .iter()
+            .find(|(name, _)| *name == arg)
+            .map_or_else(|| self.summary.clone(), |(_, text)| text.to_string())
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct Card {
+    pub environment: bool,
+    pub reference: Option<&'static str>,
+    pub title: String,
+    pub detail: String,
+    pub signature: Vec<String>,
+    pub active: String,
+    pub example: String,
+    pub topic: Option<String>,
+    pub choices: Vec<(String, String)>,
+    pub replace: Range<usize>,
+    pub warning: bool,
+}
+
+impl Card {
+    fn describe(&mut self, f: &Function, arg: &str) {
+        self.environment = f.origin == "Environment";
+        self.title = if matches!(f.origin.as_str(), "Source" | "Environment") {
+            format!("{} · {}", f.name, f.origin)
+        } else {
+            let topic = format!("{}::{}", f.origin, f.name);
+            self.reference = Some(reference::version());
+            self.topic = Some(topic.clone());
+            topic
+        };
+        self.active = arg.into();
+        self.signature = f.args.clone();
+        self.detail = f.detail(arg);
+        self.example = f.example.clone();
+    }
+
+    pub fn evidence(&self) -> String {
+        let mut lines = vec![self.title.clone()];
+        if let Some(version) = self.reference {
+            lines.push(format!("R {version} reference"));
+        }
+        if !self.signature.is_empty() {
+            lines.push(format!("({})", self.signature.join(", ")));
+        }
+        if !self.active.is_empty() {
+            lines.push(format!("Argument: {}", self.active));
+        }
+        lines.push(self.detail.clone());
+        if self.warning {
+            lines.extend(
+                self.choices
+                    .iter()
+                    .map(|(_, description)| description.clone()),
+            );
+        }
+        if !self.example.is_empty() {
+            lines.push(self.example.clone());
+        }
+        lines.join("\n")
+    }
+
+    pub fn is_active(&self, arg: &str) -> bool {
+        formal(arg) == self.active
+    }
+}
+
+#[derive(Default)]
+struct Call<'a> {
+    name: &'a str,
+    end: usize,
+    used: Vec<&'a str>,
+    position: usize,
+    named: Option<Range<usize>>,
+    start: usize,
+}
+
+// One substitution, insertion, deletion or adjacent transposition.
+fn nearby(a: &str, b: &str) -> bool {
+    if a.len() < 3 || !a.is_ascii() || !b.is_ascii() || a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    let i = common(a.as_bytes(), b.as_bytes(), false);
+    let (a, b) = (&a.as_bytes()[i..], &b.as_bytes()[i..]);
+    match a.len().cmp(&b.len()) {
+        std::cmp::Ordering::Less => a == &b[1..],
+        std::cmp::Ordering::Greater => &a[1..] == b,
+        _ => {
+            !a.is_empty()
+                && (a[1..] == b[1..]
+                    || a.len() > 1 && a[0] == b[1] && a[1] == b[0] && a[2..] == b[2..])
+        }
+    }
+}
+
+impl Source {
+    fn candidates(&self, at: usize, prefix: &str) -> impl Iterator<Item = &Function> {
+        let first = REFERENCE.partition_point(|f| f.name.as_str() < prefix);
+        let matches = REFERENCE[first..].partition_point(|f| f.name.starts_with(prefix));
+        self.functions
+            .iter()
+            .rev()
+            .filter(move |(pos, _)| *pos < at)
+            .map(|(_, f)| f)
+            .chain(&self.live)
+            .filter(move |f| f.name.starts_with(prefix))
+            .chain(&REFERENCE[first..first + matches])
+    }
+
+    fn lookup(&self, name: &str, at: usize) -> Option<&Function> {
+        let (package, name) = split_topic(name);
+        self.candidates(at, name)
+            .find(|f| f.name == name && package.is_none_or(|p| f.origin == p))
+    }
+
+    fn fix(&self, issue: &Issue) -> Card {
+        let found = &self.text[issue.byte..issue.byte + 1];
+        let (title, insert) = match issue.expected {
+            Some(c) => (format!("Replace {found} with {c}"), c.to_string()),
+            None => (format!("Remove {found}"), String::new()),
+        };
+        Card {
+            title: "Syntax error".into(),
+            detail: issue.message(),
+            choices: vec![(insert, title)],
+            replace: issue.byte..issue.byte + 1,
+            warning: true,
+            ..Card::default()
+        }
+    }
+
+    pub fn inspect(&self, byte: usize, hover: bool) -> Option<Card> {
+        if self.lines.is_empty() || !self.text.is_char_boundary(byte) {
+            return None;
+        }
+        if let Some(issue) = self
+            .issue(byte)
+            .or_else(|| byte.checked_sub(1).and_then(|b| self.issue(b)))
+        {
+            return Some(self.fix(issue));
+        }
+        let start = self.restart(self.row(byte));
+        let text = &self.text;
+        let mut calls = Vec::<Call>::new();
+        let mut last_name = None;
+        let mut word = None;
+        for (r, kind) in lex(&text[start..]) {
+            let r = start + r.start..start + r.end;
+            if r.start > byte || r.start == byte && !hover {
+                break;
+            }
+            if matches!(kind, Lexeme::Space | Lexeme::Newline) {
+                continue;
+            }
+            if kind == Lexeme::Comment && byte <= r.end {
+                return None;
+            }
+            if kind == Lexeme::Name && byte <= r.end && !text[r.clone()].starts_with('\x60') {
+                word = Some(r.clone());
+            }
+            if r.end > byte {
+                break;
+            }
+            match kind {
+                Lexeme::Open(c) => {
+                    let name = if c == '(' {
+                        last_name.clone().map_or("", |name| qualified(text, name))
+                    } else {
+                        ""
+                    };
+                    calls.push(Call {
+                        name,
+                        end: r.start,
+                        start: r.end,
+                        ..Call::default()
+                    });
+                }
+                Lexeme::Close => {
+                    calls.pop();
+                }
+                Lexeme::Comma => {
+                    if let Some(call) = calls.last_mut() {
+                        if let Some(name) = call.named.take() {
+                            call.used.push(&text[name]);
+                        } else {
+                            call.position += 1;
+                        }
+                        call.start = r.end;
+                    }
+                }
+                Lexeme::Operator if &text[r.clone()] == "=" => {
+                    if let Some(call) = calls.last_mut()
+                        && let Some(name) = last_name.clone()
+                        && name.start >= call.start
+                        && text[call.start..name.start].trim().is_empty()
+                    {
+                        call.named = Some(name);
+                    }
+                }
+                _ => {}
+            }
+            last_name = (kind == Lexeme::Name).then_some(r);
+        }
+        let word = word.unwrap_or(byte..byte);
+        let prefix = &text[word.start..byte];
+        let token = &text[word.clone()];
+        let after = text[word.end..].trim_start();
+        let mut card = Card {
+            replace: word.clone(),
+            ..Card::default()
+        };
+        if !token.is_empty() && after.starts_with('(') {
+            let name = qualified(text, word.clone());
+            if let Some(f) = self.lookup(name, byte) {
+                card.describe(f, "");
+                return Some(card);
+            }
+            if hover || byte == word.end {
+                return self.unknown(name, word);
+            }
+        }
+        if let Some(call) = calls.last()
+            && let Some(f) = self.lookup(call.name, byte)
+        {
+            let named = call.named.clone().or_else(|| {
+                (after.starts_with('=')
+                    && !after.starts_with("==")
+                    && !token.is_empty()
+                    && word.start >= call.start
+                    && text[call.start..word.start].trim().is_empty())
+                .then_some(word.clone())
+            });
+            let remaining = || {
+                f.parameters()
+                    .filter(|name| *name != "..." && !call.used.contains(name))
+            };
+            let mut active = f
+                .args
+                .iter()
+                .map(|a| formal(a))
+                .filter(|n| !call.used.contains(n))
+                .take_while(|n| *n != "...")
+                .nth(call.position)
+                .unwrap_or(if f.args.iter().any(|a| a == "...") {
+                    "..."
+                } else {
+                    ""
+                });
+            if let Some(range) = named {
+                let arg = &text[range.clone()];
+                if range == word && !f.parameters().any(|name| name == arg) && !hover {
+                    for candidate in remaining().filter(|n| n.starts_with(arg)) {
+                        card.choices.push((candidate.into(), f.detail(candidate)));
+                    }
+                    if let Some(candidate) = remaining().find(|n| n.starts_with(arg)) {
+                        card.describe(f, candidate);
+                        return Some(card);
+                    }
+                }
+                active = arg;
+                if call.used.contains(&arg) && f.parameters().any(|n| n == arg && n != "...") {
+                    card.title = format!("Repeated argument ‘{arg}’");
+                    card.detail = format!("{} already received this argument.", f.name);
+                    card.warning = true;
+                    card.replace = range;
+                    card.environment = f.origin == "Environment";
+                    return Some(card);
+                }
+                if f.unmatched(arg) {
+                    for candidate in remaining().filter(|n| nearby(arg, n)) {
+                        card.choices
+                            .push((candidate.into(), format!("Did you mean {candidate}?")));
+                    }
+                    if !card.choices.is_empty() || !f.args.iter().any(|a| a == "...") {
+                        card.title = format!("Check argument ‘{arg}’");
+                        card.environment = f.origin == "Environment";
+                        card.detail =
+                            format!("No matching parameter in the reference for {}.", f.name);
+                        card.warning = true;
+                        card.replace = range;
+                        return Some(card);
+                    }
+                }
+            } else if word.start >= call.start && text[call.start..word.start].trim().is_empty() {
+                for name in remaining().filter(|n| n.starts_with(prefix)) {
+                    card.choices.push((format!("{name} = "), f.detail(name)));
+                }
+                if !prefix.is_empty()
+                    && let Some(name) = remaining().find(|n| n.starts_with(prefix))
+                {
+                    active = name;
+                }
+            }
+            card.describe(f, active);
+            if prefix.is_empty() || !card.choices.is_empty() || hover || after.starts_with('=') {
+                return Some(card);
+            }
+        } else if prefix.is_empty()
+            && let Some(call) = calls.last()
+            && !call.name.is_empty()
+            && call.end + 1 == byte
+        {
+            let end = text[..call.end].trim_end().len();
+            return self.unknown(call.name, end - call.name.len()..end);
+        }
+        if !prefix.is_empty() && !text[..word.start].ends_with(['$', '@']) {
+            let (package, _) = split_topic(qualified(text, word.clone()));
+            for f in self
+                .candidates(byte, prefix)
+                .filter(|f| package.is_none_or(|p| p == f.origin))
+            {
+                let insert = if after.starts_with('(') {
+                    f.name.clone()
+                } else {
+                    format!("{}(", f.name)
+                };
+                if !card.choices.iter().any(|(s, _)| *s == insert) {
+                    if card.choices.is_empty() {
+                        card.describe(f, "");
+                    }
+                    card.choices
+                        .push((insert, format!("{} · {}", f.origin, f.summary)));
+                }
+            }
+        }
+        (!card.title.is_empty()).then_some(card)
+    }
+
+    fn unknown(&self, name: &str, range: Range<usize>) -> Option<Card> {
+        let (package, word) = split_topic(name);
+        if reserved(word) || name.is_empty() {
+            return None;
+        }
+        let mut card = Card {
+            title: format!("‘{name}’ is not indexed"),
+            detail: "It may be provided by a package or created at runtime.".into(),
+            replace: range.end - word.len()..range.end,
+            ..Card::default()
+        };
+        for f in self
+            .candidates(range.start, "")
+            .filter(|f| package.is_none_or(|p| p == f.origin) && nearby(word, &f.name))
+        {
+            card.environment |= f.origin == "Environment";
+            card.choices
+                .push((f.name.clone(), format!("Did you mean {}?", f.name)));
+        }
+        card.warning = !card.choices.is_empty();
+        Some(card)
+    }
+}
+
+pub fn identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_alphabetic()
+        || first == '.' && !chars.as_str().starts_with(|c: char| c.is_ascii_digit()))
+        && chars.all(|c| c.is_alphanumeric() || matches!(c, '.' | '_'))
+        && !reserved(name)
+}
+
+// Keep call context in the paint pass so a long call is not re-parsed at each '='.
+#[derive(Default)]
+pub(super) struct Spelling<'a> {
+    next: Option<&'a Function>,
+    calls: Vec<(
+        Option<&'a Function>,
+        std::collections::HashSet<&'a str>,
+        bool,
+    )>,
+}
+
+impl<'a> Spelling<'a> {
+    pub fn check(
+        &mut self,
+        source: &'a Source,
+        kind: Lexeme,
+        range: Range<usize>,
+        visible: bool,
+    ) -> bool {
+        if matches!(kind, Lexeme::Space | Lexeme::Newline | Lexeme::Comment) {
+            return false;
+        }
+        let next = self.next.take();
+        let mut suspect = false;
+        if kind == Lexeme::Name {
+            let after = source.text[range.end..].trim_start();
+            if after.starts_with('(') {
+                let name = qualified(&source.text, range.clone());
+                self.next = source.lookup(name, range.start);
+                suspect = visible
+                    && self.next.is_none()
+                    && source
+                        .unknown(name, range.clone())
+                        .is_some_and(|c| c.warning);
+            } else if after.starts_with('=')
+                && !after.starts_with("==")
+                && let Some((Some(f), used, true)) = self.calls.last_mut()
+            {
+                let arg = &source.text[range];
+                let first = used.insert(arg);
+                suspect = visible
+                    && if f.unmatched(arg) {
+                        !f.args.iter().any(|a| a == "...") || f.parameters().any(|n| nearby(arg, n))
+                    } else {
+                        !first && arg != "..."
+                    };
+            }
+        }
+        if let Some((_, _, at_start)) = self.calls.last_mut() {
+            *at_start = kind == Lexeme::Comma;
+        }
+        match kind {
+            Lexeme::Open(_) => self.calls.push((next, Default::default(), true)),
+            Lexeme::Close => {
+                self.calls.pop();
+            }
+            _ => {}
+        }
+        suspect
+    }
+}
+
+fn reserved(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "for"
+            | "while"
+            | "function"
+            | "switch"
+            | "return"
+            | "repeat"
+            | "in"
+            | "else"
+            | "break"
+            | "next"
+            | "TRUE"
+            | "FALSE"
+            | "NA"
+            | "NULL"
+            | "Inf"
+            | "NaN"
+    )
+}
+
+fn qualified(text: &str, name: Range<usize>) -> &str {
+    let before = &text[..name.start];
+    if before.ends_with(['$', '@']) {
+        return "";
+    }
+    if let Some(ns) = before.strip_suffix("::") {
+        let start = ns
+            .trim_end_matches(':')
+            .rfind(|c: char| !c.is_alphanumeric() && c != '.')
+            .map_or(0, |i| i + ns[i..].chars().next().unwrap().len_utf8());
+        return &text[start..name.end];
+    }
+    &text[name]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reuses_only_unchanged_top_level_suffixes() {
+        let mut s = Source::default();
+        for first in [
+            "",
+            "værdi <- r\"-(\n",
+            "# λ\n",
+            "a <- (\n",
+            "a <- )\n",
+            "g <- function(x) x\n",
+            "g <- function\n(x=1) x\n",
+            "g <- function\n(y=2) y\n",
+            "x\n\n",
+            "🐳",
+            "",
+        ] {
+            let code = format!("{first}# )\n f(']')\n x <- 2\n g(1]\n");
+            s.update(code.clone());
+            let mut fresh = Source::default();
+            fresh.update(code);
+            assert_eq!(s.lines, fresh.lines);
+            assert_eq!(s.issues, fresh.issues);
+            assert_eq!(s.functions, fresh.functions);
+            for issue in &s.issues {
+                assert_eq!(s.byte(issue.offset as u32), issue.byte);
+                assert_eq!(s.offset(issue.byte), issue.offset);
+                assert!(
+                    s.inspect(issue.byte, true)
+                        .unwrap()
+                        .evidence()
+                        .contains(&issue.message())
+                );
+            }
+        }
+        assert_eq!(s.issues.len(), 1);
+        assert!(s.paint(0..10).0.contains("class='wave'"));
+    }
+
+    #[test]
+    fn suggestions_follow_the_innermost_call_and_exact_names_after_dots() {
+        let mut s = Source::default();
+        let mut at_end = |code: &str| {
+            s.update(code.to_owned());
+            assert!(s.issues.is_empty());
+            s.inspect(code.len(), false).unwrap()
+        };
+        let local = at_end("f <- function(x, width = c(1,2), ...) x\nf(sum(1,2), wi");
+        assert_eq!(local.choices[0].0, "width = ");
+        assert!(local.is_active("width = c(1,2)"));
+        assert!(local.topic.is_none());
+        let data = at_end("utils::data('iris', pac");
+        assert_eq!(data.choices[0].0, "package = ");
+        assert!(data.detail.contains("package"));
+        assert!(data.example.starts_with("data("));
+        assert_eq!(data.topic.as_deref(), Some("utils::data"));
+        assert_eq!(at_end("data('iris', pakcage = ").choices[0].0, "package");
+        assert_eq!(at_end("maen(").choices[0].0, "mean");
+        assert!(
+            at_end("f <- function(x) { mea")
+                .choices
+                .iter()
+                .any(|(s, _)| s == "mean(")
+        );
+        assert!(
+            at_end("external(mea")
+                .choices
+                .iter()
+                .any(|(s, _)| s == "mean(")
+        );
+        assert!(at_end("sd(x, na.rm = FALSE, na.rm = ").warning);
+        assert!(!identifier("x); run()"));
+        assert!(!identifier("bad\nname"));
+        assert_eq!(at_end("mean(c(1, 2), na.").choices[0].0, "na.rm = ");
+        assert!(!at_end("sd(x, na.r = ").warning);
+        assert!(!at_end("data.frame(dynamic = ").warning);
+        assert!(at_end("mystery(").choices.is_empty());
+        assert_eq!(at_end("data('x,y', package = 'p', ").active, "...");
+    }
+}

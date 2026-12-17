@@ -166,6 +166,13 @@ test.suite('R sessions', {concurrency}, () => {
     assert.equal((await r.read()).output, r.pid + ' FALSE');
   });
 
+  test('function metadata preserves a quoted comma and never evaluates defaults', async t => {
+    const r = await start(t);
+    r.send('f <- function(x, `a, b` = stop("never"), ...) NULL');
+    const result = (await r.read()).result;
+    assert.equal(result.objects.find(o => o.name === 'f').preview, '(x, `a, b`, ...)');
+  });
+
   test('full reads refuse changing bindings before invoking them', async t => {
     const r = await start(t);
     r.send(

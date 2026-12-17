@@ -64,11 +64,11 @@ exports.run = async () => {
     trial.status('busy','R',session);
     assert.ok(trial.callback(owner,{id:5,running:true}));
     const interrupt = trial.respond(trial.active);
-    const request = {prompt:1,kind:'input',question:'local'};
-    assert.ok(trial.callback(owner,{id:5,...request}));
+    const prompt = {prompt:1,kind:'input',question:'local'};
+    assert.ok(trial.callback(owner,{id:5,...prompt}));
     receipt.reject(new Error('stale interrupt'));
     await assert.rejects(interrupt,/stale interrupt/);
-    assert.deepEqual(trial.panelState(panel).request,request);
+    assert.deepEqual(trial.panelState(panel).request,prompt);
     assert.equal(trial.panelState(undefined).request,undefined);
     assert.equal(trial.waitingFor,'input');
     trial.control = async () => { throw new Error('answer refused'); };

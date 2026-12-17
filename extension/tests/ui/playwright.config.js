@@ -18,6 +18,8 @@ module.exports = defineConfig({
   outputDir: join(scratch, 'results'),
   snapshotPathTemplate: '{testDir}/../../../.local/ui-baselines/{platform}/{arg}{ext}',
   updateSnapshots: 'none',
+  // Pixel baselines are reviewed on the owner's machine and are not tracked, so CI skips them.
+  ignoreSnapshots: !!process.env.CI,
   use: {
     viewport: {width: 1024, height: 640}, reducedMotion: 'reduce'
   }

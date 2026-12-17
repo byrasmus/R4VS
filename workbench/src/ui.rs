@@ -1,7 +1,7 @@
 use super::{
     HISTORY_LIMIT, byte_at_utf16, change, escape, execution, help, highlight, history_cursor,
     next_window, operator_insertion, pipe_operator, split_topic, toggle_comment, topic_at,
-    view_call,
+    view_call, {ALT, CTRL, Hotkey, META, SHIFT, Surface, shortcut},
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -1807,13 +1807,37 @@ fn insert_operator(id: &str, pipe: bool) {
     type_text(&editor, &insertion, &format!("insert {operator}"));
 }
 
-// RStudio uses Cmd on macOS and Ctrl elsewhere for its Ctrl and Cmd shortcuts.
-fn primary(event: &KeyboardEvent) -> bool {
-    let navigator = web_sys::window().unwrap().navigator();
-    if navigator.platform().is_ok_and(|p| p.starts_with("Mac")) {
-        event.meta_key() && !event.ctrl_key()
-    } else {
-        event.ctrl_key() && !event.meta_key()
+fn run_shortcut(hotkey: Hotkey, id: &str) {
+    if matches!(hotkey, Hotkey::ShowTerminal | Hotkey::Pane(_)) {
+        el("expand-data")
+            .set_attribute("aria-pressed", "false")
+            .unwrap();
+        el("desk").class_list().remove_1("zoom").unwrap();
+    }
+    match hotkey {
+        Hotkey::Run { advance } => {
+            show("console");
+            UI.with_borrow_mut(|ui| ui.execute(true, advance));
+        }
+        Hotkey::InsertAssignment => insert_operator(id, false),
+        Hotkey::InsertPipe => insert_operator(id, true),
+        Hotkey::CommentLines if id == "script" => toggle_comment_lines(),
+        Hotkey::CommentLines => {}
+        Hotkey::Help => {
+            let editor = area(id);
+            let position = editor.selection_start().unwrap().unwrap();
+            ask_help(topic_at(&editor.value(), position));
+        }
+        Hotkey::ClearConsole => clear_console(),
+        Hotkey::ShowTerminal => show("terminal"),
+        Hotkey::Pane("source") => focus(if el("data").hidden() {
+            "script"
+        } else {
+            "grid"
+        }),
+        Hotkey::Pane("console") => show_console(),
+        Hotkey::Pane("explorer") => send(Action::Explorer),
+        Hotkey::Pane(pane) => show_and_focus(pane),
     }
 }
 
@@ -1825,20 +1849,40 @@ fn keyboard(event: KeyboardEvent) {
     let id = target.id();
     let key = event.key();
     let ctrl = event.ctrl_key() || event.meta_key();
-    if target.closest("#terminal-screen").ok().flatten().is_some() {
+    let terminal = target.closest("#terminal-screen").ok().flatten().is_some();
+    let profile = UI.with_borrow(|ui| ui.keys);
+    let surface = match id.as_str() {
+        _ if terminal => Surface::Terminal,
+        "script" => Surface::Source,
+        "input" => Surface::Console,
+        _ => Surface::Other,
+    };
+    let modifiers = [
+        (event.ctrl_key(), CTRL),
+        (event.alt_key(), ALT),
+        (event.shift_key(), SHIFT),
+        (event.meta_key(), META),
+    ]
+    .into_iter()
+    .filter(|(held, _)| *held)
+    .fold(0, |all, (_, bit)| all | bit);
+    let mac = web_sys::window()
+        .unwrap()
+        .navigator()
+        .platform()
+        .is_ok_and(|p| p.starts_with("Mac"));
+    let command = profile
+        .then(|| shortcut(surface, &key, modifiers, mac))
+        .flatten();
+    if let Some(command) = command {
+        run_shortcut(command, &id);
+        event.prevent_default();
+        event.stop_propagation();
         return;
     }
-    let profile = UI.with_borrow(|ui| ui.keys);
-    let terminal_key = profile
-        && matches!(key.as_str(), "m" | "M")
-        && event.shift_key()
-        && event.alt_key()
-        && !ctrl;
-    if terminal_key || (profile && event.ctrl_key() && matches!(key.as_bytes(), [b'1'..=b'9'])) {
-        el("expand-data")
-            .set_attribute("aria-pressed", "false")
-            .unwrap();
-        el("desk").class_list().remove_1("zoom").unwrap();
+    // Every other key belongs to the shell.
+    if terminal {
+        return;
     }
     match (id.as_str(), key.as_str()) {
         (_, "Escape")
@@ -1853,29 +1897,10 @@ fn keyboard(event: KeyboardEvent) {
             el("desk").class_list().remove_1("zoom").unwrap();
             focus("zoom");
         }
-        _ if terminal_key => show("terminal"),
         ("filter", "Escape") => {
             field("filter").set_value("");
             UI.with_borrow(Ui::environment);
             focus("filter");
-        }
-        (_, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") if profile && event.ctrl_key() => {
-            match key.as_str() {
-                "1" => focus(if el("data").hidden() {
-                    "script"
-                } else {
-                    "grid"
-                }),
-                "2" => show_console(),
-                "3" => show_and_focus("help"),
-                "4" => show_and_focus("history"),
-                "5" if event.alt_key() || event.shift_key() || event.meta_key() => return,
-                "5" => send(Action::Explorer),
-                "6" => show_and_focus("plots"),
-                "7" => show_and_focus("packages"),
-                "8" => show_and_focus("environment"),
-                _ => show_and_focus("viewer"),
-            }
         }
         (id, "ArrowLeft" | "ArrowRight") if id.starts_with("tab-") => {
             let tabs = target.parent_element().unwrap();
@@ -1892,34 +1917,6 @@ fn keyboard(event: KeyboardEvent) {
             if !next.hidden() {
                 show_and_focus(next.id().trim_start_matches("tab-"));
             }
-        }
-        // Option+- types an en dash on macOS layouts.
-        ("script" | "input", "-" | "–")
-            if profile && event.alt_key() && !ctrl && !event.shift_key() =>
-        {
-            insert_operator(&id, false)
-        }
-        ("script" | "input", "m" | "M")
-            if profile && primary(&event) && event.shift_key() && !event.alt_key() =>
-        {
-            insert_operator(&id, true)
-        }
-        ("script" | "input", "c" | "C")
-            if profile && primary(&event) && event.shift_key() && !event.alt_key() =>
-        {
-            // In Console the key does nothing, rather than opening VS Code's external terminal.
-            if id == "script" {
-                toggle_comment_lines()
-            }
-        }
-        ("script", "Enter") if profile && (ctrl || event.alt_key()) => {
-            show("console");
-            UI.with_borrow_mut(|ui| ui.execute(true, !event.alt_key()));
-        }
-        ("script" | "input", "F1") if profile => {
-            let editor = area(&id);
-            let position = editor.selection_start().unwrap().unwrap();
-            ask_help(topic_at(&editor.value(), position));
         }
         ("topic", "Enter") => ask_help(field("topic").value().trim()),
         ("script", "s") if ctrl => UI.with_borrow_mut(|ui| {
@@ -1963,9 +1960,6 @@ fn keyboard(event: KeyboardEvent) {
                     id,
                 })
             });
-        }
-        ("input", "l") if profile && event.ctrl_key() && !event.alt_key() && !event.shift_key() => {
-            clear_console()
         }
         ("input", "ArrowUp" | "ArrowDown") => {
             let value = area("input").value();
@@ -2247,6 +2241,12 @@ pub fn mount() {
         let session = el("session");
         session.set_scroll_top(session.scroll_height());
     });
-    listen(&document, "keydown", keyboard);
+    // Capture, because the terminal handles keys at its own text area before they bubble,
+    // and pane shortcuts must not reach the shell or VS Code from there.
+    let keys = Closure::<dyn FnMut(KeyboardEvent)>::new(keyboard);
+    document
+        .add_event_listener_with_callback_and_bool("keydown", keys.as_ref().unchecked_ref(), true)
+        .unwrap();
+    keys.forget();
     splitters();
 }

@@ -239,6 +239,8 @@ test('Console keeps callback answers separate from commands and the next prompt'
   await expect(draft).toHaveValue('x <- 10');
   expect(await page.evaluate(() => window.execute?.code)).toBeUndefined();
   await state('busy',43);
+  // The state arrives as a message, so wait until it shows before pressing Escape.
+  await expect(interrupt).toBeVisible();
   await draft.press('Escape');
   expect(await page.evaluate(() => window.respond)).toMatchObject({execution:43,interrupt:true,prompt:undefined});
 });

@@ -8,7 +8,7 @@
 
 <p align="center">
   You and GitHub Copilot work in <b>the same live R session</b>.<br>
-  Same objects, same plots, same tables. Rust keeps a million rows feeling instant.
+  Same objects, same plots, same tables. Rust keeps queries on a million rows fast.
 </p>
 
 <p align="center">
@@ -26,6 +26,8 @@
 Most R tools add AI as a chat box beside your code. You paste output in, copy code back and hope it matches what you're running.
 
 R4VS works differently. GitHub Copilot connects to **the same R process you're using**. It looks at the plot on your screen, the table you've filtered and the code you've selected. It runs R in your session, and you watch the result show up in your own panes.
+
+The native tools behind these workflows ship today. End-to-end trials with a signed-in Copilot model are still in progress (see [Status](#status)).
 
 > **You:** *“My plot needs a title that explains the trend.”*
 >
@@ -57,7 +59,7 @@ For each surface above, Copilot uses **the same operations** you trigger by clic
 
 ## You stay in charge
 
-- **Native approvals.** Every inspection and every line of R goes through VS Code's own approval dialog. You see the session and the exact code before anything runs.
+- **Native approvals.** Reading your data and every line of R go through VS Code's own approval dialog. You see the session and the exact code before anything runs. Only the session status lookup, which shares no values, runs without asking.
 - **No acting on stale state.** If the plot, table, selection or session changes while a request waits for you, it is refused, never silently redirected.
 - **You choose what's shareable.** Turn individual surfaces on or off with `r4vs.sharedSurfaces`, or disable the tools entirely.
 - **No hidden limits.** When you approve sharing, nothing is quietly cut short: no sampling and no secret row caps.
@@ -73,7 +75,7 @@ An agent working at full speed needs a session that keeps up. A Rust supervisor 
 | --- | ---: | ---: |
 | Filter a numeric column | **8 ms** | **2 ms** |
 | Sort a numeric column | **23 ms** | **3 ms** |
-| Sort 10 million doubles | 267 ms p95 | **3 ms** |
+| Sort 10 million doubles | 267 ms p95 | **3 ms** p95 |
 | Sort a million distinct strings | 301 ms | **3 ms** |
 | Source round trip (`1+1`) | **1.2 ms** | |
 

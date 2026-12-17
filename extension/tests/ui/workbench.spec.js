@@ -104,6 +104,36 @@ test('RStudio operator keys type spaced assignment, pipe and ggplot + in Console
   await expect(script).toBeFocused();
 });
 
+test('Comment/Uncomment Lines toggles Source lines and selects them like RStudio', async ({page}) => {
+  const script = page.locator('#script');
+  const selection = () => script.evaluate(e => [e.selectionStart, e.selectionEnd, e.selectionDirection]);
+  await script.fill('ø <- 1\n  f()\nz');
+  await script.evaluate(e => e.setSelectionRange(1, 11, 'backward'));
+  await script.press('ControlOrMeta+Shift+C');
+  await expect(script).toHaveValue('# ø <- 1\n#   f()\nz');
+  expect(await selection()).toEqual([0, 16, 'forward']);
+  await expect.poll(() => page.evaluate(() => window.edit?.text)).toContain('# ø <- 1\n#');
+  await script.press('ControlOrMeta+Shift+C');
+  await expect(script).toHaveValue('ø <- 1\n  f()\nz');
+  expect(await selection()).toEqual([0, 12, 'forward']);
+  // A selection ending at a line start leaves that line alone.
+  await script.evaluate(e => e.setSelectionRange(0, 7));
+  await script.press('ControlOrMeta+Shift+C');
+  await expect(script).toHaveValue('# ø <- 1\n  f()\nz');
+  expect(await selection()).toEqual([0, 9, 'forward']);
+  // One line keeps its selection and direction, shifted by the marker.
+  await script.evaluate(e => e.setSelectionRange(12, 13, 'backward'));
+  await script.press('ControlOrMeta+Shift+C');
+  await expect(script).toHaveValue('# ø <- 1\n  # f()\nz');
+  expect(await selection()).toEqual([14, 15, 'backward']);
+  // Console swallows the key so VS Code does not open an external terminal.
+  const input = page.locator('#input');
+  await input.fill('x');
+  await input.press('ControlOrMeta+Shift+C');
+  await expect(input).toHaveValue('x');
+  await expect(script).toHaveValue('# ø <- 1\n  # f()\nz');
+});
+
 test('only plain Console Escape targets the current Shiny launch and preserves the draft', async ({page}) => {
   const input = page.locator('#input');
   const notify = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);

@@ -1,6 +1,7 @@
 use super::{
     HISTORY_LIMIT, byte_at_utf16, change, escape, execution, help, highlight, history_cursor,
-    next_window, operator_insertion, pipe_operator, split_topic, topic_at, view_call,
+    next_window, operator_insertion, pipe_operator, split_topic, toggle_comment, topic_at,
+    view_call,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -1740,7 +1741,55 @@ fn clear_console() {
 }
 
 // The editing command replaces the selection like typing does, so the change takes the
-// normal input path and joins the editor's undo history.
+// normal input path and joins the editor's undo history. VS Code webviews run Chromium,
+// which implements insertText for text areas. Report a refusal instead of dropping the key.
+fn type_text(editor: &HtmlTextAreaElement, text: &str, action: &str) -> bool {
+    let document: web_sys::HtmlDocument = editor.owner_document().unwrap().unchecked_into();
+    let typed = document
+        .exec_command_with_show_ui_and_value("insertText", false, text)
+        .unwrap_or(false);
+    if !typed {
+        append("error", &format!("Could not {action} here."));
+    }
+    typed
+}
+
+fn toggle_comment_lines() {
+    let editor = area("script");
+    let text = editor.value();
+    let start = editor.selection_start().ok().flatten().unwrap_or_default();
+    let end = editor.selection_end().ok().flatten().unwrap_or_default();
+    let (from, to) = (byte_at_utf16(&text, start), byte_at_utf16(&text, end));
+    let original = editor
+        .selection_direction()
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let (block, replaced, selection) = toggle_comment(&text, from, to);
+    // Text before the block is unchanged, so count UTF-16 offsets from its start.
+    let base = text[..block.start].encode_utf16().count() as u32;
+    let length = text[block.clone()].encode_utf16().count() as u32;
+    editor.set_selection_range(base, base + length).unwrap();
+    // RStudio selects the whole lines it replaced. A single line keeps its selection and
+    // direction, and a refused edit restores the user's selection as it was.
+    let multiline = text[from..to].contains('\n');
+    let (start, end, direction) = if type_text(&editor, &replaced, "comment these lines") {
+        let text = editor.value();
+        let at = |byte: usize| base + text[block.start..byte].encode_utf16().count() as u32;
+        let direction = if multiline {
+            "forward".into()
+        } else {
+            original
+        };
+        (at(selection.start), at(selection.end), direction)
+    } else {
+        (start, end, original)
+    };
+    editor
+        .set_selection_range_with_direction(start, end, &direction)
+        .unwrap();
+}
+
 fn insert_operator(id: &str, pipe: bool) {
     let editor = area(id);
     let text = editor.value();
@@ -1755,15 +1804,7 @@ fn insert_operator(id: &str, pipe: bool) {
         "<-"
     };
     let insertion = operator_insertion(&text[..cursor], start != end, operator);
-    let document: web_sys::HtmlDocument = editor.owner_document().unwrap().unchecked_into();
-    // VS Code webviews run Chromium, which implements insertText for text areas. Report a
-    // refusal instead of dropping the key silently.
-    let inserted = document
-        .exec_command_with_show_ui_and_value("insertText", false, &insertion)
-        .unwrap_or(false);
-    if !inserted {
-        append("error", &format!("Could not insert {operator} here."));
-    }
+    type_text(&editor, &insertion, &format!("insert {operator}"));
 }
 
 // RStudio uses Cmd on macOS and Ctrl elsewhere for its Ctrl and Cmd shortcuts.
@@ -1862,6 +1903,14 @@ fn keyboard(event: KeyboardEvent) {
             if profile && primary(&event) && event.shift_key() && !event.alt_key() =>
         {
             insert_operator(&id, true)
+        }
+        ("script" | "input", "c" | "C")
+            if profile && primary(&event) && event.shift_key() && !event.alt_key() =>
+        {
+            // In Console the key does nothing, rather than opening VS Code's external terminal.
+            if id == "script" {
+                toggle_comment_lines()
+            }
         }
         ("script", "Enter") if profile && (ctrl || event.alt_key()) => {
             show("console");

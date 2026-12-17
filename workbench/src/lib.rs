@@ -548,6 +548,92 @@ fn pipe_operator(text: &str, position: usize, native: bool) -> &'static str {
     }
 }
 
+// The leading whitespace that the lines share, compared character by character. A line
+// that has ended counts as a space, like RStudio's common prefix with phantom whitespace.
+fn shared_indent(lines: &[&str]) -> String {
+    let mut columns: Vec<_> = lines.iter().map(|line| line.chars()).collect();
+    let mut indent = String::new();
+    loop {
+        let column: Vec<Option<char>> = columns.iter_mut().map(Iterator::next).collect();
+        if column.iter().all(Option::is_none) {
+            return indent;
+        }
+        let c = column[0].unwrap_or(' ');
+        if !c.is_whitespace() || column.iter().any(|other| other.unwrap_or(' ') != c) {
+            return indent;
+        }
+        indent.push(c);
+    }
+}
+
+// Comment or uncomment the selected lines like RStudio's Comment/Uncomment Lines in an R
+// file. A selection ending at the start of a later line leaves that line alone. Lines are
+// uncommented only when every line from the first to the last written one starts with #,
+// so a blank line inside a block comments it again. Commenting puts `# ` after the
+// whitespace the written lines share, on blank lines too. A roxygen line switches the
+// marker to `#'`. Uncommenting removes the marker and one whitespace character after it,
+// re-indents to the shared whitespace and trims the end. Returns the replaced block, its
+// new text and the new selection as byte offsets: the whole block, or on a single line the
+// same columns shifted by the change.
+fn toggle_comment(text: &str, start: usize, end: usize) -> (Range<usize>, String, Range<usize>) {
+    let first = text[..start].rfind('\n').map_or(0, |i| i + 1);
+    let single = !text[start..end].contains('\n');
+    let skip_last = !single && text[..end].ends_with('\n');
+    let stop = if skip_last { end - 1 } else { end };
+    let last = text[stop..].find('\n').map_or(text.len(), |i| stop + i);
+    let lines: Vec<&str> = text[first..last].split('\n').collect();
+    let blank = |line: &&str| line.trim().is_empty();
+    let written: Vec<&str> = lines.iter().copied().filter(|line| !blank(line)).collect();
+    let indent = shared_indent(if written.is_empty() { &lines } else { &written });
+    let from = lines.iter().position(|line| !blank(line)).unwrap_or(0);
+    let to = lines
+        .iter()
+        .rposition(|line| !blank(line))
+        .map_or(lines.len(), |i| i + 1);
+    let counted = &lines[from..to];
+    let comment = counted.iter().any(|line| !line.trim().starts_with('#'));
+    let roxygen = counted
+        .iter()
+        .any(|line| line.trim().starts_with('@') || line.trim().starts_with("#'"));
+    let marker = if roxygen { "#'" } else { "#" };
+    let mut replaced = String::with_capacity(last - first + lines.len() * (indent.len() + 3));
+    for line in &lines {
+        if comment {
+            let rest = line
+                .char_indices()
+                .nth(indent.chars().count())
+                .map_or("", |(i, _)| &line[i..]);
+            write!(replaced, "{indent}{marker} {rest}").unwrap();
+        } else if let Some(at) = line.find(marker).filter(|_| !blank(line)) {
+            let rest = &line[at + marker.len()..];
+            let rest = rest.strip_prefix([' ', '\t', '\r', '\x0c']).unwrap_or(rest);
+            replaced.push_str(format!("{indent}{rest}").trim_end());
+        } else if !blank(line) {
+            // RStudio joins such a line, as `# x` under a roxygen marker, to the next one.
+            // Keeping it on its own line loses nothing.
+            replaced.push_str(line);
+        }
+        replaced.push('\n');
+    }
+    replaced.pop();
+    let selection = if single {
+        let line = first..first + replaced.len();
+        let shift = |position: usize| {
+            let mut moved = (position + replaced.len())
+                .saturating_sub(last - first)
+                .clamp(line.start, line.end);
+            while !replaced.is_char_boundary(moved - first) {
+                moved -= 1;
+            }
+            moved
+        };
+        shift(start)..shift(end)
+    } else {
+        first..first + replaced.len() + usize::from(skip_last)
+    };
+    (first..last, replaced, selection)
+}
+
 fn change<'a>(old: &str, new: &'a str) -> (usize, usize, &'a str) {
     let equal = |(a, b): &(char, char)| a == b;
     let prefix: usize = old
@@ -706,6 +792,49 @@ mod tests {
         assert_eq!(pipe_operator(text, 0, true), "|>");
         assert_eq!(pipe_operator(text, 13, true), "+");
         assert_eq!(pipe_operator("ø <- ggplot(df)", 16, true), "+");
+    }
+    #[test]
+    fn comment_lines_toggle_like_rstudio() {
+        let toggle = |text: &str, start: usize, end: usize| {
+            let (block, replaced, selection) = toggle_comment(text, start, end);
+            let mut result = text.to_owned();
+            result.replace_range(block, &replaced);
+            (result, selection)
+        };
+        // The caret line only, and the caret moves with the text.
+        assert_eq!(
+            toggle("a\nx <- 1\nb", 2, 2),
+            ("a\n# x <- 1\nb".into(), 4..4)
+        );
+        assert_eq!(
+            toggle("a\n# x <- 1\nb", 4, 4),
+            ("a\nx <- 1\nb".into(), 2..2)
+        );
+        // Shared whitespace, a blank line commented too, a selection ending at a line start
+        // left alone, and the whole block selected afterwards.
+        let text = "if (a) {\n    f()\n\n  g()\n}\nz";
+        let (commented, selection) = toggle(text, 9, 24);
+        assert_eq!(commented, "if (a) {\n  #   f()\n  # \n  # g()\n}\nz");
+        assert_eq!(selection, 9..32);
+        assert_eq!(toggle(&commented, 9, 32), (text.into(), 9..24));
+        // A blank or uncommented line inside a block comments every line again.
+        assert_eq!(toggle("# a\n\n# b", 0, 8).0, "# # a\n# \n# # b");
+        assert_eq!(toggle("# a\nb", 0, 5).0, "# # a\n# b");
+        // Roxygen lines keep their #' marker both ways.
+        assert_eq!(toggle("#' @param x\n#' value", 0, 20).0, "@param x\nvalue");
+        assert_eq!(toggle("@param x", 0, 0).0, "#' @param x");
+        assert_eq!(toggle("#' a\n# b", 0, 8).0, "a\n# b");
+        // Exact indents, tabs and Unicode spaces are kept, not rounded. Uncommenting removes
+        // one space and re-indents to the shared whitespace.
+        assert_eq!(toggle("   ø", 0, 0).0, "   # ø");
+        assert_eq!(toggle("\tx\n  y", 0, 6).0, "# \tx\n#   y");
+        assert_eq!(toggle("\u{3000}x", 0, 0).0, "\u{3000}# x");
+        assert_eq!(toggle("#  x", 0, 0).0, " x");
+        assert_eq!(toggle("  # a\n    # b", 0, 12).0, "  a\n  b");
+        assert_eq!(toggle("# x   ", 6, 6), ("x".into(), 1..1));
+        // A caret inside the removed marker stays at the line start.
+        assert_eq!(toggle("a\n# x", 3, 3), ("a\nx".into(), 2..2));
+        assert_eq!(toggle("", 0, 0), ("# ".into(), 2..2));
     }
     #[test]
     fn edits_use_document_offsets() {

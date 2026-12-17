@@ -832,6 +832,8 @@ mod tests {
         assert_eq!(toggle("#  x", 0, 0).0, " x");
         assert_eq!(toggle("  # a\n    # b", 0, 12).0, "  a\n  b");
         assert_eq!(toggle("# x   ", 6, 6), ("x".into(), 1..1));
+        // A caret inside the removed marker stays at the line start.
+        assert_eq!(toggle("a\n# x", 3, 3), ("a\nx".into(), 2..2));
         assert_eq!(toggle("", 0, 0), ("# ".into(), 2..2));
     }
     #[test]

@@ -1763,27 +1763,30 @@ fn toggle_comment_lines() {
     let start = editor.selection_start().ok().flatten().unwrap_or_default();
     let end = editor.selection_end().ok().flatten().unwrap_or_default();
     let (from, to) = (byte_at_utf16(&text, start), byte_at_utf16(&text, end));
-    // RStudio selects the whole lines it replaced. A single line keeps its selection.
-    let direction = if text[from..to].contains('\n') {
-        "forward".to_owned()
-    } else {
-        editor
-            .selection_direction()
-            .ok()
-            .flatten()
-            .unwrap_or_default()
-    };
+    let original = editor
+        .selection_direction()
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     let (block, replaced, selection) = toggle_comment(&text, from, to);
     // Text before the block is unchanged, so count UTF-16 offsets from its start.
     let base = text[..block.start].encode_utf16().count() as u32;
     let length = text[block.clone()].encode_utf16().count() as u32;
     editor.set_selection_range(base, base + length).unwrap();
-    let (start, end) = if type_text(&editor, &replaced, "comment these lines") {
+    // RStudio selects the whole lines it replaced. A single line keeps its selection and
+    // direction, and a refused edit restores the user's selection as it was.
+    let multiline = text[from..to].contains('\n');
+    let (start, end, direction) = if type_text(&editor, &replaced, "comment these lines") {
         let text = editor.value();
         let at = |byte: usize| base + text[block.start..byte].encode_utf16().count() as u32;
-        (at(selection.start), at(selection.end))
+        let direction = if multiline {
+            "forward".into()
+        } else {
+            original
+        };
+        (at(selection.start), at(selection.end), direction)
     } else {
-        (start, end)
+        (start, end, original)
     };
     editor
         .set_selection_range_with_direction(start, end, &direction)

@@ -1,0 +1,53 @@
+# Runs the same local PR check on every pull request to main. The ruleset requires it before merge.
+name: Check
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  check-pr:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      # Test the PR head itself, like the local check. Full history provides refs/remotes/origin/main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+      - uses: r-lib/actions/setup-r@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2
+        with:
+          r-version: 4.4.2
+      - name: Install R packages
+        run: Rscript -e "p <- c('jsonlite', 'ggplot2', 'shiny'); install.packages(p); stopifnot(all(sapply(p, requireNamespace)))"
+      # Match the local toolchain so a new Rust release cannot fail Clippy on unchanged code.
+      - name: Install Rust 1.100.1
+        run: rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt --target wasm32-unknown-unknown
+      - name: Select Rust 1.100.1
+        run: rustup default 1.100.1
+      - name: Install wasm-bindgen matching Cargo.lock
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Select-String -Path Cargo.lock -Pattern '^name = "wasm-bindgen"$' -Context 0,1).Context.PostContext[0] -replace '^version = "(.+)"$', '$1'
+          $name = "wasm-bindgen-$version-x86_64-pc-windows-msvc"
+          $dir = Join-Path $env:RUNNER_TEMP 'wasm-bindgen'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Invoke-WebRequest "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$version/$name.tar.gz" -OutFile "$dir/$name.tar.gz"
+          & "$env:SystemRoot\System32\tar.exe" -xzf "$dir/$name.tar.gz" -C $dir
+          if ($LASTEXITCODE) { throw 'Could not extract wasm-bindgen.' }
+          Add-Content $env:GITHUB_PATH "$dir/$name"
+      - name: Install extension dependencies
+        run: npm ci --prefix extension
+      - name: Install Playwright Chromium
+        run: npx --prefix extension playwright install chromium
+      - name: Check PR
+        run: npm --prefix extension run check:pr

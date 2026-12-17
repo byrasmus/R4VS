@@ -28,13 +28,33 @@ struct Line {
 
 #[derive(Default)]
 pub struct Source {
-    pub text: std::rc::Rc<String>,
+    pub text: String,
     lines: Vec<Line>,
     pub issues: Vec<Issue>,
     functions: Vec<(usize, Function)>,
     pub live: Vec<Function>,
     pub libraries: Vec<reference::Library>,
     pub attached: Vec<String>,
+}
+
+// UTF-16 replacement in the acknowledged document and its end in the draft.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub struct Edit {
+    pub from: usize,
+    pub to: usize,
+    pub end: usize,
+}
+
+impl Edit {
+    // Merge edits made while the host is acknowledging an earlier edit.
+    // Only the two unchanged ends still correspond to the older document.
+    pub fn then(self, next: Edit) -> Edit {
+        Edit {
+            from: self.from.min(next.from),
+            to: self.to + next.to.saturating_sub(self.end),
+            end: next.end + self.end.saturating_sub(next.to),
+        }
+    }
 }
 
 fn closer(open: char) -> char {
@@ -72,17 +92,33 @@ impl Source {
         line.offset + self.text[line.byte..byte].encode_utf16().count()
     }
 
-    pub fn change(&self, old: &str) -> (usize, usize, &str) {
-        let new = &self.text;
-        let prefix = old.floor_char_boundary(common(old.as_bytes(), new.as_bytes(), false));
-        let same = common(&old.as_bytes()[prefix..], &new.as_bytes()[prefix..], true);
-        let end = old.ceil_char_boundary(old.len() - same);
-        let from = self.offset(prefix);
-        (
-            from,
-            from + old[prefix..end].encode_utf16().count(),
-            &new[prefix..new.len() - (old.len() - end)],
-        )
+    pub fn inserted(&self, edit: Edit) -> &str {
+        &self.text[self.byte(edit.from as u32)..self.byte(edit.end as u32)]
+    }
+
+    // A native insertion or deletion leaves a collapsed caret just after
+    // the replacement. The remaining suffix is unchanged, even for graphemes.
+    pub fn input(&mut self, caret: u32, length: u32, insert: &str) -> Option<Edit> {
+        if self.lines.is_empty() || insert.contains('\r') {
+            return None;
+        }
+        let old_len = self.text.len();
+        let end = caret as usize;
+        let from = end.checked_sub(insert.encode_utf16().count())?;
+        let to = self
+            .offset(old_len)
+            .checked_sub(length.checked_sub(caret)? as usize)?;
+        if to < from || (insert.is_empty() && to == from) {
+            return None;
+        }
+        let start = self.byte(from as u32);
+        let stop = self.byte(to as u32);
+        if self.offset(start) != from || self.offset(stop) != to {
+            return None;
+        }
+        self.text.replace_range(start..stop, insert);
+        self.rescan(old_len, start, old_len - stop);
+        Some(Edit { from, to, end })
     }
 
     fn restart(&self, mut row: usize) -> usize {
@@ -92,22 +128,37 @@ impl Source {
         self.lines[row].byte
     }
 
-    // Only resume at a newline outside all strings and delimiters. A quote edit
-    // can change the meaning of every subsequent line, even with identical text.
-    pub fn update(&mut self, text: String) {
+    pub fn update(&mut self, text: String) -> Option<Edit> {
         if self.lines.is_empty() {
             self.lines.push(Line {
                 restart: true,
                 ..Line::default()
             });
         }
-        let old = std::mem::replace(&mut self.text, text.into());
-        let text = &self.text;
-        let prefix = common(old.as_bytes(), text.as_bytes(), false);
+        let old = &self.text;
+        let prefix = old.floor_char_boundary(common(old.as_bytes(), text.as_bytes(), false));
         if prefix == old.len() && prefix == text.len() {
-            return;
+            return None;
         }
-        let suffix = common(&old.as_bytes()[prefix..], &text.as_bytes()[prefix..], true);
+        let same = common(&old.as_bytes()[prefix..], &text.as_bytes()[prefix..], true);
+        let stop = old.ceil_char_boundary(old.len() - same);
+        let old_len = old.len();
+        let suffix = old_len - stop;
+        let from = self.offset(prefix);
+        let to = self.offset(stop);
+        self.text = text;
+        self.rescan(old_len, prefix, suffix);
+        Some(Edit {
+            from,
+            to,
+            end: self.offset(self.text.len() - suffix),
+        })
+    }
+
+    // Only resume at a newline outside all strings and delimiters. A quote edit
+    // can change the meaning of every subsequent line, even with identical text.
+    fn rescan(&mut self, old_len: usize, prefix: usize, suffix: usize) {
+        let text = &self.text;
         let start = self.restart(self.row(prefix));
         let first = self.row(start);
         let mut lines = Vec::new();
@@ -116,7 +167,7 @@ impl Source {
         let mut stack = Vec::new();
         let mut offset = self.lines[first].offset;
         let mut resume = self.lines.len();
-        let mut end = old.len();
+        let mut end = old_len;
         let mut delta = 0;
         let mut line_start = start;
         let mut declaration = false;
@@ -162,7 +213,7 @@ impl Source {
                     }
                 }
                 if restart && line_start >= text.len() - suffix {
-                    let before = old.len() - (text.len() - line_start);
+                    let before = old_len - (text.len() - line_start);
                     if let Ok(index) = self.lines.binary_search_by_key(&before, |l| l.byte)
                         && self.lines[index].restart
                     {
@@ -176,7 +227,7 @@ impl Source {
                 offset += token.encode_utf16().count();
             }
         }
-        let bytes = text.len() as isize - old.len() as isize;
+        let bytes = text.len() as isize - old_len as isize;
         if bytes != 0 || delta != 0 {
             for l in &mut self.lines[resume..] {
                 l.byte = l.byte.saturating_add_signed(bytes);
@@ -856,6 +907,43 @@ fn qualified(text: &str, name: Range<usize>) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn edits_keep_the_draft_allocation_and_merge_across_unacknowledged_ranges() {
+        let mut s = Source::default();
+        let original = "æ\nf(🐧)\nx";
+        let mut text = String::with_capacity(80);
+        text.push_str(original);
+        let ptr = text.as_ptr();
+        s.update(text);
+        let mut merged = None::<Edit>;
+        for (caret, insert, expected) in [
+            (7, "]", "æ\nf(🐧]\nx"),
+            (2, "å", "æå\nf(🐧]\nx"),
+            (5, "", "æå\nf(]\nx"),
+            (8, "💡", "æå\nf(]💡\nx"),
+            (3, "\n", "æå\nf(]💡\nx"),
+        ] {
+            let edit = s
+                .input(caret, expected.encode_utf16().count() as u32, insert)
+                .unwrap();
+            assert_eq!(s.text, expected);
+            assert_eq!(s.text.as_ptr(), ptr);
+            let combined = merged.map_or(edit, |prior| prior.then(edit));
+            let mut applied = original.to_owned();
+            applied.replace_range(
+                byte_at_utf16(original, combined.from as u32)
+                    ..byte_at_utf16(original, combined.to as u32),
+                s.inserted(combined),
+            );
+            assert_eq!(applied, expected);
+            merged = Some(combined);
+            let mut fresh = Source::default();
+            fresh.update(expected.into());
+            assert_eq!(s.lines, fresh.lines);
+            assert_eq!(s.issues, fresh.issues);
+        }
+    }
+
     #[test]
     fn installed_usage_is_qualified_and_respects_the_search_path() {
         let mut s = Source::default();

@@ -48,7 +48,9 @@ test.beforeEach(async ({page}) => {
           window.shell = message;
         } else if (message.type === 'edit') {
           window.edit = message;
-          window.postMessage({type: 'ack', version: message.version + 1}, location.origin);
+          if (!window.holdEdit) window.postMessage({type: 'ack', version: message.version + 1}, location.origin);
+        } else if (message.type === 'save') {
+          window.savedVersion = window.edit.version;
         } else if (message.type === 'feedback') {
           window.feedback = message;
         } else if (message.type === 'plotSize') {
@@ -495,6 +497,50 @@ test('Terminal stays in the Console pane and rejects output from the previous sh
   await post({id: await page.evaluate(() => window.shell.id), bytes: 'new shell'});
   await expect(screen).toContainText('new shell');
   await expect(screen).not.toContainText('late');
+});
+
+test('Source transfers native edits without rereading the textarea and resyncs undo', async ({page}) => {
+  const script = page.locator('#script');
+  await script.fill('# ø🌊\nmean(x)');
+  await script.evaluate(el => {
+    const descriptor = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+    window.fullReads = 0;
+    Object.defineProperty(el, 'value', {
+      ...descriptor,
+      get() {
+        window.fullReads++;
+        return descriptor.get.call(this);
+      }
+    });
+  });
+  await script.press('End');
+  await script.press('Backspace');
+  await script.press(']');
+  await expect(page.locator('.wave')).toHaveText(']');
+  await expect.poll(() => page.evaluate(() => window.edit.text)).toBe(']');
+  expect(await page.evaluate(() => window.fullReads)).toBe(0);
+  await script.press('ControlOrMeta+z');
+  await expect(page.locator('.wave')).toHaveCount(0);
+  await expect(script).toHaveValue('# ø🌊\nmean(x');
+});
+
+test('Source drains a queued save only after the right host acknowledgement', async ({page}) => {
+  const script = page.locator('#script');
+  await page.evaluate(() => {
+    window.holdEdit = true;
+  });
+  await script.fill('x');
+  await script.press('y');
+  await script.press('Backspace');
+  await script.press('ControlOrMeta+s');
+  const ack = step =>
+    page.evaluate(step => {
+      window.dispatchEvent(new MessageEvent('message', {data: {type: 'ack', version: window.edit.version + step}}));
+      return window.savedVersion;
+    }, step);
+  expect(await ack(2)).toBeUndefined();
+  expect(await ack(1)).toBe(0);
+  await expect(script).toHaveValue('x');
 });
 
 test('Source checks and fixes calls locally, even before the host acknowledges an edit', async ({page}) => {

@@ -861,8 +861,10 @@ mod tests {
     #[test]
     fn edits_use_document_offsets() {
         let mut source = source::Source::default();
-        source.update("🐧\r\nå <- 1".into());
-        assert_eq!(source.change("🐧\r\nø <- 1"), (4, 5, "å"));
-        assert_eq!(source.change("🐧\r\nå <- 1abc"), (10, 13, ""));
+        source.update("🐧\r\nø <- 1abc".into());
+        let edit = source.update("🐧\r\nå <- 1abc".into()).unwrap();
+        assert_eq!((edit.from, edit.to, source.inserted(edit)), (4, 5, "å"));
+        let edit = source.update("🐧\r\nå <- 1".into()).unwrap();
+        assert_eq!((edit.from, edit.to, source.inserted(edit)), (10, 13, ""));
     }
 }

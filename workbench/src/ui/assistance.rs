@@ -192,7 +192,7 @@ impl Ui {
 
     // Only the acknowledged document can supply host diagnostics or a tool target.
     pub(super) fn feedback(&self, changed: bool, (start, end): (u32, u32)) {
-        if self.pending.is_some() || !el("conflict").hidden() || self.hints.composing {
+        if self.pending || !el("conflict").hidden() || self.hints.composing {
             return;
         }
         let caret = (start == end).then_some(start as usize);
@@ -512,9 +512,26 @@ pub(super) fn mount() {
                 .class_list()
                 .toggle_with_force("composing", ui.hints.composing)
                 .unwrap();
-            ui.source.update(area("script").value());
-            ui.draw_source();
             let cursor = selection();
+            let script = area("script");
+            let delta = if event.is_trusted() && !event.is_composing() && cursor.0 == cursor.1 {
+                match event.input_type().as_str() {
+                    "insertText" => event.data().filter(|s| !s.is_empty()),
+                    "insertLineBreak" => Some("\n".into()),
+                    "deleteContentBackward" | "deleteContentForward" => Some(String::new()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            // Undo, paste, composition and synthetic edits can replace arbitrary ranges.
+            let edit = delta
+                .and_then(|s| ui.source.input(cursor.0, script.text_length(), &s))
+                .or_else(|| ui.source.update(script.value()));
+            if let Some(edit) = edit {
+                ui.dirty = Some(ui.dirty.map_or(edit, |prior| prior.then(edit)));
+            }
+            ui.draw_source();
             ui.hints.cursor = Some(cursor);
             ui.show_card(ui.source.byte(cursor.0), false);
             ui.sync_edit();

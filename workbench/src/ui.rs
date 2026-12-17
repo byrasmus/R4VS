@@ -416,9 +416,9 @@ struct Ui {
     source: crate::source::Source,
     hints: assistance::Hints,
     version: u32,
-    synced: std::rc::Rc<String>,
+    dirty: Option<crate::source::Edit>,
     selection: Option<(u32, u32, u32)>,
-    pending: Option<std::rc::Rc<String>>,
+    pending: bool,
     save: bool,
     keys: bool,
     shortcuts: Option<Keymap>,
@@ -610,7 +610,7 @@ use viewer::{column_tools, mode, step, viewer_events};
 
 impl Ui {
     fn publish_selection(&mut self, (start, end): (u32, u32)) {
-        let selected = start < end && self.pending.is_none() && el("conflict").hidden();
+        let selected = start < end && !self.pending && el("conflict").hidden();
         let next = selected.then_some((self.version, start, end));
         if self.selection != next {
             self.selection = next;
@@ -623,19 +623,21 @@ impl Ui {
     }
 
     fn sync_edit(&mut self) {
-        if self.pending.is_some() || !el("conflict").hidden() {
+        if self.pending || !el("conflict").hidden() {
             return;
         }
-        let text = &self.source.text;
-        if text != &self.synced {
-            let (from, to, insert) = self.source.change(&self.synced);
+        if let Some(edit) = self
+            .dirty
+            .take()
+            .filter(|e| e.from != e.to || e.from != e.end)
+        {
             send(Action::Edit {
                 version: self.version,
-                from,
-                to,
-                text: insert,
+                from: edit.from,
+                to: edit.to,
+                text: self.source.inserted(edit),
             });
-            self.pending = Some(text.clone());
+            self.pending = true;
         } else if self.save {
             self.save = false;
             send(Action::Save);
@@ -1526,33 +1528,34 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             version,
             crlf,
         } => {
-            if ui.pending.is_some()
-                && text
-                    != area("script")
-                        .value()
-                        .replace('\n', if crlf { "\r\n" } else { "\n" })
-            {
+            let text = if crlf || text.contains('\r') {
+                text.replace("\r\n", "\n").replace('\r', "\n")
+            } else {
+                text
+            };
+            if ui.pending && text != ui.source.text {
                 el("conflict").set_hidden(false);
                 ui.hints.dismiss();
                 return;
             }
             ui.version = version;
-            ui.pending = None;
+            ui.pending = false;
+            ui.dirty = None;
             let script = area("script");
             let pos = script.selection_start().unwrap().unwrap_or_default();
             script.set_value(&text);
             script.set_selection_range(pos, pos).unwrap();
             let cursor = assistance::selection();
             ui.publish_selection(cursor);
-            ui.source.update(script.value());
-            ui.synced = ui.source.text.clone();
+            ui.source.update(text);
             ui.hints.dismiss();
             ui.source_viewport();
+            ui.sync_edit();
             ui.feedback(true, cursor);
         }
         Message::Ack { version } => {
-            if let Some(text) = ui.pending.take() {
-                ui.synced = text;
+            if ui.pending && ui.version.checked_add(1) == Some(version) {
+                ui.pending = false;
                 ui.version = version;
                 ui.sync_edit();
                 let cursor = assistance::selection();

@@ -259,6 +259,15 @@ test('Terminal stays in the Console pane and rejects output from the previous sh
   await expect(draft).toHaveValue('sum(x,');
   await draft.press('Shift+Alt+m');
   await expect(screen).toContainText('shell ready');
+  // The shell keeps its keys, but pane keys leave it instead of reaching VS Code.
+  const shell = screen.locator('textarea');
+  await expect(shell).toBeFocused();
+  await shell.press('Control+l');
+  await expect(shell).toBeFocused();
+  await shell.press('Control+2');
+  await expect(draft).toBeFocused();
+  await draft.press('Shift+Alt+m');
+  await expect(shell).toBeFocused();
   await post({id:first, reason:'Terminal closed.'});
   await page.getByRole('button', {name:'New terminal'}).click();
   await expect.poll(() => page.evaluate(() => window.shell.id)).not.toBe(first);

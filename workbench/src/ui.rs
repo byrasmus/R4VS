@@ -1,7 +1,7 @@
 use super::{
-    HISTORY_LIMIT, byte_at_utf16, change, escape, execution, help, highlight, history_cursor,
-    next_window, operator_insertion, pipe_operator, split_topic, toggle_comment, topic_at,
-    view_call, {ALT, CTRL, Hotkey, META, SHIFT, Surface, shortcut},
+    ALT, CTRL, HISTORY_LIMIT, Hotkey, META, SHIFT, Surface, byte_at_utf16, change, escape,
+    execution, help, highlight, history_cursor, next_window, operator_insertion, pipe_operator,
+    shortcut, split_topic, toggle_comment, topic_at, view_call,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -1857,15 +1857,10 @@ fn keyboard(event: KeyboardEvent) {
         "input" => Surface::Console,
         _ => Surface::Other,
     };
-    let modifiers = [
-        (event.ctrl_key(), CTRL),
-        (event.alt_key(), ALT),
-        (event.shift_key(), SHIFT),
-        (event.meta_key(), META),
-    ]
-    .into_iter()
-    .filter(|(held, _)| *held)
-    .fold(0, |all, (_, bit)| all | bit);
+    let modifiers = (u8::from(event.ctrl_key()) * CTRL)
+        | (u8::from(event.alt_key()) * ALT)
+        | (u8::from(event.shift_key()) * SHIFT)
+        | (u8::from(event.meta_key()) * META);
     let mac = web_sys::window()
         .unwrap()
         .navigator()

@@ -1,0 +1,102 @@
+// Only this table connects RStudio IDs to local actions. A catalog entry alone
+// never enables a command. Pane and button names here belong to the workbench.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Operation {
+    Run { advance: bool },
+    InsertAssignment,
+    InsertPipe,
+    CommentLines,
+    BlockExternalTerminal,
+    Help,
+    HelpSearch,
+    ClearConsole,
+    FocusSource,
+    Explorer,
+    SwitchEditor,
+    Tab(&'static str),
+    Button(&'static str, &'static str),
+    RefreshPackages,
+}
+
+pub(super) const COMMANDS: &[(&str, Operation)] = {
+    use Operation::*;
+    &[
+        ("executeCode", Run { advance: true }),
+        ("executeCodeWithoutMovingCursor", Run { advance: false }),
+        ("insertAssignmentOperator", InsertAssignment),
+        ("insertPipeOperator", InsertPipe),
+        ("commentUncomment", CommentLines),
+        ("consoleClear", ClearConsole),
+        ("goToHelp", Help),
+        ("helpSearch", HelpSearch),
+        ("switchFocusSourceConsole", SwitchEditor),
+        ("activateSource", FocusSource),
+        ("activateFiles", Explorer),
+        ("activateConsole", Tab("console")),
+        ("activateTerminal", Tab("terminal")),
+        ("activateBackgroundJobs", Tab("jobs")),
+        ("activateHelp", Tab("help")),
+        ("activateHistory", Tab("history")),
+        ("activatePlots", Tab("plots")),
+        ("activatePackages", Tab("packages")),
+        ("activateEnvironment", Tab("environment")),
+        ("activateViewer", Tab("viewer")),
+        ("activateConnections", Tab("connections")),
+        ("activateBuild", Tab("build")),
+        ("previousPlot", Button("plots", "prev")),
+        ("nextPlot", Button("plots", "next")),
+        ("zoomPlot", Button("plots", "zoom")),
+        ("helpBack", Button("help", "back")),
+        ("helpForward", Button("help", "forward")),
+        ("refreshPackages", RefreshPackages),
+    ]
+};
+
+pub(super) fn catalog() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    include_str!("rstudio.txt").lines().map(|line| {
+        let mut fields = line.split_whitespace();
+        let id = fields.next().unwrap_or_default();
+        // The F1 declaration has no refid. Posit's named action is goToHelp.
+        let fallback = if id == "goToHelp" { "F1" } else { "-" };
+        (
+            id,
+            fields.next().unwrap_or(fallback),
+            fields.next().unwrap_or(fallback),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn command_coverage() {
+        let mut entries = BTreeMap::new();
+        for (id, _, _) in catalog() {
+            assert!(!id.is_empty() && entries.insert(id, None).is_none(), "{id}");
+        }
+        for &(id, operation) in COMMANDS {
+            let slot = entries
+                .get_mut(id)
+                .unwrap_or_else(|| panic!("Unknown RStudio command {id}"));
+            assert!(
+                slot.replace(operation).is_none(),
+                "Duplicate mapping for {id}"
+            );
+        }
+        println!(
+            "{} mapped, {} unmapped, {} total",
+            COMMANDS.len(),
+            entries.len() - COMMANDS.len(),
+            entries.len()
+        );
+        for (id, operation) in entries {
+            match operation {
+                Some(op) => println!("{id} -> {op:?}"),
+                None => println!("{id} -> unmapped"),
+            }
+        }
+    }
+}

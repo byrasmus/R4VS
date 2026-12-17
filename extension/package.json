@@ -3,6 +3,7 @@
   "displayName": "R4VS — Rust-powered R IDE for Visual Studio Code",
   "description": "Built in Rust. Designed for R. Integrated with native AI agents.",
   "version": "0.0.1",
+  "icon": "resources/icon.png",
   "license": "GPL-3.0-only",
   "repository": {
     "type": "git",
@@ -40,7 +41,7 @@
         {
           "id": "r4vs-chat",
           "title": "Chat",
-          "icon": "$(comment-discussion)"
+          "icon": "resources/activity-icon.svg"
         }
       ]
     },
@@ -48,6 +49,11 @@
       {
         "command": "r4vs.setupLayout",
         "title": "Setup Layout",
+        "category": "R4VS"
+      },
+      {
+        "command": "r4vs.openShortcuts",
+        "title": "Open RStudio Shortcuts (JSON)",
         "category": "R4VS"
       },
       {
@@ -99,12 +105,19 @@
         "r4vs.rstudioKeys": {
           "type": "boolean",
           "default": true,
-          "description": "Use RStudio keyboard shortcuts in the R4VS workbench."
+          "description": "Use the built-in RStudio keyboard shortcuts in the R4VS workbench."
+        },
+        "r4vs.rstudioBindings": {
+          "type": "object",
+          "scope": "application",
+          "default": {},
+          "additionalProperties": { "type": "string" },
+          "markdownDescription": "Override built-in RStudio shortcuts by command ID. For example, `\"executeCode\": \"F8|Ctrl+Enter\"`. An empty string unbinds a command. Remove a property to restore its default."
         },
         "r4vs.nativePipe": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Insert Pipe Operator (Ctrl+Shift+M, Cmd+Shift+M on macOS) types R's native `|>` instead of magrittr's `%>%`. Inside a ggplot2 chain it types `+`."
+          "markdownDescription": "Insert Pipe Operator (default Ctrl+Shift+M, Cmd+Shift+M on macOS) types R's native `|>` instead of magrittr's `%>%`. Inside a ggplot2 chain it types `+`."
         },
         "r4vs.sharedSurfaces": {
           "type": "array",
@@ -374,7 +387,8 @@
   },
   "scripts": {
     "package": "npm run build && node package.cjs",
-    "build": "node ../runtime/build.cjs && cargo build --locked --release -p r4vs-workbench --target wasm32-unknown-unknown && wasm-bindgen --target web --no-typescript --out-dir out --out-name r4vs_ui ../target/wasm32-unknown-unknown/release/r4vs_workbench.wasm && tsc",
+    "build": "node build.cjs",
+    "check:pr": "node tests/pr.cjs",
     "check": "tsc --noEmit",
     "test": "node --test tests/*.test.cjs",
     "test:ui": "playwright test --config tests/ui/playwright.config.js"

@@ -1,7 +1,9 @@
+use super::commands::Operation;
+use super::shortcuts::{ALT, CTRL, Keymap, META, SHIFT, Surface};
 use super::{
-    ALT, CTRL, HISTORY_LIMIT, Hotkey, META, SHIFT, Surface, byte_at_utf16, change, escape,
-    execution, help, highlight, history_cursor, next_window, operator_insertion, pipe_operator,
-    shortcut, split_topic, toggle_comment, topic_at, view_call,
+    HISTORY_LIMIT, byte_at_utf16, change, escape, execution, help, highlight, history_cursor,
+    next_window, operator_insertion, pipe_operator, split_topic, toggle_comment, topic_at,
+    view_call,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -22,6 +24,9 @@ extern "C" {
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Action<'a> {
     Start,
+    Shortcuts {
+        error: String,
+    },
     StopShiny {
         session: &'a str,
         id: u32,
@@ -250,6 +255,9 @@ impl Command {
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Message {
     Refresh,
+    Shortcuts {
+        bindings: Vec<(String, String)>,
+    },
     Shiny {
         id: Option<u32>,
     },
@@ -358,6 +366,7 @@ struct Ui {
     save: bool,
     crlf: bool,
     keys: bool,
+    shortcuts: Option<Keymap>,
     native_pipe: bool,
     session: String,
     shiny: Option<u32>,
@@ -397,20 +406,6 @@ const WINDOW_ROWS: usize = 100;
 const WINDOW_COLS: usize = 30;
 // Browsers clip elements taller than about 33 million pixels.
 const MAX_ROWS: usize = 1_200_000;
-
-const TABS: [&str; 11] = [
-    "environment",
-    "history",
-    "connections",
-    "build",
-    "console",
-    "terminal",
-    "jobs",
-    "plots",
-    "packages",
-    "help",
-    "viewer",
-];
 
 thread_local! { static UI: RefCell<Ui> = RefCell::default(); }
 
@@ -1369,6 +1364,10 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             ui.load_table();
         }
         Message::Shiny { id } => ui.shiny = id,
+        Message::Shortcuts { bindings } => match Keymap::resolve(&bindings, mac_client()) {
+            Ok(map) => ui.shortcuts = Some(map),
+            Err(error) => send(Action::Shortcuts { error }),
+        },
         Message::Preferences {
             keys,
             sharing,
@@ -1807,37 +1806,60 @@ fn insert_operator(id: &str, pipe: bool) {
     type_text(&editor, &insertion, &format!("insert {operator}"));
 }
 
-fn run_shortcut(hotkey: Hotkey, id: &str) {
-    if matches!(hotkey, Hotkey::ShowTerminal | Hotkey::Pane(_)) {
+fn dispatch(operation: Operation, id: &str) {
+    if let Operation::Button(_, button) = operation
+        && el(button).has_attribute("disabled")
+    {
+        return;
+    }
+    if matches!(
+        operation,
+        Operation::Tab(_)
+            | Operation::FocusSource
+            | Operation::Explorer
+            | Operation::SwitchEditor
+            | Operation::HelpSearch
+            | Operation::RefreshPackages
+            | Operation::Button(..)
+    ) {
         el("expand-data")
             .set_attribute("aria-pressed", "false")
             .unwrap();
-        el("desk").class_list().remove_1("zoom").unwrap();
+        if !matches!(operation, Operation::Button("plots", _)) {
+            el("desk").class_list().remove_1("zoom").unwrap();
+        }
     }
-    match hotkey {
-        Hotkey::Run { advance } => {
+    match operation {
+        Operation::Run { advance } => {
             show("console");
             UI.with_borrow_mut(|ui| ui.execute(true, advance));
         }
-        Hotkey::InsertAssignment => insert_operator(id, false),
-        Hotkey::InsertPipe => insert_operator(id, true),
-        Hotkey::CommentLines if id == "script" => toggle_comment_lines(),
-        Hotkey::CommentLines => {}
-        Hotkey::Help => {
+        Operation::InsertAssignment => insert_operator(id, false),
+        Operation::InsertPipe => insert_operator(id, true),
+        Operation::CommentLines => toggle_comment_lines(),
+        Operation::BlockExternalTerminal => {}
+        Operation::Help => {
             let editor = area(id);
             let position = editor.selection_start().unwrap().unwrap();
             ask_help(topic_at(&editor.value(), position));
         }
-        Hotkey::ClearConsole => clear_console(),
-        Hotkey::ShowTerminal => show("terminal"),
-        Hotkey::Pane("source") => focus(if el("data").hidden() {
+        Operation::ClearConsole => clear_console(),
+        Operation::Tab("terminal") => show("terminal"),
+        Operation::SwitchEditor if id == "script" => show_console(),
+        Operation::FocusSource | Operation::SwitchEditor => focus(if el("data").hidden() {
             "script"
         } else {
             "grid"
         }),
-        Hotkey::Pane("console") => show_console(),
-        Hotkey::Pane("explorer") => send(Action::Explorer),
-        Hotkey::Pane(pane) => show_and_focus(pane),
+        Operation::Tab("console") => show_console(),
+        Operation::Explorer => send(Action::Explorer),
+        Operation::Tab(pane) => show_and_focus(pane),
+        Operation::HelpSearch => ask_help(""),
+        Operation::RefreshPackages => show("packages"),
+        Operation::Button(pane, button) => {
+            show(pane);
+            el(button).click();
+        }
     }
 }
 
@@ -1861,16 +1883,14 @@ fn keyboard(event: KeyboardEvent) {
         | (u8::from(event.alt_key()) * ALT)
         | (u8::from(event.shift_key()) * SHIFT)
         | (u8::from(event.meta_key()) * META);
-    let mac = web_sys::window()
-        .unwrap()
-        .navigator()
-        .platform()
-        .is_ok_and(|p| p.starts_with("Mac"));
-    let command = profile
-        .then(|| shortcut(surface, &key, modifiers, mac))
-        .flatten();
+    let command = UI.with_borrow(|ui| {
+        if !profile || event.get_modifier_state("AltGraph") {
+            return None;
+        }
+        ui.shortcuts.as_ref()?.lookup(surface, &key, modifiers)
+    });
     if let Some(command) = command {
-        run_shortcut(command, &id);
+        dispatch(command, &id);
         event.prevent_default();
         event.stop_propagation();
         return;
@@ -2046,27 +2066,41 @@ fn adjust(prop: &str, value: i32) {
     el("desk").style().set_property(prop, &size).unwrap();
 }
 
+fn mac_client() -> bool {
+    web_sys::window()
+        .unwrap()
+        .navigator()
+        .platform()
+        .is_ok_and(|p| p.starts_with("Mac"))
+}
+
 #[wasm_bindgen(start)]
 pub fn mount() {
+    match Keymap::resolve(&[], mac_client()) {
+        Ok(map) => UI.with_borrow_mut(|ui| ui.shortcuts = Some(map)),
+        Err(error) => send(Action::Shortcuts { error }),
+    }
     let document = web_sys::window().unwrap().document().unwrap();
     document
         .body()
         .unwrap()
         .set_inner_html(include_str!("workbench.html"));
-    for name in TABS {
-        click(&format!("tab-{name}"), move || show(name));
+    let tabs = document.query_selector_all("[role=tab]").unwrap();
+    for i in 0..tabs.length() {
+        let tab = tabs.item(i).unwrap().unchecked_into::<HtmlElement>();
+        let pane = tab.get_attribute("aria-controls").unwrap();
+        click(&tab.id(), move || show(&pane));
     }
     click("start", || {
         send(Action::Start);
         focus("script")
     });
     click("execute", || {
-        show("console");
         focus("script");
-        UI.with_borrow_mut(|ui| ui.execute(true, true))
+        dispatch(Operation::Run { advance: true }, "script");
     });
     click("erase", || {
-        clear_console();
+        dispatch(Operation::ClearConsole, "input");
         show_console()
     });
     click("send-answer", || UI.with_borrow_mut(|ui| ui.respond(false)));

@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 #![cfg(any(test, target_arch = "wasm32"))]
 
+mod commands;
 #[cfg(target_arch = "wasm32")]
 mod help;
+mod shortcuts;
 #[cfg(target_arch = "wasm32")]
 mod ui;
 
@@ -656,99 +658,6 @@ fn change<'a>(old: &str, new: &'a str) -> (usize, usize, &'a str) {
     )
 }
 
-// Where a key press lands in the workbench.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Surface {
-    Source,
-    Console,
-    Terminal,
-    Other,
-}
-
-// What an RStudio profile shortcut does. Pane names are the workbench pane ids.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Hotkey {
-    Run { advance: bool },
-    InsertAssignment,
-    InsertPipe,
-    CommentLines,
-    Help,
-    ClearConsole,
-    ShowTerminal,
-    Pane(&'static str),
-}
-
-const CTRL: u8 = 1;
-const ALT: u8 = 2;
-const SHIFT: u8 = 4;
-// Cmd on macOS, the Windows key elsewhere.
-const META: u8 = 8;
-
-// The RStudio profile's shortcuts, from Posit's shortcut reference: hotkey, surfaces, the
-// Windows and Linux chord and the macOS chord. Modifiers must match exactly, so AltGr
-// (Ctrl+Alt) and unlisted combinations reach VS Code untouched. Ctrl stays Ctrl on macOS
-// where RStudio keeps it, as for panes and Clear Console.
-type Chord = (u8, &'static str);
-
-const SHORTCUTS: [(Hotkey, &[Surface], Chord, Chord); 17] = {
-    use Hotkey::*;
-    use Surface::*;
-    const EDITORS: &[Surface] = &[Source, Console];
-    const ALL: &[Surface] = &[Source, Console, Terminal, Other];
-    [
-        (
-            Run { advance: true },
-            &[Source],
-            (CTRL, "Enter"),
-            (META, "Enter"),
-        ),
-        (
-            Run { advance: false },
-            &[Source],
-            (ALT, "Enter"),
-            (ALT, "Enter"),
-        ),
-        (InsertAssignment, EDITORS, (ALT, "-"), (ALT, "-")),
-        (
-            InsertPipe,
-            EDITORS,
-            (CTRL | SHIFT, "m"),
-            (META | SHIFT, "m"),
-        ),
-        // Console takes the key without acting, so VS Code opens no external terminal.
-        (
-            CommentLines,
-            EDITORS,
-            (CTRL | SHIFT, "c"),
-            (META | SHIFT, "c"),
-        ),
-        (Help, EDITORS, (0, "F1"), (0, "F1")),
-        (ClearConsole, &[Console], (CTRL, "l"), (CTRL, "l")),
-        (ShowTerminal, ALL, (ALT | SHIFT, "m"), (ALT | SHIFT, "m")),
-        (Pane("source"), ALL, (CTRL, "1"), (CTRL, "1")),
-        (Pane("console"), ALL, (CTRL, "2"), (CTRL, "2")),
-        (Pane("help"), ALL, (CTRL, "3"), (CTRL, "3")),
-        (Pane("history"), ALL, (CTRL, "4"), (CTRL, "4")),
-        (Pane("explorer"), ALL, (CTRL, "5"), (CTRL, "5")),
-        (Pane("plots"), ALL, (CTRL, "6"), (CTRL, "6")),
-        (Pane("packages"), ALL, (CTRL, "7"), (CTRL, "7")),
-        (Pane("environment"), ALL, (CTRL, "8"), (CTRL, "8")),
-        (Pane("viewer"), ALL, (CTRL, "9"), (CTRL, "9")),
-    ]
-};
-
-fn shortcut(surface: Surface, key: &str, modifiers: u8, mac: bool) -> Option<Hotkey> {
-    SHORTCUTS
-        .iter()
-        .find(|(_, surfaces, windows, macos)| {
-            let (chord, name) = if mac { macos } else { windows };
-            // Option+- types an en dash on macOS layouts.
-            let same = name.eq_ignore_ascii_case(key) || (*name == "-" && key == "–");
-            *chord == modifiers && same && surfaces.contains(&surface)
-        })
-        .map(|row| row.0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -928,51 +837,6 @@ mod tests {
         // A caret inside the removed marker stays at the line start.
         assert_eq!(toggle("a\n# x", 3, 3), ("a\nx".into(), 2..2));
         assert_eq!(toggle("", 0, 0), ("# ".into(), 2..2));
-    }
-    #[test]
-    fn shortcuts_follow_each_platform_exactly() {
-        use Hotkey::*;
-        use Surface::*;
-        let (win, mac) = (false, true);
-        assert_eq!(
-            shortcut(Source, "Enter", CTRL, win),
-            Some(Run { advance: true })
-        );
-        assert_eq!(
-            shortcut(Source, "Enter", META, mac),
-            Some(Run { advance: true })
-        );
-        // Ctrl and Cmd are never swapped, and extra modifiers or AltGr match nothing.
-        assert_eq!(shortcut(Source, "Enter", CTRL, mac), None);
-        assert_eq!(shortcut(Source, "Enter", META, win), None);
-        assert_eq!(shortcut(Source, "Enter", CTRL | SHIFT, win), None);
-        assert_eq!(shortcut(Source, "M", META | SHIFT, mac), Some(InsertPipe));
-        assert_eq!(shortcut(Console, "M", CTRL | SHIFT, mac), None);
-        assert_eq!(shortcut(Console, "–", ALT, mac), Some(InsertAssignment));
-        assert_eq!(shortcut(Source, "-", CTRL | ALT, win), None);
-        assert_eq!(shortcut(Other, "2", CTRL | ALT, win), None);
-        // Panes stay on Ctrl on macOS and work from any surface; editor keys do not.
-        assert_eq!(shortcut(Other, "8", CTRL, mac), Some(Pane("environment")));
-        assert_eq!(shortcut(Other, "8", META, mac), None);
-        assert_eq!(shortcut(Source, "l", CTRL, win), None);
-        assert_eq!(shortcut(Console, "Enter", CTRL, win), None);
-        assert_eq!(shortcut(Other, "F1", 0, win), None);
-        // The shell keeps its keys, except moving between panes.
-        assert_eq!(shortcut(Terminal, "2", CTRL, win), Some(Pane("console")));
-        assert_eq!(shortcut(Terminal, "l", CTRL, win), None);
-        assert_eq!(shortcut(Terminal, "c", CTRL | SHIFT, win), None);
-        // No chord means two things on one surface and platform.
-        for mac in [false, true] {
-            for (i, (_, surfaces, windows, macos)) in SHORTCUTS.iter().enumerate() {
-                let (chord, key) = if mac { macos } else { windows };
-                for surface in *surfaces {
-                    let first = SHORTCUTS
-                        .iter()
-                        .position(|row| shortcut(*surface, key, *chord, mac) == Some(row.0));
-                    assert_eq!(first, Some(i), "{key} on {surface:?}");
-                }
-            }
-        }
     }
     #[test]
     fn edits_use_document_offsets() {

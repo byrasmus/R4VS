@@ -10,6 +10,8 @@ test.beforeEach(async ({page}) => {
     const url = new URL(route.request().url());
     if (url.origin !== 'https://r4vs.test') return route.abort();
     if (assets.includes(url.pathname)) {
+      if (process.env.R4VS_TEST_OUT && url.pathname.startsWith('/out/'))
+        return route.fulfill({path:path.join(process.env.R4VS_TEST_OUT, path.basename(url.pathname))});
       return route.fulfill({path: path.join(__dirname, '../..', url.pathname)});
     }
     if (url.pathname !== '/') return route.abort();
@@ -38,7 +40,7 @@ test.beforeEach(async ({page}) => {
         } else if (message.type === 'edit') {
           window.edit = message;
           window.postMessage({type:'ack', version:message.version + 1}, location.origin);
-        } else if (['selection','execute','respond','detail','table','stopshiny'].includes(message.type)) {
+        } else if (['selection','execute','respond','detail','table','stopshiny','shortcuts','plot','help'].includes(message.type)) {
           window[message.type] = message;
         }
       }
@@ -68,6 +70,88 @@ test('Explorer shortcut preserves the output selection and Console draft', async
   await input.press('Control+5');
   expect(await page.evaluate(() => window.nativeView)).toBe('explorer');
   await expect(tabs.last()).toHaveAttribute('aria-selected', 'true');
+  await expect(input).toHaveValue('sum(x,');
+});
+
+test('JSON settings apply atomically and clearing overrides restores defaults without losing a draft', async ({page}) => {
+  const notify = bindings => page.evaluate(data =>
+    window.dispatchEvent(new MessageEvent('message', {data})), {type:'shortcuts', bindings});
+  const bindings = [['insertAssignmentOperator','F8|F9'], ['activateConsole','']];
+  const input = page.locator('#input');
+  await input.fill('ø');
+  await notify([...bindings, ['sourceActiveDocument','F7']]);
+  expect(await page.evaluate(() => window.shortcuts.error)).toContain('not yet mapped');
+  await notify([...bindings, ['unknown','F10']]);
+  expect(await page.evaluate(() => window.shortcuts.error)).toContain('Unknown RStudio command');
+  await input.press('F8');
+  await expect(input).toHaveValue('ø');
+  await notify(bindings);
+  await input.press('Alt+-');
+  await expect(input).toHaveValue('ø');
+  await input.press('F9');
+  await expect(input).toHaveValue('ø <- ');
+  await notify([['activateSource','Ctrl+2']]);
+  expect(await page.evaluate(() => window.shortcuts.error)).toContain('conflicts');
+  await input.pressSequentially('x');
+  await input.press('F8');
+  await expect(input).toHaveValue('ø <- x <- ');
+  await notify([]);
+  await input.pressSequentially('y');
+  await input.press('Alt+-');
+  await expect(input).toHaveValue('ø <- x <- y <- ');
+  await expect(input).toBeFocused();
+});
+
+test('Plot shortcuts use enabled toolbar actions and the selected plot identity', async ({page}) => {
+  const notify = data => page.evaluate(data =>
+    window.dispatchEvent(new MessageEvent('message', {data})), data);
+  const script = page.locator('#script');
+  await script.press('ControlOrMeta+Shift+PageUp');
+  expect(await page.evaluate(() => window.plot)).toBeUndefined();
+  await notify({type:'plot', id:41, page:2, total:2, shared:false, png:new Uint8Array([0])});
+  await script.press('ControlOrMeta+Shift+PageUp');
+  expect(await page.evaluate(() => window.plot)).toEqual({type:'plot', action:'prev', id:41, session:'fixture'});
+  await expect(script).toBeFocused();
+  await notify({type:'plot', id:42, page:1, total:2, shared:false, png:new Uint8Array([0])});
+  await notify({type:'shortcuts', bindings:[['nextPlot','F8'], ['zoomPlot','F9']]});
+  await script.press('ControlOrMeta+Shift+PageDown');
+  expect(await page.evaluate(() => window.plot.id)).toBe(41);
+  await script.press('F8');
+  expect(await page.evaluate(() => window.plot)).toEqual({type:'plot', action:'next', id:42, session:'fixture'});
+  await notify({type:'refresh'});
+  const expand = page.getByRole('button', {name:'Maximize table'});
+  await expand.click();
+  await expect(page.locator('#output')).toBeHidden();
+  await page.keyboard.press('F9');
+  await expect(page.locator('#expand-data')).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.locator('#plots')).toBeVisible();
+  await page.keyboard.press('Alt+Shift+F2');
+  await page.keyboard.press('F8');
+  await expect(page.locator('#desk')).toHaveClass(/zoom/);
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#desk')).not.toHaveClass(/zoom/);
+});
+
+test('Mapped Help navigation and a custom focus switch keep the Console draft', async ({page}) => {
+  const notify = data => page.evaluate(data =>
+    window.dispatchEvent(new MessageEvent('message', {data})), data);
+  const input = page.locator('#input');
+  await input.fill('sum(x,');
+  await notify({type:'shortcuts', bindings:[['switchFocusSourceConsole','F8']]});
+  await input.press('F8');
+  const script = page.locator('#script');
+  await expect(script).toBeFocused();
+  await script.press('F8');
+  await expect(input).toBeFocused();
+  await input.press('Control+Alt+F1');
+  await expect(page.locator('#topic')).toBeFocused();
+  await notify({type:'help', topic:'mean'});
+  await notify({type:'help', topic:'sum'});
+  await page.keyboard.press('Alt+Shift+F2');
+  expect(await page.evaluate(() => window.help.topic)).toBe('mean');
+  await notify({type:'help', topic:'mean'});
+  await page.keyboard.press('Alt+Shift+F3');
+  expect(await page.evaluate(() => window.help.topic)).toBe('sum');
   await expect(input).toHaveValue('sum(x,');
 });
 

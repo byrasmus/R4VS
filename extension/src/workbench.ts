@@ -68,6 +68,14 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   private panels = new Map<vscode.WebviewPanel, vscode.TextDocument>();
   private sourceRanges = new Map<vscode.WebviewPanel, SourceRange>();
   private sourceRevision = 0;
+  private shortcutError?: string;
+
+  private reportShortcutError(error: string) {
+    if (error === this.shortcutError) return;
+    this.shortcutError = error;
+    void vscode.window.showErrorMessage('Check r4vs.rstudioBindings. ' + error, 'Open Shortcuts (JSON)')
+      .then(choice => { if (choice) void vscode.commands.executeCommand('r4vs.openShortcuts'); });
+  }
 
   private selectSource(panel: vscode.WebviewPanel, range?: SourceRange) {
     const doc = this.panels.get(panel);
@@ -471,6 +479,17 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     web.options = { enableScripts: true, localResourceRoots: ['out', 'resources', 'node_modules/@xterm'].map(dir => vscode.Uri.joinPath(this.root, dir)) };
     const send = (message: object) => void web.postMessage(message);
     const terminal = new EmbeddedTerminal(web, this.root, root);
+    const shortcuts = (opening = false) => {
+      const value = vscode.workspace.getConfiguration('r4vs').get<unknown>('rstudioBindings');
+      if (!value || typeof value !== 'object' || Array.isArray(value) ||
+          Object.values(value).some(keys => typeof keys !== 'string')) {
+        this.reportShortcutError('Use an object with a shortcut string for each command.');
+        return;
+      }
+      this.shortcutError = undefined;
+      const bindings = Object.entries(value);
+      if (!opening || bindings.length) send({type:'shortcuts', bindings});
+    };
     const sync = () => send({type: 'document', text: doc.getText(), version: doc.version, crlf: doc.eol === vscode.EndOfLine.CRLF});
     const preferences = () => {
       const settings = vscode.workspace.getConfiguration('r4vs');
@@ -484,6 +503,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       if (!applying) sync();
     });
     const config = vscode.workspace.onDidChangeConfiguration(event => {
+      if (event.affectsConfiguration('r4vs.rstudioBindings')) shortcuts();
       if (event.affectsConfiguration('r4vs')) preferences();
     });
     const restore = () => {
@@ -540,6 +560,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             terminal.close();
             this.selectSource(panel);
             this.panels.set(panel, doc);
+            shortcuts(true);
             preferences();
             if (!viewer) sync();
             // Start R with the first workbench only. A stopped or crashed session never restarts by itself.
@@ -551,6 +572,9 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             await start;
             break;
           }
+          case 'shortcuts':
+            if (typeof message.error === 'string') this.reportShortcutError(message.error);
+            break;
           case 'start': await this.start(doc); break;
           case 'stopshiny':
             if (panel.active && panel.visible && this.connected(panel, doc) && this.state.phase === 'ready' &&

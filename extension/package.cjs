@@ -26,7 +26,7 @@ try {
   fs.writeFileSync(path.join(stage, 'package.json'), JSON.stringify(manifest, null, 2));
   copy('LICENSE', path.join(__dirname, '../LICENSE'));
   copy('README.md');
-  for (const file of ['host.js', 'workbench.css', 'live-r.instructions.md']) copy('resources/' + file);
+  for (const file of ['host.js', 'workbench.css', 'live-r.instructions.md', 'icon.png', 'activity-icon.svg']) copy('resources/' + file);
   for (const file of fs.readdirSync(path.join(__dirname, 'src'))) {
     if (file.endsWith('.ts')) copy('out/' + file.replace(/\.ts$/, '.js'));
   }

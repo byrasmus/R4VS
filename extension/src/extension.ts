@@ -400,6 +400,11 @@ export function activate(context: vscode.ExtensionContext) {
         invalidateApprovals();
     }),
     vscode.commands.registerCommand('r4vs.setupLayout', setupLayout),
+    vscode.commands.registerCommand('r4vs.openShortcuts', async () => {
+      await vscode.commands.executeCommand('workbench.action.openApplicationSettingsJson', {
+        revealSetting: {key:'r4vs.rstudioBindings', edit:true}
+      });
+    }),
     vscode.commands.registerCommand('r4vs.runApp', (uri?: vscode.Uri) => runApp(() => {
       if (uri && uri.toString() !== activeFile()?.toString()) throw new Error('Select the intended app.R first.');
     })),

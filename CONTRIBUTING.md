@@ -37,6 +37,14 @@ try {
 }
 ```
 
+## Map an RStudio command
+
+1. Find the exact ID in the [offline catalog](workbench/src/rstudio.txt). Run `cargo test --locked -p r4vs-workbench command_coverage -- --nocapture` to print the operation or `unmapped` for every ID. The test rejects duplicate or unknown mappings.
+2. Add one row to [COMMANDS](workbench/src/commands.rs). For example, `("previousPlot", Button("plots", "prev"))` reuses the control, disabled state and selection checks. `Tab("history")` uses the existing pane. Commands without defaults can receive keys through `r4vs.rstudioBindings`. Only introduce a new operation when the workbench needs different behavior. Define its [scope](workbench/src/shortcuts.rs) and [dispatch](workbench/src/ui.rs) and check the corresponding agent operation.
+3. Test both platform columns and actual behavior, including focus, disabled controls and stale targets. See the [command mapping decision](docs/ARCHITECTURE.md#rstudio-keyboard-profile).
+
+Run `./workbench/refresh-commands.ps1` in PowerShell 7.3+ when refreshing the pinned RStudio release. Only this maintainer step accesses GitHub. Review the tag, digest, platform conditions and [Posit reference](https://docs.posit.co/ide/user/ide/reference/shortcuts.html). Rows with defaults have Windows/Linux and macOS columns. A vertical bar separates alternatives, `-` means no default and `?` requires review of conditional or multi-step shortcuts. The anonymous F1 binding is associated with `goToHelp` locally. Keep unreviewed operations unmapped.
+
 ## Test an installed preview
 
 Use the build prerequisites above and Microsoft's [vsce](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#platformspecific-extensions) CLI on PATH (tested with `@vscode/vsce` 4.1.1). Build on the target host with matching Node, Rust, R and jsonlite architecture. Supply a trusted, reviewed, installed jsonlite directory for that R build. Packaging executes its code and includes its native library. Use only a disposable local profile under the [distribution hold](docs/DEPENDENCIES.md#distribution-hold).
@@ -64,6 +72,17 @@ try {
 The local identity is `r4vs-local.r4vs`. The owner selects the public publisher before release. The package includes the supervisor, viewer, compiled workbench, terminal assets and a private jsonlite fallback. Installation needs no compiler, npm or changes to the user's R library.
 
 ## Tests
+
+For a local PR check, review the code first, fetch `origin/main` and stage the intended changes or use a clean checkout. Run from the repository root.
+
+```sh
+git fetch origin main
+npm --prefix extension run check:pr
+```
+
+The check requires the branch to contain the fetched main commit. It checks the complete diff, including staged files. Prose changes need a separate link and rendering review. Code runs Rust formatting, native and Wasm Clippy, workspace tests and TypeScript compilation. Workbench-only changes run Playwright, runtime source changes run the R group, and shared or unfamiliar changes run both in parallel. The check builds in temporary storage using Cargo's cache and leaves the running extension alone. R tests require jsonlite, ggplot2, shiny and local loopback access. UI tests require Playwright Chromium and the reviewed local baselines.
+
+Record the printed base and tree in the PR. Before merging, refresh main and verify the base and the PR commit's tree still match. Use `git rev-parse HEAD^{tree}` on the checked-out PR commit. Repeat the check if either changed. This local result does not cover Extension Host, live Copilot, visual review in VS Code, installation or other platforms. Complete the applicable checks separately.
 
 Run the checks that cover your change, for example `npm --prefix extension test` for the Node tests, `cargo test` for Rust and the Extension Host tests for VS Code behavior. The Playwright pixel comparisons in `extension/tests/ui` read reviewed baselines from a local, untracked folder and are a maintainer-only check for now.
 

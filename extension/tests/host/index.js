@@ -32,6 +32,14 @@ exports.run = async () => {
     input:{session, revision:revision + 1, code:'stop("wrong target")'}, toolInvocationToken:undefined
   }), /changed R session/);
   assert.ok((await vscode.commands.getCommands(true)).includes('workbench.view.explorer'));
+  assert.equal(settings.inspect('rstudioKeys').defaultValue, true);
+  assert.deepEqual(settings.get('rstudioBindings'), {});
+  await vscode.commands.executeCommand('r4vs.openShortcuts');
+  const editor = vscode.window.activeTextEditor;
+  assert.equal(editor?.document.languageId, 'jsonc');
+  assert.equal(path.basename(editor.document.uri.path), 'settings.json');
+  if (editor.document.isDirty) await editor.document.save();
+  await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
   const inspect = input => vscode.lm.invokeTool('r4vs_inspect', {input: {session, ...input}, toolInvocationToken: undefined});
   const control = (action, revision) => vscode.lm.invokeTool('r4vs_shiny', {
     input:{session, action, revision}, toolInvocationToken:undefined

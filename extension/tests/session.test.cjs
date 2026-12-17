@@ -3,12 +3,13 @@ const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const { createInterface } = require('node:readline');
 const path = require('node:path');
-const {takePlot} = require('../out/plot');
-const {parseReply} = require('../out/reply');
+const build = process.env.R4VS_TEST_OUT || path.join(__dirname, '../out');
+const {takePlot} = require(path.join(build, 'plot'));
+const {parseReply} = require(path.join(build, 'reply'));
 const {once} = require('node:events');
 const {existsSync} = require('node:fs');
 
-const binary = path.join(__dirname, '../out', process.platform === 'win32' ? 'r4vs-runtime.exe' : 'r4vs-runtime');
+const binary = path.join(build, process.platform === 'win32' ? 'r4vs-runtime.exe' : 'r4vs-runtime');
 
 async function start(t, env = process.env, executable = binary) {
   const child = spawn(executable, [], { env, stdio: ['pipe', 'pipe', 'inherit'] });
@@ -41,6 +42,10 @@ async function start(t, env = process.env, executable = binary) {
   }
   return { send, read, session, pid: ready.pid, directory, stdout:child.stdout, exited };
 }
+
+// Each case owns its R processes. Leave cores for Shiny, Chromium and the user's editor.
+const concurrency = Math.min(4, Math.ceil(require('node:os').availableParallelism() / 2));
+test.suite('R sessions', {concurrency}, () => {
 
 if (process.env.R4VS_INSTALLED) test('installed preview starts with base R and keeps its helper private', async t => {
   const out = path.join(process.env.R4VS_INSTALLED, 'out');
@@ -712,4 +717,6 @@ test('filters, order and counts in the viewer agree with R', { timeout: 60000 },
       assert.deepEqual(await names({sort:1}), reference.output.split(' ').map(Number), locale);
     }
   }
+});
+
 });

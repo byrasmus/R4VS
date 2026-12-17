@@ -10,6 +10,8 @@ test.beforeEach(async ({page}) => {
     const url = new URL(route.request().url());
     if (url.origin !== 'https://r4vs.test') return route.abort();
     if (assets.includes(url.pathname)) {
+      if (process.env.R4VS_TEST_OUT && url.pathname.startsWith('/out/'))
+        return route.fulfill({path:path.join(process.env.R4VS_TEST_OUT, path.basename(url.pathname))});
       return route.fulfill({path: path.join(__dirname, '../..', url.pathname)});
     }
     if (url.pathname !== '/') return route.abort();

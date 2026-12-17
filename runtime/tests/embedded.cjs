@@ -7,7 +7,7 @@ const {existsSync, mkdtempSync, readdirSync, rmSync} = require('node:fs');
 const {tmpdir} = require('node:os');
 const path = require('node:path');
 
-const runtime = path.resolve('target/release', process.platform === 'win32' ? 'r4vs-runtime.exe' : 'r4vs-runtime');
+const runtime = process.env.R4VS_RUNTIME;
 const owner = 19;
 
 test('a late interrupt already in the pipe cannot stop the next execution', {timeout:10000}, async t => {

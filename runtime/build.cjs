@@ -4,12 +4,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 const win = process.platform === 'win32';
 const root = path.dirname(__dirname);
-const release = path.join(root, 'target', 'release');
-const out = path.join(root, 'extension', 'out');
+const out = process.argv[2] === '--out' ? process.argv[3] : path.join(root, 'extension', 'out');
 const run = (bin, args, options) => execFileSync(bin, args, {cwd: root, stdio: 'inherit', ...options});
 const read = (bin, args) => execFileSync(bin, args, {encoding:'utf8'}).trim();
 
-run('cargo', ['build','--locked','--release','-p','r4vs-runtime']);
+const artifact = require('./cargo.cjs')('runtime');
+const binary = artifact('bin').executable;
+const [archive] = artifact('staticlib').filenames;
+const release = path.dirname(binary);
 const tmp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'r4vs-view-'));
 const library = win ? 'r4vsview.dll' : 'r4vsview.so';
 const trial = process.argv[2] === '--callback-test';
@@ -95,7 +97,7 @@ ${trial ? callbacks : ''}
     run('lib.exe',['/nologo','/machine:'+machine,'/def:R.def','/out:R.lib'], {cwd,env});
     run('cl.exe',['/nologo','/c','/O2','/MD','/std:c11','/DR_LEGACY_RCOMPLEX',
       '/I'+path.join(home,'include'),path.join(__dirname,'view.c')], {cwd,env});
-    run('link.exe',['/nologo','/dll','/out:'+library,'view.obj',path.join(release,'r4vs_runtime.lib'),
+    run('link.exe',['/nologo','/dll','/out:'+library,'view.obj',archive,
       'R.lib','kernel32.lib','ntdll.lib','advapi32.lib','ws2_32.lib','userenv.lib','bcrypt.lib','synchronization.lib'], {cwd,env});
     if (trial) {
       process.env.R_HOME = home;
@@ -113,7 +115,7 @@ ${trial ? callbacks : ''}
     }
   } else {
     fs.copyFileSync(path.join(__dirname,'view.c'),path.join(tmp,'view.c'));
-    fs.copyFileSync(path.join(release,'libr4vs_runtime.a'),path.join(tmp,'runtime.a'));
+    fs.copyFileSync(archive,path.join(tmp,'runtime.a'));
     const r = process.env.R_HOME ? path.join(process.env.R_HOME,'bin','R') : 'R';
     run(r,['CMD','SHLIB','-o',library,'view.c'],{cwd,env:{...process.env,PKG_LIBS:'runtime.a'}});
     if (trial) {
@@ -125,7 +127,7 @@ ${trial ? callbacks : ''}
   }
   fs.copyFileSync(path.join(tmp,library),path.join(release,library));
   if (trial) {
-    run(process.execPath,['--test','runtime/tests/embedded.cjs'],{env:{...process.env,R4VS_PROBE:probe}});
+    run(process.execPath,['--test','runtime/tests/embedded.cjs'],{env:{...process.env,R4VS_PROBE:probe,R4VS_RUNTIME:binary}});
     // Stage only for an explicitly selected disposable development host.
     if (process.argv[3]) {
       const stage = fs.realpathSync(process.argv[3]);
@@ -135,8 +137,8 @@ ${trial ? callbacks : ''}
     }
   } else {
     fs.mkdirSync(out,{recursive:true});
-    for (const file of [library,win ? 'r4vs-runtime.exe' : 'r4vs-runtime'])
-      fs.copyFileSync(path.join(release,file),path.join(out,file));
+    fs.copyFileSync(binary,path.join(out,path.basename(binary)));
+    fs.copyFileSync(path.join(tmp,library),path.join(out,library));
   }
 } finally {
   fs.rmSync(tmp,{recursive:true,force:true});

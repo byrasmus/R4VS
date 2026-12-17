@@ -7,7 +7,8 @@ const {join} = require('node:path');
 const {mkdtemp, rm, writeFile} = require('node:fs/promises');
 const {tmpdir} = require('node:os');
 
-const binary = join(__dirname, '../out', process.platform === 'win32' ? 'r4vs-runtime.exe' : 'r4vs-runtime');
+const binary = join(process.env.R4VS_TEST_OUT || join(__dirname, '../out'),
+  process.platform === 'win32' ? 'r4vs-runtime.exe' : 'r4vs-runtime');
 
 test('isolated Shiny opens the selected app and closes its loopback listener on Stop', {timeout:30000}, async t => {
   const child = spawn(binary, ['--shiny'], {cwd:join(__dirname, '../../fixtures'), stdio:['pipe','pipe','inherit']});

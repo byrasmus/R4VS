@@ -440,13 +440,18 @@ function(input) {
     # so a run that draws several pages adds each of them to Plots.
     keep_page <- function() {
       if (is.null(owned) || !identical(grDevices::dev.cur(), owned)) return(invisible())
-      # This hook runs inside the user's plot call. Losing one page beats failing that call.
-      drawing <- tryCatch(grDevices::recordPlot(), error = function(e) NULL)
-      if (!is.null(drawing) && isTRUE(tryCatch(drawn(drawing), error = function(e) FALSE))) {
-        plot_count <<- plot_count + 1L
-        recordings[[paste0("p", plot_count)]] <<- drawing
-        pages <<- c(pages, paste0("p", plot_count))
-      }
+      # This hook runs inside the user's plot call. Losing one page beats failing that call,
+      # but the Console says which page was lost.
+      tryCatch({
+        drawing <- grDevices::recordPlot()
+        if (drawn(drawing)) {
+          plot_count <<- plot_count + 1L
+          recordings[[paste0("p", plot_count)]] <<- drawing
+          pages <<- c(pages, paste0("p", plot_count))
+        }
+      }, error = function(e) {
+        message("R4VS could not keep the previous plot page: ", conditionMessage(e))
+      })
       invisible()
     }
     # par(mfrow) and layout() place several figures on one page. Only a full page counts.

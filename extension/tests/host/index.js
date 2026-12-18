@@ -355,6 +355,8 @@ exports.run = async () => {
       assert.equal(pages.plotTarget().page, pages.plotTarget().total, 'a revoked share keeps the selection');
     } finally {
       pagePanel.dispose();
+      // Closing the side panel can leave focus outside the workbench, which status requires.
+      await vscode.commands.executeCommand('workbench.action.focusFirstEditorGroup');
     }
     await settings.update('sharedSurfaces', [], vscode.ConfigurationTarget.Global);
     const current = await status();
@@ -477,6 +479,32 @@ exports.run = async () => {
   } finally {
     await sleeping;
     await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
+  }
+  // An edit during a data run cancels it and says so, instead of only marking the page stale.
+  const slow = vscode.Uri.file(path.join(path.dirname(fixture), 'r4vs-slow-' + process.pid + '.qmd'));
+  await vscode.workspace.fs.writeFile(slow, Buffer.from('# Slow\n\n```{r}\nSys.sleep(60)\n```\n'));
+  try {
+    await vscode.commands.executeCommand('vscode.open', slow, {preview: false});
+    const waitFor = async (check, message) => {
+      const deadline = Date.now() + 15000;
+      for (;;) {
+        const current = (await status()).preview;
+        if (current && check(current)) return current;
+        assert.ok(Date.now() < deadline, message);
+      }
+    };
+    const draft = await waitFor(p => p.job && !p.running, 'Missing draft of the slow report');
+    await inspect({surface: 'source', preview: draft.id, previewAction: 'data'});
+    await waitFor(p => p.running, 'The data run did not start');
+    const edit = new vscode.WorkspaceEdit();
+    edit.insert(slow, new vscode.Position(0, 0), 'x');
+    assert.ok(await vscode.workspace.applyEdit(edit));
+    const cancelled = await waitFor(p => !p.running && p.failed, 'The edit did not cancel the data run');
+    const shown = await inspect({surface: 'source', preview: cancelled.id, previewAction: 'inspect'});
+    assert.match(shown.content[0].value, /Data run cancelled because the document changed/);
+  } finally {
+    await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+    await vscode.workspace.fs.delete(slow);
   }
   const foreign = vscode.Uri.file(path.resolve(__dirname, '../../../runtime/src/session.R'));
   await vscode.commands.executeCommand('vscode.open', foreign);

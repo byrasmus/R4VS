@@ -553,6 +553,7 @@ impl<W: Write> Session<'_, W> {
                         continue;
                     }
                     // A turn holds no code and closes admission until prior reads finish.
+                    // Either origin may wait behind a read, such as a plot redraw. Code never queues.
                     let room = match command {
                         Command::Wait { wait: true } => true,
                         Command::Query(_) | Command::Table { .. } => {
@@ -561,7 +562,6 @@ impl<W: Write> Session<'_, W> {
                         _ => false,
                     };
                     if self.reading
-                        && matches!(origin, Origin::User)
                         && room
                         && !matches!(self.waiting.back(), Some((_, _, Command::Wait { .. })))
                     {
@@ -848,7 +848,7 @@ fn console_and_control_share_storage_and_reject_an_incomplete_reply() {
 }
 
 #[test]
-fn read_queue_is_bounded_and_never_queues_code_or_agent_work() {
+fn read_queue_is_bounded_and_never_queues_code() {
     let (tx, rx) = sync_channel(16);
     let reply = |body: &[u8]| {
         tx.send(Event::Reply {
@@ -893,7 +893,8 @@ fn read_queue_is_bounded_and_never_queues_code_or_agent_work() {
             query["help"]["topic"].as_str().unwrap().to_owned()
         })
         .collect();
-    assert_eq!(topics, ["active", "first", "second", "third"]);
+    // An agent read waits like a user read. Code and reads beyond capacity are refused.
+    assert_eq!(topics, ["active", "first", "agent", "second"]);
 }
 
 #[test]

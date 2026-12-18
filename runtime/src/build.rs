@@ -88,7 +88,7 @@ pub(super) fn run(mut child: Child, mut output: io::PipeReader) -> io::Result<Op
 }
 
 // End the R process and its descendants. A failure means they have already exited.
-fn stop_tree(pid: u32) {
+pub(crate) fn stop_tree(pid: u32) {
     #[cfg(windows)]
     let mut command = {
         let mut command = Command::new("taskkill");

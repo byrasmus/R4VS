@@ -21,7 +21,8 @@ impl Current {
         if let Some(child) = &mut self.child
             && child.try_wait()?.is_none()
         {
-            child.kill()?;
+            // A chunk can start processes that hold the output pipes, so end the whole tree.
+            crate::build::stop_tree(child.id());
         }
         Ok(())
     }
@@ -46,6 +47,9 @@ impl Worker<'_> {
             if active.id != id {
                 return Err(io::Error::other("Cancelled"));
             }
+            // Its own group lets Stop end every process a chunk starts.
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
             let mut child = command
                 .current_dir(self.scratch)
                 .stdin(Stdio::piped())

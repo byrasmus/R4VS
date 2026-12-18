@@ -51,9 +51,9 @@ test('report preview skips code, reuses only matching results and recovers after
   const dataProbe = spawnSync('Rscript', [
     '--vanilla',
     '-e',
-    'quit(status=as.integer(!requireNamespace("knitr",quietly=TRUE)))'
+    'quit(status=as.integer(!all(vapply(c("knitr","processx"),requireNamespace,TRUE,quietly=TRUE))))'
   ]);
-  if (dataProbe.status === 1) return t.skip('Install knitr for the clean data run.');
+  if (dataProbe.status === 1) return t.skip('Install knitr and processx for the clean data run.');
   const output = await render('data', doc, 'data');
   assert.match(output, /\[1\] 42/);
   assert.match(output, /data:image\/png;base64,/);
@@ -71,12 +71,30 @@ test('report preview skips code, reuses only matching results and recovers after
   const watcher = fs.watch(cwd);
   try {
     const started = once(watcher, 'change', {signal: AbortSignal.timeout(15000)});
-    send('data', doc.replace('print(6*7)', 'file.create("running"); Sys.sleep(30)'));
+    // A process the chunk starts holds the output pipes. Stop must end it too.
+    send(
+      'data',
+      doc.replace(
+        'print(6*7)',
+        'rscript <- file.path(R.home("bin"), if (.Platform$OS.type == "windows") "Rscript.exe" else "Rscript"); ' +
+          'child <- processx::process$new(rscript, c("-e", "Sys.sleep(60)"), stdout = "", cleanup = FALSE); ' +
+          'writeLines(as.character(child$get_pid()), "running"); Sys.sleep(30)'
+      )
+    );
     await started;
     assert.ok(fs.existsSync(path.join(cwd, 'running')));
     send('stop');
   } finally {
     watcher.close();
   }
+  const stopped = performance.now();
   assert.match(await render('draft', doc, 'draft'), /Opgørelse/);
+  assert.ok(performance.now() - stopped < 15000, 'Stop left a process holding the output');
+  const pid = Number(fs.readFileSync(path.join(cwd, 'running'), 'utf8'));
+  t.after(() => {
+    try {
+      process.kill(pid);
+    } catch {}
+  });
+  assert.throws(() => process.kill(pid, 0), {code: 'ESRCH'}, 'Stop left the chunk process running');
 });

@@ -556,9 +556,10 @@ impl<W: Write> Session<'_, W> {
                         continue;
                     }
                     // A turn holds no code and closes admission until prior reads finish.
-                    // Either origin may wait behind a read, such as a plot redraw. Code never queues.
+                    // Either origin may wait behind a read, such as a plot redraw. Only a user
+                    // submission waits for a turn. Code never queues.
                     let room = match command {
-                        Command::Wait { wait: true } => true,
+                        Command::Wait { wait: true } => matches!(origin, Origin::User),
                         Command::Query(_) | Command::Table { .. } => {
                             self.waiting.len() < READ_CAPACITY - 1
                         }
@@ -866,17 +867,30 @@ fn read_queue_is_bounded_and_never_queues_code() {
     };
     reply(br#"{"pid":1}"#);
     for (index, topic) in [
-        "active", "first", "agent", "second", "third", "overflow", "code", "turn", "late",
+        "active",
+        "first",
+        "agent turn",
+        "agent",
+        "second",
+        "third",
+        "overflow",
+        "code",
+        "turn",
+        "late",
     ]
     .iter()
     .enumerate()
     {
         let command = match *topic {
             "code" => json!("stop('must not run')"),
-            "turn" => json!({"wait":true}),
+            "turn" | "agent turn" => json!({"wait":true}),
             _ => json!({"help":{"topic":topic}}),
         };
-        let origin = if *topic == "agent" { "agent" } else { "user" };
+        let origin = if topic.starts_with("agent") {
+            "agent"
+        } else {
+            "user"
+        };
         tx.send(Event::Request(
             serde_json::to_vec(&json!({
                 "v":VERSION, "id":index+1, "session":"a", "origin":origin, "command":command
@@ -898,7 +912,8 @@ fn read_queue_is_bounded_and_never_queues_code() {
             query["help"]["topic"].as_str().unwrap().to_owned()
         })
         .collect();
-    // An agent read waits like a user read. Code and reads beyond capacity are refused.
+    // An agent read waits like a user read. An agent turn, code and reads beyond capacity
+    // are refused. An admitted agent turn would have closed admission for the reads after it.
     assert_eq!(topics, ["active", "first", "agent", "second"]);
 }
 

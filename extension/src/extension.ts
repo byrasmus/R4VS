@@ -891,7 +891,14 @@ export function activate(context: vscode.ExtensionContext) {
           const {code, lines} = ui.sourceTarget(input.source);
           return toolResult({source: input.source, code, lines});
         }
-        if (input.surface === 'plot') return ui.inspectPlot(input.move, !!input.includeCode);
+        if (input.surface === 'plot') {
+          const approval = approvalRevision;
+          return ui.inspectPlot(input.move, !!input.includeCode, () => {
+            checkSharing('plot');
+            if (token.isCancellationRequested || approval !== approvalRevision || input.session !== toolSession())
+              throw new Error('The plot request changed while drawing. Nothing was shared.');
+          });
+        }
         if (input.full) {
           const table = ui.fullTableRequest();
           const approval = approvalRevision;

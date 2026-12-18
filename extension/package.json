@@ -33,6 +33,9 @@
     "onStartupFinished"
   ],
   "contributes": {
+    "configurationDefaults": {
+      "breadcrumbs.enabled": false
+    },
     "chatInstructions": [
       {
         "path": "./resources/live-r.instructions.md",

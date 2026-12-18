@@ -5,6 +5,16 @@ const {Workbench} = require('../../out/workbench');
 const {reopenStartupFiles} = require('../../out/extension');
 
 exports.run = async () => {
+  // R4VS hides the breadcrumbs bar by default, and a user's explicit choice still wins.
+  const crumbs = vscode.workspace.getConfiguration('breadcrumbs');
+  assert.equal(crumbs.inspect('enabled').defaultValue, false);
+  await crumbs.update('enabled', true, vscode.ConfigurationTarget.Global);
+  try {
+    assert.equal(vscode.workspace.getConfiguration('breadcrumbs').get('enabled'), true);
+  } finally {
+    await crumbs.update('enabled', undefined, vscode.ConfigurationTarget.Global);
+  }
+  assert.equal(vscode.workspace.getConfiguration('breadcrumbs').get('enabled'), false);
   const fixture = path.resolve(__dirname, '../../../fixtures/muscle.R');
   const settings = vscode.workspace.getConfiguration('r4vs');
   await settings.update('rPath', fixture + '.missing', vscode.ConfigurationTarget.Global);

@@ -1385,12 +1385,13 @@ impl Ui {
                 .or(item.preview.as_ref())
                 .map(|v| escape(v))
                 .unwrap_or_default();
+            // Like RStudio, only recursive objects expand; an atomic vector shows its values inline.
+            let expandable =
+                self.debug_scope.is_none() && (table || index == 1 || item.kind == "list");
             let open = self
                 .expanded
                 .as_ref()
-                .filter(|(name, _)| self.debug_scope.is_none() && name == &item.name);
-            let expandable = self.debug_scope.is_none()
-                && (table || index == 1 || item.kind == "list" || item.length.is_some());
+                .filter(|(name, _)| expandable && name == &item.name);
             let row = &mut groups[index];
             let line = format!("<code>{name}</code><small>{kind}</small><span>{preview}</span>");
             if expandable {
@@ -2792,6 +2793,17 @@ pub fn mount() {
         let session = el("session");
         session.set_scroll_top(session.scroll_height());
     });
+    // Chromium spins a focused number field on wheel; values are typed, never scrolled (design.md).
+    let fields = document.query_selector_all("input[type=number]").unwrap();
+    for i in 0..fields.length() {
+        let field: HtmlElement = fields.get(i).unwrap().unchecked_into();
+        let document = document.clone();
+        listen(&field.clone(), "wheel", move |e: web_sys::Event| {
+            if document.active_element().as_ref() == Some(&*field) {
+                e.prevent_default();
+            }
+        });
+    }
     // Capture, because the terminal handles keys at its own text area before they bubble,
     // and pane shortcuts must not reach the shell or VS Code from there.
     let keys = Closure::<dyn FnMut(KeyboardEvent)>::new(keyboard);

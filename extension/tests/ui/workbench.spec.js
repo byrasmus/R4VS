@@ -301,6 +301,10 @@ test('Plots reports its device-pixel size and exports at an exact size like RStu
   await expect(page.locator('#plot-preview')).toHaveAttribute('src', shown, {message: 'keep reuses the shown image'});
   await expect(page.locator('#image')).toHaveAttribute('src', /^blob:/, {message: 'the pane keeps its own image'});
   await page.locator('#plot-width').fill('1200');
+  // Numbers are typed, never spun by the wheel (design.md).
+  await page.locator('#plot-width').hover();
+  await page.mouse.wheel(0, -300);
+  await expect(page.locator('#plot-width')).toHaveValue('1200');
   const height = Math.round((1200 * canvas.height) / canvas.width);
   await expect(page.locator('#plot-height')).toHaveValue(String(height));
   await page.locator('#plot-aspect').uncheck();
@@ -487,11 +491,22 @@ test('Environment follows the selected paused frame and restores the global inve
       kind: 'debug',
       question: 'Browse[1]>',
       segment: prompt === 1 ? 'At g(x)' : undefined,
-      scope: {frames, frame, objects: [{name: 'x', kind: 'double', sample: value}]}
+      scope: {
+        frames,
+        frame,
+        objects: [
+          {name: 'x', kind: 'double', sample: value},
+          {name: 'cfg', kind: 'list', length: 2}
+        ]
+      }
     });
   const objects = page.locator('#objects');
   const picker = page.locator('#debug-frame');
-  await post({type: 'snapshot', count: 1, objects: [{name: 'x', kind: 'double', length: 1, sample: '99'}]});
+  const global = [
+    {name: 'x', kind: 'double', length: 1, sample: '99'},
+    {name: 'cfg', kind: 'list', length: 2}
+  ];
+  await post({type: 'snapshot', count: 2, objects: global});
   await expect(objects).toContainText('99');
   await pause(1, 1, '41');
   await expect(page.locator('#warning')).toContainText('different environment');
@@ -521,7 +536,7 @@ test('Environment follows the selected paused frame and restores the global inve
   await state('ready');
   await expect(picker).toBeHidden();
   await expect(objects).toContainText('99');
-  await expect(page.getByRole('button', {name: 'Inspect x'})).toBeVisible();
+  await expect(page.getByRole('button', {name: 'Inspect cfg'})).toBeVisible();
 });
 
 test('Console keeps callback answers separate from commands and the next prompt', async ({page}) => {
@@ -930,7 +945,11 @@ test('Inspect keeps focus by name and shows a bounded preview without executing 
     count: 2,
     objects: [df, {name: 'x', kind: 'integer', length: 4, sample: '1, 2, 3, 4'}]
   });
-  await expect(page.getByRole('button', {name: 'Inspect x'})).toContainText('1, 2, 3, 4');
+  await expect(page.locator('#objects')).toContainText('1, 2, 3, 4');
+  await expect(page.getByRole('button', {name: 'Inspect x'})).toHaveCount(0);
+  // Copilot may read a vector through the same detail operation, but the row stays a one-line value.
+  await send({type: 'detail', name: 'x', detail: {total: 4, fields: [{name: '[1]', kind: 'integer', preview: '1'}]}});
+  await expect(page.locator('#objects .members')).toHaveCount(0);
   const arrow = page.getByRole('button', {name: 'Inspect df'});
   await arrow.click();
   expect(await page.evaluate(() => window.detail)).toEqual({

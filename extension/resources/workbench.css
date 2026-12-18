@@ -10,32 +10,21 @@
   --fg: var(--vscode-editor-foreground);
   --dim: var(--vscode-descriptionForeground);
   --line: color-mix(in srgb, var(--fg) 11%, var(--bg));
-  --mint: #6edbc3;
-  --blue: #92bcff;
-  --purple: #c3a5ff;
-  --gold: #f3be82;
+  --accent: var(--vscode-focusBorder);
+  --link: var(--vscode-textLink-foreground, var(--accent));
+  --warn: var(--vscode-editorWarning-foreground, var(--fg));
   --surface: var(--bg);
   --raised: color-mix(in srgb, var(--fg) 5%, var(--bg));
-  --tint: color-mix(in srgb, var(--blue) 12%, var(--bg));
+  --tint: color-mix(in srgb, var(--accent) 14%, var(--bg));
   --subline: color-mix(in srgb, var(--fg) 7%, var(--bg));
   --bar: var(--vscode-sideBar-background, var(--bg));
   --code-size: max(11px, calc(var(--vscode-editor-font-size) - 2px));
   --code:
     var(--code-size) / round(nearest, calc(var(--code-size) * 1.4), 1px) var(--vscode-editor-font-family), monospace;
 }
-body.vscode-light {
-  --mint: #007464;
-  --blue: #1856a7;
-  --purple: #7840a3;
-  --gold: #954e07;
-}
 body.vscode-high-contrast,
 body.vscode-high-contrast-light {
   --line: var(--vscode-contrastBorder);
-  --mint: var(--fg);
-  --blue: var(--fg);
-  --purple: var(--fg);
-  --gold: var(--fg);
 }
 body {
   font-size: 11px;
@@ -117,9 +106,6 @@ section {
   overflow: hidden;
   background: var(--surface);
 }
-section:focus-within .tabs button[aria-selected='true'] {
-  color: var(--vscode-panelTitle-activeForeground, var(--fg));
-}
 header,
 .bar,
 .tabs,
@@ -138,13 +124,19 @@ header,
   background: var(--bar);
   border-bottom: 1px solid var(--line);
 }
+/* Tab strips match VS Code's own panel titles (design.md). */
+.bar,
+section > .tabs {
+  height: 32px;
+}
 header {
   color: var(--dim);
   gap: 6px;
   padding: 0 6px 0 10px;
 }
 .tabs {
-  padding: 0 6px;
+  gap: 2px;
+  padding: 0 8px;
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -161,22 +153,23 @@ header {
   position: relative;
   height: 100%;
   flex: none;
-  padding: 0 6px;
+  padding: 0 8px;
   border-radius: 0;
   text-transform: uppercase;
-  font-weight: 500;
-  font-size: 10px;
-  letter-spacing: 0.25px;
+  font-weight: 400;
+  font-size: 11px;
+  letter-spacing: 0.3px;
+  color: var(--vscode-panelTitle-inactiveForeground, var(--dim));
 }
 .tabs button[aria-selected='true'] {
-  color: var(--fg);
+  color: var(--vscode-panelTitle-activeForeground, var(--fg));
 }
 .tabs button::after {
   content: '';
   position: absolute;
-  inset: auto 6px 0;
-  height: 1px;
-  background: var(--vscode-focusBorder);
+  inset: auto 8px 0;
+  height: 1.5px;
+  background: var(--vscode-panelTitle-activeBorder, var(--accent));
   opacity: 0;
   transform: scaleX(0.65);
 }
@@ -233,7 +226,7 @@ svg {
   stroke-linejoin: round;
 }
 .toolbar > svg {
-  color: var(--blue);
+  color: var(--dim);
 }
 .space {
   flex: 1;
@@ -274,7 +267,7 @@ button:disabled {
   transform: rotate(180deg);
 }
 #execute {
-  color: var(--mint);
+  color: var(--accent);
   font-weight: 600;
   padding: 0 9px;
 }
@@ -283,17 +276,16 @@ button:disabled {
   margin-top: 6px;
   padding: 0 14px;
   font-weight: 600;
-  background: var(--mint);
-  color: var(--bg);
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+  border: 1px solid var(--vscode-button-border, transparent);
 }
 .primary:hover:enabled {
-  background: var(--mint);
-  color: var(--bg);
-  filter: brightness(0.92);
+  background: var(--vscode-button-hoverBackground, var(--vscode-button-background));
 }
 .badge {
-  color: var(--blue);
-  background: color-mix(in srgb, var(--blue) 12%, transparent);
+  color: var(--link);
+  background: color-mix(in srgb, var(--link) 12%, transparent);
   padding: 1px 6px;
   border-radius: 8px;
 }
@@ -348,8 +340,7 @@ textarea {
 #pager > :not(.space) {
   flex: none;
 }
-#data .toolbar button,
-#data select {
+#data .toolbar button {
   border: 1px solid var(--line);
   background: var(--raised);
   height: 22px;
@@ -362,9 +353,9 @@ textarea {
 #data button[aria-pressed='true'],
 #data button[aria-expanded='true'],
 #data #chips button {
-  color: var(--blue);
+  color: var(--link);
   background: var(--tint);
-  border-color: color-mix(in srgb, var(--blue) 32%, var(--line));
+  border-color: color-mix(in srgb, var(--link) 32%, var(--line));
 }
 #data .toolbar svg {
   width: 13px;
@@ -433,7 +424,7 @@ textarea {
   padding: 0 3px;
 }
 #expand-data[aria-pressed='true'] svg {
-  color: var(--blue);
+  color: var(--link);
 }
 #chips:empty {
   display: none;
@@ -476,9 +467,7 @@ textarea {
   gap: 5px;
 }
 #data select {
-  background: var(--bg);
   max-width: 140px;
-  padding: 0 4px;
 }
 #column-tools input {
   flex: 1 1 62px;
@@ -491,7 +480,7 @@ textarea {
 }
 #data #apply-filter {
   color: var(--vscode-button-foreground, var(--bg));
-  background: var(--vscode-button-background, var(--blue));
+  background: var(--vscode-button-background, var(--link));
 }
 #data #close-column,
 #data #pager button {
@@ -516,7 +505,7 @@ textarea {
   min-width: 5px;
   max-width: 32px;
   padding: 0;
-  color: var(--blue);
+  color: var(--link);
   opacity: 0.8;
 }
 .bin svg {
@@ -526,7 +515,7 @@ textarea {
   stroke: none;
 }
 #distribution .bin:hover {
-  color: var(--mint);
+  color: var(--fg);
   opacity: 1;
 }
 #cards {
@@ -546,7 +535,7 @@ textarea {
   overflow-wrap: anywhere;
 }
 #cards strong {
-  color: var(--blue);
+  color: var(--link);
 }
 #cards dl {
   display: grid;
@@ -567,9 +556,6 @@ textarea {
   border-bottom: 0;
   gap: 5px;
   background: var(--bar);
-}
-#data #step {
-  height: 20px;
 }
 #data-error {
   padding: 6px 12px;
@@ -660,7 +646,7 @@ textarea {
   color: var(--fg);
 }
 #cells thead button:hover {
-  color: var(--blue);
+  color: var(--link);
 }
 #cells thead button svg {
   width: 11px;
@@ -681,10 +667,10 @@ textarea {
   line-height: 12px;
 }
 #cells th[aria-sort]:not([aria-sort='none']) {
-  box-shadow: inset 0 2px var(--blue);
+  box-shadow: inset 0 2px var(--link);
 }
 #cells th[aria-sort]:not([aria-sort='none']) [data-index] {
-  color: var(--blue);
+  color: var(--link);
 }
 #cells thead [data-filter-col] {
   margin: 0 4px 3px;
@@ -707,7 +693,7 @@ textarea {
   color: inherit;
 }
 #cells thead [data-filter-col][aria-pressed='true'] {
-  color: var(--blue);
+  color: var(--link);
   background: var(--tint);
   border-color: currentColor;
 }
@@ -718,7 +704,7 @@ textarea {
   text-align: right;
 }
 #cells .missing {
-  color: var(--gold);
+  color: var(--warn);
   font-style: italic;
 }
 .category {
@@ -727,8 +713,8 @@ textarea {
   vertical-align: middle;
   overflow: hidden;
   text-overflow: ellipsis;
-  color: var(--mint);
-  background: color-mix(in srgb, var(--mint) 9%, transparent);
+  color: var(--fg);
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
   padding: 1px 5px;
   border-radius: 4px;
 }
@@ -810,7 +796,7 @@ textarea {
 }
 #script::selection {
   color: transparent;
-  background: color-mix(in srgb, var(--blue) 25%, transparent);
+  background: color-mix(in srgb, var(--link) 25%, transparent);
 }
 #paint,
 #gutter {
@@ -833,7 +819,7 @@ textarea {
   text-underline-offset: 2px;
 }
 #paint .suspect {
-  text-decoration: underline dotted var(--vscode-editorWarning-foreground, var(--gold)) 2px;
+  text-decoration: underline dotted var(--warn) 2px;
   text-underline-offset: 2px;
 }
 #editor.composing #paint :is(.wave, .suspect) {
@@ -880,7 +866,7 @@ textarea {
 }
 #hints .hint-head > button {
   margin-left: auto;
-  color: var(--blue);
+  color: var(--link);
 }
 #hints summary {
   cursor: pointer;
@@ -902,14 +888,14 @@ textarea {
   margin-top: 4px;
 }
 #hints strong {
-  color: var(--blue);
+  color: var(--link);
 }
 #hints .warning {
-  color: var(--vscode-editorWarning-foreground, var(--gold));
+  color: var(--warn);
 }
 #hints mark,
 #hints .signature b {
-  color: var(--blue);
+  color: var(--link);
   background: var(--tint);
   font-weight: bold;
   border-radius: 3px;
@@ -925,7 +911,7 @@ textarea {
   padding: 7px 9px;
   background: var(--bg);
   border-radius: 4px;
-  color: var(--mint);
+  color: var(--fg);
   user-select: text;
 }
 #hints .example span {
@@ -949,7 +935,7 @@ textarea {
 }
 #hints .choices button[aria-current='true'] {
   background: var(--tint);
-  outline: 1px solid var(--blue);
+  outline: 1px solid var(--link);
   outline-offset: -1px;
 }
 #hints .choices span {
@@ -962,7 +948,7 @@ textarea {
 #hints .choices code {
   flex-shrink: 0;
   max-width: 65%;
-  color: var(--blue);
+  color: var(--link);
 }
 #conflict,
 .error {
@@ -973,16 +959,16 @@ textarea {
   font-style: italic;
 }
 .n {
-  color: var(--gold);
+  color: var(--vscode-debugTokenExpression-number, var(--fg));
 }
 .s {
-  color: var(--mint);
+  color: var(--vscode-debugTokenExpression-string, var(--fg));
 }
 .f {
-  color: var(--blue);
+  color: var(--vscode-symbolIcon-functionForeground, var(--fg));
 }
 .k {
-  color: var(--purple);
+  color: var(--vscode-symbolIcon-keywordForeground, var(--fg));
 }
 #state {
   display: flex;
@@ -996,7 +982,7 @@ textarea {
   display: none;
 }
 #interrupt {
-  color: var(--gold);
+  color: var(--warn);
 }
 #response {
   display: grid;
@@ -1019,7 +1005,7 @@ textarea {
   grid-column: 1 / -1;
 }
 #debug-actions button {
-  color: var(--blue);
+  color: var(--link);
   min-height: 22px;
 }
 #response:has(#debug-actions:not([hidden])) {
@@ -1029,7 +1015,7 @@ textarea {
 #debug-actions:not([hidden]) ~ #question {
   grid-column: 1;
   align-self: center;
-  color: var(--gold);
+  color: var(--warn);
 }
 #debug-actions:not([hidden]) ~ #warning {
   grid-row: 3;
@@ -1047,7 +1033,7 @@ textarea {
   overflow: auto;
 }
 #warning {
-  color: var(--gold);
+  color: var(--warn);
 }
 #answer {
   min-width: 0;
@@ -1069,7 +1055,7 @@ textarea {
   color: var(--dim);
 }
 #restart-terminal {
-  color: var(--blue);
+  color: var(--link);
   margin-left: 6px;
 }
 #state:not(:empty)::before {
@@ -1077,10 +1063,10 @@ textarea {
   border-radius: 50%;
   width: 6px;
   height: 6px;
-  background: var(--gold);
+  background: var(--warn);
 }
 [data-phase='ready'] #state::before {
-  background: var(--mint);
+  background: var(--vscode-testing-iconPassed, var(--accent));
 }
 #session,
 #commands,
@@ -1127,7 +1113,7 @@ textarea {
 }
 #prompt label,
 .command::before {
-  color: var(--blue);
+  color: var(--link);
   font-weight: 600;
 }
 .command::before {
@@ -1136,7 +1122,7 @@ textarea {
 .agent::before {
   content: 'AI';
   font: 600 10px system-ui;
-  color: var(--purple);
+  color: var(--dim);
 }
 #input {
   display: block;
@@ -1192,7 +1178,7 @@ textarea {
   font-variant-numeric: tabular-nums;
 }
 #commands b {
-  color: var(--blue);
+  color: var(--link);
 }
 #commands [id^='outcome-'] {
   margin-left: auto;
@@ -1242,7 +1228,7 @@ textarea {
   color: var(--fg);
 }
 .package [data-index]:hover {
-  color: var(--blue);
+  color: var(--link);
   background: none;
   text-decoration: underline;
 }
@@ -1254,9 +1240,9 @@ textarea {
   border-radius: 4px;
 }
 .package [aria-checked='true'] {
-  border-color: var(--mint);
-  background: var(--mint);
-  color: var(--bg);
+  border-color: var(--vscode-button-background);
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
 }
 .package [aria-checked='true']::before {
   content: '✓';
@@ -1269,7 +1255,7 @@ textarea {
   overflow-wrap: anywhere;
 }
 #article a[href] {
-  color: var(--vscode-textLink-foreground, var(--blue));
+  color: var(--link);
 }
 #article h2 {
   font-size: 18px;
@@ -1278,7 +1264,6 @@ textarea {
 #article h3 {
   font-size: 12px;
   margin: 18px 0 4px;
-  color: var(--mint);
 }
 #article p,
 #article dd {
@@ -1355,7 +1340,7 @@ textarea {
   stroke-width: 2.5;
 }
 #objects [aria-expanded='true'] > svg {
-  color: var(--blue);
+  color: var(--link);
   transform: rotate(-90deg);
 }
 .row {
@@ -1402,12 +1387,12 @@ textarea {
   font-size: 11px;
 }
 .row svg {
-  color: var(--blue);
+  color: var(--link);
   width: 13px;
   height: 13px;
 }
 button.row:hover code {
-  color: var(--blue);
+  color: var(--link);
 }
 .members {
   padding: 3px 8px 4px 12px;
@@ -1428,7 +1413,7 @@ button.row:hover code {
   color: var(--fg);
 }
 .member small {
-  color: var(--blue);
+  color: var(--link);
   font-size: 11px;
 }
 .member span {
@@ -1439,14 +1424,9 @@ button.row:hover code {
 #debug-frame {
   min-width: 0;
   max-width: 68%;
-  padding: 1px 5px;
-  border: 1px solid var(--line);
-  color: var(--fg);
-  background: var(--raised);
-  font: inherit;
 }
 #frame-status {
-  color: var(--gold);
+  color: var(--warn);
 }
 #environment .search {
   max-width: 150px;
@@ -1497,9 +1477,37 @@ input {
   font: inherit;
   border-radius: 4px;
   background: var(--vscode-input-background, var(--raised));
-  color: var(--fg);
-  border: 1px solid var(--line);
+  color: var(--vscode-input-foreground, var(--fg));
+  border: 1px solid var(--vscode-input-border, var(--line));
   padding: 2px 6px;
+}
+/* Numbers are typed or chosen from presets, never spun (design.md). */
+input[type='number'] {
+  appearance: textfield;
+}
+input[type='number']::-webkit-inner-spin-button,
+input[type='number']::-webkit-outer-spin-button {
+  appearance: none;
+  margin: 0;
+}
+/* One themed dropdown everywhere; the caret is drawn in the text color. */
+select {
+  appearance: none;
+  height: 22px;
+  padding: 0 20px 0 6px;
+  font: inherit;
+  color: var(--vscode-dropdown-foreground, var(--fg));
+  border: 1px solid var(--vscode-dropdown-border, var(--line));
+  border-radius: 4px;
+  background:
+    linear-gradient(45deg, transparent 50%, currentColor 50%) right 10px center / 4px 4px no-repeat,
+    linear-gradient(135deg, currentColor 50%, transparent 50%) right 6px center / 4px 4px no-repeat,
+    var(--vscode-dropdown-background, var(--bg));
+  cursor: pointer;
+}
+select option {
+  color: var(--vscode-dropdown-foreground, var(--fg));
+  background: var(--vscode-dropdown-listBackground, var(--vscode-dropdown-background, var(--bg)));
 }
 #plots {
   container-type: inline-size;
@@ -1517,6 +1525,12 @@ input {
 #plots #page {
   margin: 0 5px;
 }
+#plots .divider {
+  flex: none;
+  height: 14px;
+  margin: 0 4px;
+  border-left: 1px solid var(--line);
+}
 #sharing {
   display: inline-flex;
   align-items: center;
@@ -1525,7 +1539,18 @@ input {
   padding: 0 4px;
 }
 #sharing.shared {
-  color: var(--mint);
+  color: var(--accent);
+}
+@container (max-width: 400px) {
+  #plots :is(#prev, #next) span {
+    display: none;
+  }
+}
+/* A save or export result outranks the Prev/Next labels where the toolbar runs out of room. */
+@container (max-width: 520px) {
+  #plots .toolbar:has(#plot-status:not(:empty)) :is(#prev span, #next span, .divider) {
+    display: none;
+  }
 }
 @container (max-width: 390px) {
   #plots #clear-plot span {
@@ -1703,9 +1728,9 @@ main.literate {
   border-radius: 50%;
 }
 #preview-auto:checked {
-  color: var(--bg);
-  background: var(--mint);
-  border-color: var(--mint);
+  color: var(--vscode-button-foreground);
+  background: var(--vscode-button-background);
+  border-color: var(--vscode-button-background);
 }
 #preview-auto:checked::before {
   margin-left: auto;
@@ -1721,15 +1746,7 @@ main.literate {
   min-height: 0;
 }
 #preview-data {
-  color: var(--mint);
-}
-#preview-mode {
-  background: var(--raised);
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  padding: 2px 6px;
-  color: var(--fg);
-  font: inherit;
+  color: var(--dim);
 }
 #preview-less,
 #preview-more {
@@ -1739,13 +1756,13 @@ main.literate {
 }
 #preview-cancel,
 #preview-state.stale {
-  color: var(--gold);
+  color: var(--warn);
 }
 #preview-size {
   min-width: 42px;
 }
 #preview-state {
-  color: var(--mint);
+  color: var(--dim);
   padding: 5px 10px;
   border-bottom: 1px solid var(--line);
   background: var(--bar);

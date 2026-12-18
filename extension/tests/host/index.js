@@ -503,8 +503,11 @@ exports.run = async () => {
     const shown = await inspect({surface: 'source', preview: cancelled.id, previewAction: 'inspect'});
     assert.match(shown.content[0].value, /Data run cancelled because the document changed/);
   } finally {
-    await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
-    await vscode.workspace.fs.delete(slow);
+    try {
+      await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+    } finally {
+      await vscode.workspace.fs.delete(slow);
+    }
   }
   const foreign = vscode.Uri.file(path.resolve(__dirname, '../../../runtime/src/session.R'));
   await vscode.commands.executeCommand('vscode.open', foreign);

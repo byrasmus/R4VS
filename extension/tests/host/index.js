@@ -26,8 +26,16 @@ exports.run = async () => {
     .sort();
   assert.deepEqual(
     names,
-    ['r4vs_build', 'r4vs_execute', 'r4vs_export_plot', 'r4vs_inspect', 'r4vs_session_status', 'r4vs_shiny'],
-    'Check test profile, R and jsonlite'
+    [
+      'r4vs_build',
+      'r4vs_debug',
+      'r4vs_execute',
+      'r4vs_export_plot',
+      'r4vs_inspect',
+      'r4vs_session_status',
+      'r4vs_shiny'
+    ],
+    'Check test profile, R and jsonlite. Discovered tools: ' + JSON.stringify(names)
   );
   const status = async () => {
     const result = await vscode.lm.invokeTool('r4vs_session_status', {input: {}, toolInvocationToken: undefined});
@@ -36,6 +44,14 @@ exports.run = async () => {
   const {session, busy, revision} = await status();
   assert.match(session, /^[0-9a-f]{32}$/);
   assert.equal(busy, false);
+  // VS Code enumerates contributed tools even when their Chat condition is false.
+  await assert.rejects(
+    vscode.lm.invokeTool('r4vs_debug', {
+      input: {session, stop: '1/1/1/1', action: 'next'},
+      toolInvocationToken: undefined
+    }),
+    /original paused Console/
+  );
   await assert.rejects(
     vscode.lm.invokeTool('r4vs_execute', {
       input: {session, revision: revision + 1, code: 'stop("wrong target")'},
@@ -157,6 +173,68 @@ exports.run = async () => {
     assert.equal(trial.waitingFor, undefined);
     assert.equal(trial.panelState(panel).phase, 'interrupting');
     trial.endCallback(5);
+    assert.ok(trial.callback(owner, {id: 6, running: true}));
+    const scope = {
+      frames: [
+        {name: 'g', line: 1},
+        {name: 'f', line: null}
+      ],
+      frame: 1,
+      objects: []
+    };
+    assert.ok(
+      trial.callback(owner, {id: 6, prompt: 1, kind: 'debug', question: 'Browse[1]>', segment: 'værdi', scope})
+    );
+    const paused = trial.debugStop;
+    assert.equal(paused.output, 'værdi');
+    assert.equal(trial.panelState(undefined).request, undefined);
+    trial.invalidateApprovals();
+    assert.notEqual(trial.debugStop.stop, paused.stop);
+    assert.throws(() => paused.send('n'), /moved/);
+    trial.control = async (command, origin) => {
+      assert.equal(origin, 'agent');
+      assert.deepEqual(command, {owner: 3, execution: 6, prompt: 1, frame: 2});
+    };
+    const currentStop = trial.debugStop;
+    await currentStop.send(2);
+    assert.equal(trial.debugStop, undefined);
+    assert.equal(trial.panelState(panel).phase, 'switching');
+    assert.ok(
+      trial.callback(owner, {
+        id: 6,
+        prompt: 2,
+        kind: 'debug',
+        question: 'Browse[1]>',
+        segment: '',
+        scope: {...scope, frame: 2}
+      })
+    );
+    assert.equal(trial.debugStop.scope.frame, 2);
+    assert.equal(trial.debugStop.output, 'værdi');
+    assert.throws(() => currentStop.send('n'), /moved/);
+    trial.endCallback(6);
+    const sourceOwner = {...owner, source: true};
+    assert.ok(trial.callback(sourceOwner, {id: 7, running: true}));
+    assert.ok(
+      trial.callback(sourceOwner, {id: 7, prompt: 1, kind: 'debug', question: 'Browse[1]>', segment: '42', scope})
+    );
+    const beforeEdit = trial.debugStop;
+    const edit = trial.editSource(source, new vscode.Range(0, 0, 0, 1), '#', panel);
+    assert.equal(trial.debugStop, undefined);
+    assert.throws(() => beforeEdit.send('n'), /moved/);
+    assert.ok(await edit);
+    const selectedStop = trial.debugStop;
+    assert.notEqual(beforeEdit.stop, selectedStop.stop);
+    assert.equal(selectedStop.output, '42');
+    const surfaces = settings.inspect('sharedSurfaces').globalValue;
+    try {
+      await settings.update('sharedSurfaces', ['console', 'environment'], vscode.ConfigurationTarget.Global);
+      assert.equal(trial.debugStop, undefined);
+      assert.throws(() => selectedStop.send('n'), /moved/);
+    } finally {
+      await settings.update('sharedSurfaces', surfaces, vscode.ConfigurationTarget.Global);
+      trial.endCallback(7);
+    }
     const range = {version: source.version, start: prefix.length, end: prefix.length + code.length};
     viewer.selectSource(panel, range);
     assert.equal(viewer.sourceId, undefined, 'a non-Source tab cannot supply a Source selection');
@@ -232,12 +310,13 @@ exports.run = async () => {
     type: 'command',
     id: 1,
     origin: 'user',
+    fromSource: true,
     text: 'model <- lm(mpg ~ wt, df)',
     started: '2026-12-14T07:24:00.000Z',
     status: 'running'
   };
   ui.log(command);
-  ui.finish(command, 'completed', 12);
+  ui.finish(command, 'completed', 12, {cpuMs: 0, pages: ['p1', 'p2'], plot: 'p3'});
   ui.update(
     {
       objects: [
@@ -264,10 +343,19 @@ exports.run = async () => {
   assert.throws(() => ui.binding('unlisted'), /incomplete/);
   const failed = {...command, id: 2, origin: 'agent', text: 'stop("ø")', status: 'running', durationMs: undefined};
   ui.log(failed);
-  ui.finish(failed, 'error', 45);
+  ui.finish(failed, 'error', 45, {cpuMs: 16});
   ui.log({type: 'error', text: 'ø'});
   assert.deepEqual(ui.inspect('history').commands.slice(0, 1), [
-    {id: 2, origin: 'agent', started: failed.started, durationMs: 45, status: 'error'}
+    {
+      id: 2,
+      origin: 'agent',
+      fromSource: true,
+      started: failed.started,
+      durationMs: 45,
+      cpuMs: 16,
+      plotPages: 0,
+      status: 'error'
+    }
   ]);
   assert.deepEqual(ui.inspect('console').entries.slice(-2), [
     {type: 'command', id: 2, origin: 'agent', text: 'stop("ø")'},
@@ -278,7 +366,16 @@ exports.run = async () => {
     ['agent', 'user']
   );
   for (let id = 3; id <= 105; id++) ui.log({...command, id, text: 'x <- ' + id});
-  assert.equal(ui.inspect('history').commands.at(-1).id, command.id);
+  assert.deepEqual(ui.inspect('history').commands.at(-1), {
+    id: 1,
+    origin: 'user',
+    fromSource: true,
+    started: command.started,
+    durationMs: 12,
+    cpuMs: 0,
+    plotPages: 3,
+    status: 'completed'
+  });
   assert.equal(ui.inspect('console').entries[0].text, command.text);
   assert.equal(ui.inspect('history').commands.length, 105);
   ui.reset();
@@ -480,6 +577,54 @@ exports.run = async () => {
   } finally {
     await sleeping;
     await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
+  }
+  // Stop in Chat cancels Copilot's tool call, which interrupts that call's own R request.
+  const stop = new vscode.CancellationTokenSource();
+  const interrupted = vscode.lm
+    .invokeTool(
+      'r4vs_execute',
+      {
+        input: {session, revision: (await status()).revision, code: '#' + 'x'.repeat(1_000_000) + '\nSys.sleep(60)'},
+        toolInvocationToken: undefined
+      },
+      stop.token
+    )
+    .then(
+      result => result.content.map(part => part.value).join('\n'),
+      error => String(error)
+    );
+  try {
+    const started = Date.now() + 5000;
+    while (!(await status()).busy) assert.ok(Date.now() < started, 'R never became busy');
+    const cancelled = Date.now();
+    stop.cancel();
+    const answer = await interrupted;
+    assert.ok(Date.now() - cancelled < 5000, 'the cancelled call returned promptly: ' + answer);
+    // VS Code can settle invokeTool before R acknowledges cancellation.
+    let after;
+    do {
+      after = await status();
+      assert.equal(after.session, session);
+      assert.ok(
+        Date.now() - cancelled < 5000,
+        'R did not return to idle after Stop: ' + JSON.stringify(after.operations)
+      );
+    } while (after.busy);
+    const next = await vscode.lm.invokeTool('r4vs_execute', {
+      input: {session, revision: after.revision, code: 'cat("after interrupt")'},
+      toolInvocationToken: undefined
+    });
+    assert.match(next.content.map(part => part.value).join('\n'), /after interrupt/);
+    await assert.rejects(inspect({surface: 'history', revision: after.revision}), /stale R revision/);
+    const history = await inspect({surface: 'history', revision: (await status()).revision});
+    const [latest] = JSON.parse(history.content[0].value).commands;
+    assert.equal(latest.origin, 'agent');
+    assert.equal(latest.fromSource, false);
+    assert.equal(latest.status, 'completed');
+    assert.ok(Number.isSafeInteger(latest.cpuMs) && latest.cpuMs >= 0);
+    assert.ok(!('text' in latest));
+  } finally {
+    stop.dispose();
   }
   // An edit during a data run cancels it and says so, instead of only marking the page stale.
   const slow = vscode.Uri.file(path.join(path.dirname(fixture), 'r4vs-slow-' + process.pid + '.qmd'));

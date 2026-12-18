@@ -114,17 +114,33 @@ function(input) {
     paste0(paste(text, collapse = ", "), if (!is.null(limit) && n > limit) ", \u2026" else "")
   }
 
-  inventory <- function(keys) {
+  inventory <- function(keys, frame = .GlobalEnv, paused = FALSE) {
     kind <- rep("object", length(keys))
     rows <- cols <- sizes <- rep(NA_integer_, length(keys))
     sample <- preview <- rep(NA_character_, length(keys))
     if (inspect && length(keys)) {
-      active <- rlang::env_binding_are_active(.GlobalEnv, keys)
-      lazy <- rlang::env_binding_are_lazy(.GlobalEnv, keys)
+      active <- rlang::env_binding_are_active(frame, keys)
+      lazy <- rlang::env_binding_are_lazy(frame, keys)
       kind[active] <- "active binding"
       kind[lazy] <- "promise"
       for (i in which(!active & !lazy)) {
-        value <- get(keys[i], .GlobalEnv, inherits = FALSE)
+        if (paused) {
+          if (keys[i] == "...") {
+            kind[i] <- "..."
+            next
+          }
+          # Missing formal arguments are neither active bindings nor promises.
+          value <- tryCatch(get(keys[i], frame, inherits = FALSE), error = function(e) unavailable)
+          if (identical(value, unavailable)) {
+            kind[i] <- "unavailable"
+            next
+          }
+          kind[i] <- typeof(value)
+          if (!is.object(value) && kind[i] %in% atomic_types && length(value) == 1L)
+            sample[i] <- clean(sample_text(value))
+          next
+        }
+        value <- get(keys[i], frame, inherits = FALSE)
         kind[i] <- typeof(value)
         if (isS4(value)) next
         if (typeof(value) == "closure") {
@@ -159,6 +175,35 @@ function(input) {
       }
     }
     data.frame(name = keys, kind, rows, cols, preview, sample, length = sizes, stringsAsFactors = FALSE)
+  }
+
+  unavailable <- new.env(parent = emptyenv())
+  debug_scope <- function(frame) {
+    if (!inspect) return("null")
+    # Snapshot before tryCatch adds its own frames. Drop this helper's call.
+    frames <- as.list(sys.frames())
+    calls <- as.list(sys.calls())
+    tryCatch(
+      {
+        root <- match(TRUE, vapply(frames, identical, logical(1), .GlobalEnv))
+        top <- length(frames) - 1L
+        if (is.na(root) || top < root) return("null")
+        indices <- if (top == root) root else seq.int(top, root + 1L)
+        if (frame < 1L || frame > length(indices)) return("null")
+        stack <- lapply(indices, function(i) {
+          call <- calls[[i]]
+          head <- .subset2(call, 1L)
+          name <- if (i == root) ".GlobalEnv" else if (is.symbol(head) && !is.object(head)) as.character(head) else "<call>"
+          ref <- attr(call, "srcref", exact = TRUE)
+          line <- if (is.integer(ref) && length(unclass(ref))) .subset2(ref, 1L)
+          list(name = name, line = if (isTRUE(line > 0L)) line)
+        })
+        env <- frames[[indices[[frame]]]]
+        objects <- inventory(ls(env, all.names = TRUE, sorted = FALSE), env, paused = TRUE)
+        enc2utf8(encode(list(frames = stack, frame = frame, objects = objects[c("name", "kind", "sample")])))
+      },
+      error = function(e) "null"
+    )
   }
 
   object_detail <- function(request) {
@@ -435,21 +480,28 @@ function(input) {
     jsonlite::toJSON(result, auto_unbox = TRUE, null = "null", na = "null", digits = 17)
   }
 
-  send <- function(body) {
+  # Whether the line R is answering has its final reply. A late interrupt must neither
+  # leave the supervisor waiting nor add a second reply.
+  replied <- TRUE
+  send <- function(body, final = TRUE) {
     cat("\n", marker, body, "\n", sep = "", file = control)
     flush(control)
+    replied <<- final
   }
+  # The viewer library stops R only while it evaluates the line the supervisor names.
+  disarm <- function() if (interruptible) .Call(routines()$disarm)
 
   run <- function(command, line) {
-    console <- is.list(command) && !is.null(command$console)
-    if (console) command <- command$console
+    source <- is.list(command) && !is.null(command$source)
+    console <- source || (is.list(command) && !is.null(command$console))
+    if (console) command <- if (source) command$source else command$console
     if (is.character(command)) {
       parsed <- tryCatch(parse(text = command), error = identity)
       if (console) {
         # A missing native parser must not publish the draft as a command.
-        more <- if (!inherits(parsed, "error")) FALSE else
+        more <- if (source || !inherits(parsed, "error")) FALSE else
           tryCatch(suppressWarnings(.Call(routines()$incomplete, command)), error = function(e) NULL)
-        send(encode(more))
+        send(encode(more), final = !identical(more, FALSE))
         if (is.null(more) || more) return(invisible())
       }
     }
@@ -503,6 +555,8 @@ function(input) {
       add = TRUE
     )
     callbacks <- interactive() && console
+    # Process CPU only. Child processes and the host's elapsed time are separate.
+    cpu <- NULL
     failure <- tryCatch(
       {
         if (is.character(command)) {
@@ -511,7 +565,8 @@ function(input) {
           previous <- view
           if (!is.null(view)) view$open <<- FALSE
           if (inherits(parsed, "error")) stop(parsed)
-          if (callbacks) .Call("r4vs_console", TRUE)
+          cpu <- unclass(base::proc.time())[1:2]
+          if (callbacks) .Call("r4vs_console", debug_scope)
           for (expr in parsed) {
             value <- withVisible(eval(expr, .GlobalEnv))
             if (!value$visible) next
@@ -538,13 +593,24 @@ function(input) {
               table <- c(table, command$table[c("full", "sort", "down", "search", "filters")])
           }
         )
+        disarm()
         NULL
       },
-      interrupt = function(e) "Interrupted",
-      error = conditionMessage,
+      interrupt = function(e) {
+        disarm()
+        "Interrupted"
+      },
+      error = function(e) {
+        disarm()
+        conditionMessage(e)
+      },
       finally = if (callbacks) .Call("r4vs_console", FALSE)
     )
 
+    if (!is.null(cpu)) {
+      used <- sum(unclass(base::proc.time())[1:2] - cpu)
+      cpu <- if (is.finite(used) && used >= 0) round(1000 * used)
+    }
     if (is.character(command) && !is.null(failure)) view <<- previous
     if (is.character(command)) {
       objects <- ls(.GlobalEnv, all.names = TRUE, sorted = FALSE)
@@ -580,7 +646,7 @@ function(input) {
           return(invisible(status > 0L))
         }
         encode(list(
-          error = failure, plot = image, pages = if (length(pages)) I(pages),
+          error = failure, cpuMs = cpu, plot = image, pages = if (length(pages)) I(pages),
           objects = if (is.character(command) && !identical(current, last_inventory)) current,
           count = object_count,
           attached = if (is.character(command) && !identical(attached, last_attached)) attached,
@@ -602,7 +668,7 @@ function(input) {
         problem <- paste(problem, "Code may have changed objects. Inspect before rerunning.")
       # Never serialize the offending values again. Keep creation checks fail-closed.
       body <- encode(list(
-        error = problem, count = object_count, objects = if (is.character(command)) list(),
+        error = problem, cpuMs = cpu, count = object_count, objects = if (is.character(command)) list(),
         pages = if (length(pages)) I(pages)
       ))
       rendered <- NULL
@@ -617,21 +683,44 @@ function(input) {
       status <- tryCatch(.Call(routines()$image, marker, body, rendered$raster, rendered$width, rendered$height),
         error = function(e) 0L
       )
-      if (status != 0L) return(invisible(status > 0L))
+      if (status != 0L) {
+        replied <<- TRUE
+        return(invisible(status > 0L))
+      }
       # Resend the Environment next time because this reply cannot carry it.
       if (is.character(command)) last_inventory <<- NULL
       body <- encode(list(
-        error = "R ran, but the plot could not be encoded.", count = object_count,
+        error = "R ran, but the plot could not be encoded.", cpuMs = cpu, count = object_count,
         pages = if (length(pages)) I(pages)
       ))
     }
     send(body)
   }
 
-  send(encode(list(pid = Sys.getpid(), version = R.version.string)))
+  interrupt <- tryCatch(.Call(routines()$interrupts), error = conditionMessage)
+  interruptible <- identical(interrupt, "")
+  Sys.unsetenv("R4VS_INTERRUPT")
+  send(encode(list(pid = Sys.getpid(), version = R.version.string, interrupt = interrupt)))
   repeat {
     line <- readLines(input, n = 1L)
     if (!length(line)) break
-    if (identical(run(jsonlite::parse_json(line), line), FALSE)) break
+    replied <- FALSE
+    done <- tryCatch(
+      {
+        if (interruptible && .Call(routines()$arm)) {
+          send(encode(list(error = "Interrupted", count = object_count)))
+        } else run(jsonlite::parse_json(line), line)
+      },
+      interrupt = function(e) {
+        disarm()
+        if (!replied) send(encode(list(
+          error = "Interrupted. Code may have changed objects. Inspect before rerunning.",
+          count = object_count
+        )))
+        NULL
+      }
+    )
+    disarm()
+    if (identical(done, FALSE)) break
   }
 }

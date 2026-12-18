@@ -194,7 +194,10 @@
     </div>
     <div id="environment" class="panel" role="tabpanel" aria-labelledby="tab-environment">
       <div class="toolbar">
-        <svg><use href="#i-box" /></svg><span>Global Environment</span><span id="count" class="badge">0</span>
+        <svg><use href="#i-box" /></svg><span id="global-label">Global Environment</span
+        ><span id="count" class="badge">0</span>
+        <select id="debug-frame" aria-label="Inspect call stack frame" hidden></select>
+        <span id="frame-status" role="status" hidden></span>
         <span class="space"></span>
         <div class="search"
           ><svg><use href="#i-search" /></svg>
@@ -255,6 +258,7 @@
     <div id="console" class="panel" role="tabpanel" aria-labelledby="tab-console">
       <div id="session">
         <div id="log" role="log" aria-label="Console output"></div>
+        <div id="debug-output" role="log" aria-label="Output at this stop" hidden></div>
         <div id="prompt" hidden
           ><label id="prompt-mark" for="input">&gt;</label
           ><textarea
@@ -273,6 +277,12 @@
         >
       </div>
       <div id="response" hidden>
+        <div id="debug-actions" role="group" aria-label="R debugger" hidden>
+          <button id="debug-continue">Continue</button>
+          <button id="debug-next">Step Over</button>
+          <button id="debug-in">Step Into</button>
+          <button id="debug-finish" title="Finish this loop or function">Finish</button>
+        </div>
         <label id="question" for="answer"></label>
         <div id="warning"></div>
         <input id="answer" type="password" autocomplete="off" spellcheck="false" aria-describedby="warning" />

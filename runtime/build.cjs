@@ -64,6 +64,11 @@ UserBreak DATA
 R_ToplevelExec
 R_getEmbeddingDllInfo
 R_ParseEvalString
+Rf_install
+Rf_lang2
+Rf_eval
+R_PreserveObject
+R_ReleaseObject
 R_BaseEnv DATA
 Rf_asLogical`;
     fs.writeFileSync(
@@ -104,7 +109,8 @@ Rf_ScalarInteger
 R_registerRoutines
 R_useDynamicSymbols
 R_forceSymbols
-${trial ? callbacks : ''}
+UserBreak DATA
+${trial ? callbacks.replace(/^UserBreak DATA\n/m, '') : ''}
 `
     );
     run('lib.exe', ['/nologo', '/machine:' + machine, '/def:R.def', '/out:R.lib'], {cwd, env});
@@ -207,7 +213,8 @@ ${trial ? callbacks : ''}
       const stage = fs.realpathSync(process.argv[3]);
       if (!path.relative(root, stage).startsWith('..' + path.sep))
         throw new Error('Use a disposable directory outside the repository.');
-      fs.copyFileSync(probe, path.join(stage, path.basename(probe)), fs.constants.COPYFILE_EXCL);
+      for (const file of [probe, binary, path.join(tmp, library)])
+        fs.copyFileSync(file, path.join(stage, path.basename(file)), fs.constants.COPYFILE_EXCL);
     }
   } else {
     fs.mkdirSync(out, {recursive: true});

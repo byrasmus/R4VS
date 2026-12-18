@@ -29,8 +29,9 @@ async function start(t, env = process.env, executable = binary) {
   let id = 0;
   function send(command, origin = 'user', target = session, requestId = ++id) {
     child.stdin.write(JSON.stringify({v, session: target, command, id: requestId, origin}) + '\n');
+    return requestId;
   }
-  return {send, read, session, pid: ready.pid, stdout: child.stdout, exited};
+  return {send, read, session, pid: ready.pid, interrupt: ready.interrupt, stdout: child.stdout, exited};
 }
 
 // Each case owns its R processes. Leave cores for Shiny, Chromium and the user's editor.
@@ -74,10 +75,18 @@ test.suite('R sessions', {concurrency}, () => {
     const frame = {v: 2, session: 'a'.repeat(32), id: 1, continuation: false};
     const prompt = {...frame, continuation: undefined, owner: 3, prompt: 1, kind: 'input', question: ''};
     assert.equal(parseReply(JSON.stringify(prompt)).prompt, 1);
+    const scope = {frame: 1, frames: [{name: 'g', line: null}], objects: [{name: 'x', kind: 'double', sample: '41'}]};
+    const paused = {...prompt, kind: 'debug', segment: '', scope};
+    assert.deepEqual(parseReply(JSON.stringify(paused)).scope, scope);
+    for (const change of [{frame: 2}, {frames: []}, {objects: [{...scope.objects[0], value: 'private'}]}])
+      assert.throws(() => parseReply(JSON.stringify({...paused, scope: {...scope, ...change}})), /Invalid/);
     for (const change of [
       {owner: 0},
       {prompt: -1},
       {kind: 'output'},
+      {kind: 'debug'},
+      {segment: 'private'},
+      {scope},
       {question: null},
       {running: true},
       {prompt: undefined, accepted: true},
@@ -225,6 +234,7 @@ test.suite('R sessions', {concurrency}, () => {
     r.send('model <- lm(y~x, df); results <- summary(model); plot(df); cat(Sys.getpid())', 'agent');
     const fit = await r.read();
     assert.equal(fit.result.error, null);
+    assert.ok(Number.isSafeInteger(fit.result.cpuMs) && fit.result.cpuMs >= 0);
     assert.equal(fit.origin, 'agent');
     assert.deepEqual(fit.result.objects.map(x => x.name).sort(), ['df', 'model', 'results']);
     assert.equal(fit.result.plot, 'p1');
@@ -238,6 +248,73 @@ test.suite('R sessions', {concurrency}, () => {
     assert.equal(reuse.result.objects, undefined);
     r.send('cat(df$y[1], Sys.getpid())', 'agent');
     assert.equal((await r.read()).output, '42 ' + r.pid);
+  });
+
+  test('an interrupt stops only the running request it names and R stays usable', {timeout: 60000}, async t => {
+    const r = await start(t);
+    assert.equal(r.interrupt, '', 'the viewer library opened its interrupt channel');
+    const pause = () => new Promise(resolve => setTimeout(resolve, 300));
+    const interrupted = async (id, origin = 'user', expected = /^Interrupted$/) => {
+      const started = performance.now();
+      r.send({interrupt: id}, origin);
+      assert.equal((await r.read()).interrupting, id);
+      const reply = await r.read();
+      assert.equal(reply.id, id);
+      assert.match(reply.result.error, expected);
+      return performance.now() - started;
+    };
+    r.send({interrupt: 1});
+    assert.equal((await r.read()).rejected, 'Nothing is running');
+
+    // Stop can reach the private channel while R still reads the command.
+    const large = r.send('#' + 'x'.repeat(1_000_000) + '\nSys.sleep(5); missed <- TRUE', 'agent');
+    await interrupted(
+      large,
+      'agent',
+      /^Interrupted(?:\. Code may have changed objects\. Inspect before rerunning\.)?$/
+    );
+    r.send('cat(exists("missed"), Sys.getpid())');
+    assert.equal((await r.read()).output, 'FALSE ' + r.pid);
+
+    let loop = r.send('step <- 0; repeat step <- step + 1');
+    await pause();
+    t.diagnostic('R loop interrupt: ' + (await interrupted(loop)).toFixed(1) + ' ms');
+    r.send('cat(step > 0, Sys.getpid())');
+    assert.equal((await r.read()).output, 'TRUE ' + r.pid, 'the loop ran and the same R answers');
+
+    const sleep = r.send('Sys.sleep(30); slept <- TRUE');
+    await pause();
+    r.send({interrupt: sleep}, 'agent');
+    assert.equal((await r.read()).rejected, 'Copilot can only interrupt its own request');
+    r.send({interrupt: loop});
+    assert.equal((await r.read()).rejected, 'That request is no longer running');
+    assert.ok((await interrupted(sleep)) < 5000, 'Sys.sleep stops promptly');
+    r.send('cat(exists("slept"))', 'agent');
+    assert.equal((await r.read()).output, 'FALSE');
+
+    loop = r.send('agent_step <- 0; repeat agent_step <- agent_step + 1', 'agent');
+    await pause();
+    await interrupted(loop, 'agent');
+
+    // An interrupt that reaches R after its request finished must not touch the next one.
+    for (let delay = 0; delay < 40; delay += 2) {
+      const quick = r.send('Sys.sleep(0.02); invisible(1)');
+      await new Promise(resolve => setTimeout(resolve, delay));
+      const stop = r.send({interrupt: quick});
+      let result;
+      let answer;
+      while (!result || !answer) {
+        const reply = await r.read();
+        if (reply.id === quick) result = reply;
+        else if (reply.id === stop) answer = reply;
+        else assert.fail(JSON.stringify(reply));
+      }
+      assert.ok([null, 'Interrupted'].includes(result.result.error), result.result.error);
+      r.send('cat("next")');
+      const next = await r.read();
+      assert.equal(next.result.error, null, 'delay ' + delay);
+      assert.equal(next.output, 'next');
+    }
   });
 
   test('plots stay in R memory and redraw or export at any size without files', async t => {
@@ -294,6 +371,7 @@ test.suite('R sessions', {concurrency}, () => {
     assert.deepEqual([result.pages, result.plot], [['p5'], 'p6']);
     result = await run('plot(1); plot(2); stop("late")');
     assert.match(result.error, /late/);
+    assert.ok(Number.isSafeInteger(result.cpuMs) && result.cpuMs >= 0);
     assert.deepEqual([result.pages, result.plot], [['p7'], null], 'finished pages survive a later error');
     result = await run('pdf(NULL); plot(1); plot(2); invisible(dev.off())');
     assert.deepEqual([result.pages, result.plot], [undefined, null], "the user's own device gets no Plots entry");
@@ -465,7 +543,9 @@ test.suite('R sessions', {concurrency}, () => {
       assert.ok((await r.read()).result.error);
     }
     r.send('sum(', 'agent');
-    assert.ok((await r.read()).result.error);
+    const incomplete = (await r.read()).result;
+    assert.ok(incomplete.error);
+    assert.equal(incomplete.cpuMs, undefined);
     r.send('cat(n, værdi, Sys.getpid())', 'agent');
     assert.equal((await r.read()).output, '1 3 ' + r.pid);
   });

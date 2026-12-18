@@ -1008,6 +1008,33 @@ textarea {
   flex: none;
   max-height: 100%;
 }
+#debug-output {
+  font: var(--code);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#debug-actions {
+  display: flex;
+  flex-wrap: wrap;
+  grid-column: 1 / -1;
+}
+#debug-actions button {
+  color: var(--blue);
+  min-height: 22px;
+}
+#response:has(#debug-actions:not([hidden])) {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  max-height: 70%;
+}
+#debug-actions:not([hidden]) ~ #question {
+  grid-column: 1;
+  align-self: center;
+  color: var(--gold);
+}
+#debug-actions:not([hidden]) ~ #warning {
+  grid-row: 3;
+  color: var(--dim);
+}
 #question,
 #warning {
   grid-column: 1 / -1;
@@ -1408,6 +1435,18 @@ button.row:hover code {
   color: var(--fg);
   white-space: normal;
   user-select: text;
+}
+#debug-frame {
+  min-width: 0;
+  max-width: 68%;
+  padding: 1px 5px;
+  border: 1px solid var(--line);
+  color: var(--fg);
+  background: var(--raised);
+  font: inherit;
+}
+#frame-status {
+  color: var(--gold);
 }
 #environment .search {
   max-width: 150px;

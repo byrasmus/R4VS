@@ -122,7 +122,7 @@ export function activate(context: vscode.ExtensionContext) {
   let id = 0;
   let readCapacity = 0;
   let approvalRevision = 0;
-  type Operation = 'read' | 'wait' | 'execute' | 'cancel' | 'respond';
+  type Operation = 'read' | 'wait' | 'execute' | 'cancel' | 'respond' | 'interrupt';
   // Reads, such as a plot redraw, never change R state. Only other requests make R busy.
   const busy = () => [...pending.values()].some(p => p.operation !== 'read');
   const pending = new Map<
@@ -131,6 +131,7 @@ export function activate(context: vscode.ExtensionContext) {
       operation: Operation;
       origin: 'user' | 'agent';
       target?: ConsoleOwner;
+      segments?: string[];
       resolve: (value: Reply) => void;
       reject: (error: Error) => void;
       parsed?: () => void;
@@ -192,10 +193,14 @@ export function activate(context: vscode.ExtensionContext) {
       return {...reply.result, image: reply.image};
     },
     () => shiny.stop(),
-    async command => {
+    async (command, origin) => {
       if (pending.get(command.execution)?.target?.owner !== command.owner) throw new Error('R execution has ended.');
-      const reply = await dispatch(command, 'user', 'respond');
+      const reply = await dispatch(command, origin, 'respond');
       if (!reply.accepted) throw new Error(reply.rejected ?? 'R input was refused.');
+      if (origin === 'agent' && !('interrupt' in command)) {
+        const action = 'frame' in command ? 'select frame #' + command.frame : command.answer;
+        ui.log({type: 'output', text: 'Copilot · R debugger · ' + action});
+      }
     },
     build
   );
@@ -282,6 +287,7 @@ export function activate(context: vscode.ExtensionContext) {
       if (reply.ready) {
         if (session || !reply.readCapacity) return disconnected();
         readCapacity = reply.readCapacity;
+        ui.embedded = !!trial;
         session = reply.session;
         label = `${reply.ready.version.split(' (')[0]?.replace('R version', 'R')}  ·  PID ${reply.ready.pid}`;
         ui.status('ready', label, session);
@@ -289,6 +295,7 @@ export function activate(context: vscode.ExtensionContext) {
         // Build follows the session's project and R. The callback trial binary cannot build.
         const root = project ? vscode.Uri.parse(project) : looseFolder ? vscode.Uri.file(looseFolder) : undefined;
         void build.select(trial ? undefined : root, selectedR);
+        void vscode.commands.executeCommand('setContext', 'r4vs.embedded', !!trial);
         void vscode.commands.executeCommand('setContext', 'r4vs.active', true);
         return;
       }
@@ -298,6 +305,7 @@ export function activate(context: vscode.ExtensionContext) {
         const target = request.target;
         if (!trial || request.parsed || !target || target.owner !== reply.owner || !ui.callback(target, reply))
           return disconnected();
+        if (reply.segment) (request.segments ??= []).push(reply.segment);
         return;
       }
       if (reply.continuation !== undefined) {
@@ -313,11 +321,16 @@ export function activate(context: vscode.ExtensionContext) {
           !!reply.turn !== (request.operation === 'wait') ||
           !!reply.accepted !== (request.operation === 'respond') ||
           !!reply.cancelled !== (request.operation === 'cancel') ||
+          (reply.interrupting !== undefined) !== (request.operation === 'interrupt') ||
           (reply.result && reply.origin !== request.origin)
         )
           return disconnected();
       }
       if (request.target) ui.endCallback(reply.id);
+      if (request.segments && reply.result) {
+        request.segments.push(reply.output);
+        reply.output = request.segments.join('');
+      }
       // A new plot comes only from code. A render belongs to a read.
       if (reply.result && (reply.result.plot != null) !== (request.operation === 'execute' && !!reply.image))
         return disconnected();
@@ -337,8 +350,23 @@ export function activate(context: vscode.ExtensionContext) {
     return startup.promise;
   }
 
+  // Stops the request R is evaluating. Rust refuses a finished request and an agent target it does not own.
+  async function interrupt(target: number, origin: 'user' | 'agent') {
+    const reply = await dispatch({interrupt: target}, origin, 'interrupt');
+    if (reply.rejected) throw new Error(reply.rejected);
+  }
+  ui.interrupter = target => interrupt(target, 'user');
+  // Cancelling an agent tool call interrupts that call's own request.
+  function interruptOnCancel(origin: 'user' | 'agent', token?: vscode.CancellationToken) {
+    const target = id;
+    if (origin !== 'agent' || !token) return undefined;
+    return token.onCancellationRequested(() => {
+      if (pending.has(target)) void interrupt(target, 'agent').catch(() => undefined);
+    });
+  }
+
   function dispatch(
-    command: string | Query | ConsoleInput | ConsoleResponse | {wait: true},
+    command: string | Query | ConsoleInput | ConsoleResponse | {wait: true} | {interrupt: number},
     origin: 'user' | 'agent',
     operation: Operation,
     parsed?: () => void,
@@ -346,7 +374,11 @@ export function activate(context: vscode.ExtensionContext) {
   ) {
     const input = runtime?.stdin;
     if (!input || !session || !vscode.workspace.isTrusted) throw new Error('Start R in a trusted window first.');
-    if (input.writableNeedDrain || (operation === 'read' && pending.size >= readCapacity))
+    // A small targeted interrupt must be able to follow a large write immediately.
+    if (
+      (input.writableNeedDrain && operation !== 'interrupt') ||
+      (operation === 'read' && pending.size >= readCapacity)
+    )
       throw new Error('R request buffer full. Try again when the current request finishes.');
     const request = JSON.stringify({v: protocolVersion, session, id: ++id, origin, command});
     const {promise, resolve, reject} = Promise.withResolvers<Reply>();
@@ -356,13 +388,16 @@ export function activate(context: vscode.ExtensionContext) {
   }
 
   async function run(
-    command: string | Query | ConsoleInput,
+    input: string | Query | ConsoleInput,
     origin: 'user' | 'agent',
     token?: vscode.CancellationToken,
     source?: vscode.TextDocument,
     sender?: vscode.WebviewPanel
   ): Promise<Reply> {
     const target = session;
+    const selection = typeof input === 'object' && 'console' in input && input.source;
+    const fromSource = origin === 'agent' ? !!source : !!selection;
+    const command = selection && !ui.embedded ? input.console : input;
     const cancel = typeof command === 'object' && 'cancel' in command;
     const consoleInput = typeof command === 'object' && 'console' in command;
     if (pending.size) {
@@ -399,7 +434,9 @@ export function activate(context: vscode.ExtensionContext) {
       return reply;
     }
     if (typeof command !== 'string' && !consoleInput) {
-      const reply = await dispatch(command, origin, 'read');
+      const answer = dispatch(command, origin, 'read');
+      const cancellation = interruptOnCancel(origin, token);
+      const reply = await answer.finally(() => cancellation?.dispose());
       if (
         session !== target ||
         project !== selectedProject() ||
@@ -415,18 +452,28 @@ export function activate(context: vscode.ExtensionContext) {
     const text = typeof command === 'string' ? command : command.console;
     const accepted = () => {
       ui.log(entry, sender);
+      ui.setRunning(entry.id);
       ui.status('busy', label, session);
     };
     const owner =
       consoleInput && sender && source && origin === 'user'
-        ? {owner: command.owner, panel: sender, doc: source}
+        ? {owner: command.owner, panel: sender, doc: source, source: command.source}
         : undefined;
     const answer = dispatch(command, origin, 'execute', consoleInput ? accepted : undefined, owner);
-    const entry = {type: 'command', id, origin, text, started: new Date().toISOString(), status: 'running'} as const;
+    const entry = {
+      type: 'command',
+      id,
+      origin,
+      fromSource,
+      text,
+      started: new Date().toISOString(),
+      status: 'running'
+    } as const;
+    const cancellation = interruptOnCancel(origin, token);
     if (consoleInput) {
       ui.status('checking', label, session);
     } else accepted();
-    const reply = await answer;
+    const reply = await answer.finally(() => cancellation?.dispose());
     if (consoleInput && reply.rejected) {
       if (prompt !== undefined) await showPrompt(prompt);
       else ui.status('ready', label, session);
@@ -439,7 +486,8 @@ export function activate(context: vscode.ExtensionContext) {
     ui.finish(
       entry,
       reply.rejected ? 'rejected' : reply.result.error != null ? 'error' : 'completed',
-      Math.round(performance.now() - start)
+      Math.round(performance.now() - start),
+      reply.result
     );
     if (reply.rejected) {
       ui.status('ready', label, session);
@@ -571,6 +619,37 @@ export function activate(context: vscode.ExtensionContext) {
     shiny.invalidate();
   }
   type ShinyAction = {session: string; revision: number; action: 'start' | 'stop'};
+  const debugCommands = {continue: 'c', next: 'n', stepIn: 's', finish: 'f'};
+  type DebugAction = {
+    session: string;
+    stop: string;
+    action: keyof typeof debugCommands | 'inspect' | 'locals' | 'stack' | 'select';
+    frame?: number;
+  };
+  function debugActions(scope: Reply['scope']) {
+    const actions = ['inspect'];
+    if (!scope || scope.frame === 1) actions.push(...Object.keys(debugCommands));
+    if (scope && settings().get<string[]>('sharedSurfaces')?.includes('environment')) {
+      actions.push('stack', 'locals');
+      if (scope.frames.length > 1) actions.push('select');
+    }
+    return actions;
+  }
+  function checkDebug(input: DebugAction) {
+    checkSharing('console');
+    const target = ui.debugStop;
+    if (
+      input.session !== toolSession() ||
+      !target ||
+      target.stop !== input.stop ||
+      !debugActions(target.scope).includes(input.action) ||
+      (input.action === 'select'
+        ? !input.frame || !Number.isInteger(input.frame) || input.frame < 1 || input.frame > target.scope!.frames.length
+        : input.frame !== undefined)
+    )
+      throw new Error('Select the original paused Console and refresh session status.');
+    return target;
+  }
   type BuildRequest = {session: string; revision: number; action: string};
   type PlotExport = {session: string; plot: number; format: PlotFormat; width: number; height: number; path: string};
   // Resolve the export inside the open project. The plot must still be the one the user sees.
@@ -662,8 +741,20 @@ export function activate(context: vscode.ExtensionContext) {
         const sharedSurfaces = settings().get<string[]>('sharedSurfaces');
         const packageBuild = sharedSurfaces?.includes('build') ? await build.refresh() : undefined;
         const preview = sharedSurfaces?.includes('source') ? ui.report?.status : undefined;
-        if (ui.waitingFor)
-          return toolResult({session, busy: true, waitingFor: ui.waitingFor, build: packageBuild, preview});
+        if (ui.waitingFor) {
+          const target = sharedSurfaces?.includes('console') ? ui.debugStop : undefined;
+          const actions = target ? debugActions(target.scope) : undefined;
+          return toolResult({
+            session,
+            busy: true,
+            waitingFor: ui.waitingFor,
+            stop: target?.stop,
+            frame: actions?.includes('stack') ? target?.scope?.frame : undefined,
+            actions,
+            build: packageBuild,
+            preview
+          });
+        }
         if (busy())
           return toolResult({
             session,
@@ -689,6 +780,50 @@ export function activate(context: vscode.ExtensionContext) {
           drawingCodeAvailable: !!selected?.code,
           sharedSurfaces
         });
+      }
+    }),
+    vscode.lm.registerTool<DebugAction>('r4vs_debug', {
+      prepareInvocation({input}) {
+        const target = checkDebug(input);
+        const frame = target.scope?.frame;
+        const message =
+          input.action === 'stack'
+            ? 'Share function names and available call-site lines for all frames. No arguments or local values.'
+            : input.action === 'locals'
+              ? 'Share every binding name, kind and available plain scalar display value in frame #' +
+                frame +
+                '. This may include private values. Larger objects are described by name and kind only.'
+              : input.action === 'select'
+                ? 'Show frame #' +
+                  input.frame +
+                  ' in Environment. Execution stays paused. Sharing the locals requires separate approval.'
+                : input.action === 'inspect'
+                  ? 'Share all Console output since the previous debugger stop or start of this command. It may include private values.'
+                  : 'Run ' +
+                    debugCommands[input.action] +
+                    ' in the R browser. This can resume project code with your account permissions. Output stays local.';
+        return {
+          confirmationMessages: {
+            title: 'R debugger · ' + input.action,
+            message: new vscode.MarkdownString().appendText(message)
+          }
+        };
+      },
+      async invoke({input}, token) {
+        const target = checkDebug(input);
+        if (token.isCancellationRequested) throw new Error('Cancelled.');
+        if (input.action === 'inspect') return toolResult({stop: input.stop, output: target.output});
+        if (input.action === 'stack')
+          return toolResult({stop: input.stop, frame: target.scope!.frame, frames: target.scope!.frames});
+        if (input.action === 'locals')
+          return toolResult({
+            stop: input.stop,
+            frame: target.scope!.frame,
+            bindings: target.scope!.objects,
+            scope: 'Selected call only. The R browser can evaluate lazy arguments in a different environment.'
+          });
+        await target.send(input.action === 'select' ? input.frame! : debugCommands[input.action]);
+        return toolResult({delivered: true, instruction: 'Refresh session status to verify progress.'});
       }
     }),
     vscode.lm.registerTool<ShinyAction>('r4vs_shiny', {

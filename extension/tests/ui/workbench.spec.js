@@ -466,6 +466,64 @@ test('a refused Console continuation keeps the editable draft and its original p
   await expect(input).toHaveValue('');
 });
 
+test('Environment follows the selected paused frame and restores the global inventory', async ({page}) => {
+  const post = data => page.evaluate(data => window.postMessage(data, location.origin), data);
+  const state = (phase, request) =>
+    post({
+      type: 'state',
+      phase,
+      session: 'fixture',
+      label: 'R',
+      execution: phase === 'waiting' ? 7 : undefined,
+      request
+    });
+  const frames = [
+    {name: 'g', line: 2},
+    {name: 'f <b>', line: null}
+  ];
+  const pause = (prompt, frame, value) =>
+    state('waiting', {
+      prompt,
+      kind: 'debug',
+      question: 'Browse[1]>',
+      segment: prompt === 1 ? 'At g(x)' : undefined,
+      scope: {frames, frame, objects: [{name: 'x', kind: 'double', sample: value}]}
+    });
+  const objects = page.locator('#objects');
+  const picker = page.locator('#debug-frame');
+  await post({type: 'snapshot', count: 1, objects: [{name: 'x', kind: 'double', length: 1, sample: '99'}]});
+  await expect(objects).toContainText('99');
+  await pause(1, 1, '41');
+  await expect(page.locator('#warning')).toContainText('different environment');
+  await expect(objects).toContainText('41');
+  await expect(objects.locator('button')).toHaveCount(0);
+  await expect(picker.locator('option')).toHaveText(['#1 g · call line 2', '#2 f <b>']);
+  await page.locator('#answer').fill('x + 1');
+  await picker.selectOption('2');
+  expect(await page.evaluate(() => window.respond)).toMatchObject({
+    execution: 7,
+    prompt: 1,
+    frame: 2,
+    interrupt: false
+  });
+  await state('switching');
+  await expect(picker).toBeDisabled();
+  await expect(objects).toContainText('41');
+  await pause(2, 2, '40');
+  await expect(page.locator('#debug-frame')).toBeFocused();
+  await expect(page.locator('#debug-output')).toHaveText('At g(x)');
+  await expect(objects).toContainText('40');
+  await expect(page.locator('#answer')).toBeDisabled();
+  await expect(page.locator('#debug-next')).toBeHidden();
+  await expect(page.locator('#interrupt')).toBeEnabled();
+  await pause(3, 1, '41');
+  await expect(page.locator('#answer')).toHaveValue('x + 1');
+  await state('ready');
+  await expect(picker).toBeHidden();
+  await expect(objects).toContainText('99');
+  await expect(page.getByRole('button', {name: 'Inspect x'})).toBeVisible();
+});
+
 test('Console keeps callback answers separate from commands and the next prompt', async ({page}) => {
   const state = (phase, execution, request) =>
     page.evaluate(data => window.postMessage(data, location.origin), {
@@ -515,7 +573,24 @@ test('Console keeps callback answers separate from commands and the next prompt'
   await expect(answer).toBeFocused();
   await page.locator('#send-answer').click();
   expect(await page.evaluate(() => window.respond.answer)).toBe('');
+  await state('waiting', 42, {prompt: 2, kind: 'debug', question: 'Browse[1]>', segment: '<b>værdi</b> 41'});
+  await expect(page.locator('#debug-output')).toHaveText('<b>værdi</b> 41');
+  await expect(answer).toHaveAttribute('type', 'text');
+  await answer.fill('værdi');
+  await page.locator('#debug-next').click();
+  await expect(answer).toHaveValue('værdi');
+  await state('responding');
+  await state('waiting', 42, {prompt: 3, kind: 'input', question: 'Private'});
+  await expect(answer).toHaveValue('');
+  await state('waiting', 42, {prompt: 4, kind: 'debug', question: 'Browse[1]>', segment: '42'});
+  await expect(answer).toHaveValue('værdi');
+  await answer.clear();
+  await page.locator('#debug-next').click();
+  expect(await page.evaluate(() => window.respond)).toMatchObject({execution: 42, prompt: 4, answer: 'n'});
   await state('waiting', 42, {prompt: 2, kind: 'code', question: 'Browse[1]>'});
+  await expect(page.locator('#debug-actions')).toBeHidden();
+  await expect(page.locator('#debug-output')).toBeEmpty();
+  await expect(answer).toHaveAttribute('type', 'password');
   await expect(page.locator('#warning')).toContainText('code');
   await answer.fill('c');
   await answer.press('Escape');
@@ -759,6 +834,36 @@ test('Source uses the current package hint and never revives a dismissed card', 
   await expect(script).toHaveValue('other::foo9(');
 });
 
+test('History distinguishes process CPU from elapsed time for the same Source run', async ({page}) => {
+  const post = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
+  const command = {
+    type: 'command',
+    id: 1,
+    origin: 'agent',
+    fromSource: true,
+    text: 'plot(42)',
+    started: '2026-12-18T10:12:34Z',
+    status: 'running'
+  };
+  await page.locator('#tab-history').click();
+  await post(command);
+  const row = page.locator('#commands button');
+  await expect(row).toContainText('Agent · Source');
+  await expect(row).toContainText('running');
+  await post({type: 'finished', id: 1, status: 'completed', durationMs: 231, cpuMs: 0, plotPages: 1});
+  await expect(row).toContainText('completed · 231 ms elapsed · 0 ms CPU · 1 plot');
+  await post({...command, id: 2, status: 'error', durationMs: 12, plotPages: 2});
+  await expect(row.first()).toContainText('error · 12 ms elapsed · 2 plots');
+  await expect(row.first()).not.toContainText('CPU');
+  await post({
+    type: 'history',
+    commands: Array.from({length: 105}, (_, id) => ({...command, id, text: String(id), status: 'completed'}))
+  });
+  await post({...command, id: 105});
+  await expect(row).toHaveCount(100);
+  await expect(row.last().locator('code')).toHaveText('6');
+});
+
 test('Source publishes only the UTF-16 range used by Run Selection', async ({page}) => {
   const prefix = '# før 🌊\n';
   const code = 'x <- "Æø🧪"\nprint(x)';
@@ -774,8 +879,13 @@ test('Source publishes only the UTF-16 range used by Run Selection', async ({pag
     end = start + code.length;
   await script.evaluate((el, [start, end]) => el.setSelectionRange(start, end), [start, end]);
   await expect.poll(() => page.evaluate(() => window.selection)).toEqual({type: 'selection', version: 9, start, end});
+  await page.locator('#conflict').evaluate(el => (el.hidden = false));
   await script.press('Control+Enter');
-  await expect.poll(() => page.evaluate(() => window.execute?.code)).toBe(code);
+  await expect(page.locator('#state')).toHaveText('Resolve the Source conflict first.');
+  expect(await page.evaluate(() => window.execute?.code)).toBeUndefined();
+  await page.locator('#conflict').evaluate(el => (el.hidden = true));
+  await script.press('Control+Enter');
+  await expect.poll(() => page.evaluate(() => window.execute)).toMatchObject({code, version: 9});
   await expect(script).toBeFocused();
   await script.press('ArrowLeft');
   await expect

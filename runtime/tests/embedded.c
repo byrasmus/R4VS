@@ -25,6 +25,7 @@
 #endif
 #include <Rembedded.h>
 #include <Rinternals.h>
+#include <R_ext/Parse.h>
 #include <R_ext/Utils.h>
 
 // Only R's owning thread touches these or calls into R. The pipe is never
@@ -33,6 +34,7 @@ static int channel;
 static char prefix[33];
 static uint32_t epoch;
 static int active, interrupted;
+static SEXP inspect;
 
 static void receive(unsigned char *dest, uint32_t length) {
     while (length) {
@@ -53,36 +55,50 @@ static uint32_t number(void) {
     return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
 }
 
-static void notify(const char *text, int capacity, int code) {
+static void notify(const char *text, int capacity, const char *kind, int frame) {
     size_t n = strlen(text);
+    const char *scope = "null";
+    if (frame) {
+        SEXP number = PROTECT(Rf_ScalarInteger(frame));
+        SEXP call = PROTECT(Rf_lang2(inspect, number));
+        SEXP value = PROTECT(Rf_eval(call, R_BaseEnv));
+        if (TYPEOF(value) == STRSXP && Rf_xlength(value) == 1)
+            scope = R_CHAR(STRING_ELT(value, 0));
+    }
 #ifdef _WIN32
     // R can restore text mode at startup. The length covers exact UTF-8 bytes.
     int mode = _setmode(1, _O_BINARY);
     if (mode < 0) _exit(18);
 #endif
-    if (printf("\n%s{\"epoch\":%u,\"capacity\":%d,\"code\":%s,\"size\":%zu}\n",
-               prefix, epoch, capacity, code ? "true" : "false", n) < 0 ||
+    if (printf("\n%s{\"epoch\":%u,\"capacity\":%d,\"kind\":\"%s\",\"size\":%zu,\"scope\":%s}\n",
+               prefix, epoch, capacity, kind, n, scope) < 0 ||
         fwrite(text, 1, n, stdout) != n || fflush(stdout)) _exit(11);
 #ifdef _WIN32
     if (_setmode(1, mode) < 0) _exit(19);
 #endif
+    if (frame) UNPROTECT(3);
 }
 
 static void events(void);
 
 static SEXP console(SEXP enabled) {
-    active = Rf_asLogical(enabled) == TRUE;
+    // Keep only the helper alive between .Call and the evaluation's finally.
+    // No browser frame or borrowed string survives its synchronous notification.
+    if (active) R_ReleaseObject(inspect);
+    active = TYPEOF(enabled) == CLOSXP;
     if (active) {
+        inspect = enabled;
+        R_PreserveObject(inspect);
         if (++epoch == 0) _exit(12);
         interrupted = 0;
         // Drain a late interrupt even for commands shorter than a poll cycle.
         events();
-        notify("", 0, 0);
+        notify("", 0, "input", 0);
     }
     return R_NilValue;
 }
 
-static int response(unsigned char *dest, int capacity) {
+static int response(unsigned char *dest, int capacity, int *frame) {
     uint32_t target = number();
     uint32_t length = number();
     if (target != epoch) {
@@ -101,6 +117,13 @@ static int response(unsigned char *dest, int capacity) {
         R_CheckUserInterrupt();
         return 0;
     }
+    // The R buffer capacity is a signed int. This tag cannot be a line length.
+    if (length == UINT32_MAX && frame && *frame) {
+        uint32_t selected = number();
+        if (!selected || selected > INT32_MAX) _exit(14);
+        *frame = (int)selected;
+        return 2;
+    }
     if (!dest || length >= (uint32_t)capacity) _exit(14);
     receive(dest, length);
     if (dest[length-1] != '\n' || memchr(dest, 0, length)) _exit(15);
@@ -108,13 +131,51 @@ static int response(unsigned char *dest, int capacity) {
     return 1;
 }
 
+// A top-level Q in the browser jumps out of the embedding host's evaluator.
+// Check every expression with R's parser before handing the line back. Never
+// leave a partial line for a later response to complete under a new stop token.
+static SEXP debug_line(void *buffer) {
+    ParseStatus status;
+    SEXP text = PROTECT(Rf_ScalarString(Rf_mkCharCE(buffer, CE_UTF8)));
+    SEXP expressions = PROTECT(R_ParseVector(text, -1, &status, R_NilValue));
+    int ok = status == PARSE_OK;
+    if (ok) {
+        SEXP quit = Rf_install("Q");
+        for (R_xlen_t i = 0; i < Rf_xlength(expressions); ++i)
+            if (VECTOR_ELT(expressions, i) == quit) ok = 0;
+    }
+    UNPROTECT(2);
+    return Rf_ScalarLogical(ok);
+}
+
+static SEXP invalid_line(SEXP condition, void *data) {
+    (void)condition;
+    (void)data;
+    return Rf_ScalarLogical(0);
+}
+
 static int read_console(const char *text, unsigned char *dest, int capacity, int history) {
     if (!active || interrupted || capacity < 2) Rf_error("No active Console input request");
-    notify(text, capacity, history);
-    while (!response(dest, capacity)) {
-        if (interrupted) Rf_error("Console input interrupted");
+    // R's history flag also covers code continuations. Only a fresh browser
+    // prompt in a real browser context can accept debugger commands.
+    const char *kind = history ? "code" : "input";
+    if (history && !strncmp(text, "Browse[", 7)) {
+        SEXP inside = R_ParseEvalString(
+            "tryCatch({ browserText(1L); TRUE }, error = function(e) FALSE)", R_BaseEnv);
+        if (Rf_asLogical(inside) == TRUE) kind = "debug";
     }
-    return 1;
+    int frame = !strcmp(kind, "debug");
+    for (;;) {
+        notify(text, capacity, kind, frame);
+        int result;
+        while (!(result = response(dest, capacity, &frame))) {
+            if (interrupted) Rf_error("Console input interrupted");
+        }
+        if (result == 2) continue;
+        if (!history || Rf_asLogical(R_tryCatchError(debug_line, dest, invalid_line, NULL)) == TRUE)
+            return 1;
+        fputs("Enter complete R code on one line. Use Interrupt instead of Q to keep the session.\n", stdout);
+    }
 }
 
 static void events(void) {
@@ -122,10 +183,10 @@ static void events(void) {
 #ifdef _WIN32
     DWORD available;
     if (!PeekNamedPipe((HANDLE)_get_osfhandle(channel), NULL, 0, NULL, &available, NULL)) _exit(16);
-    if (available) response(NULL, 0);
+    if (available) response(NULL, 0, NULL);
 #else
     struct pollfd fd = {channel, POLLIN, 0};
-    if (poll(&fd, 1, 0) > 0) response(NULL, 0);
+    if (poll(&fd, 1, 0) > 0) response(NULL, 0, NULL);
 #endif
 }
 

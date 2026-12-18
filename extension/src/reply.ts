@@ -2,21 +2,32 @@ import type {Result} from './workbench';
 
 export const protocolVersion = 2;
 
+type DebugScope = {
+  frame: number;
+  frames: {name: string; line: number | null}[];
+  objects: {name: string; kind: string; sample: string | null}[];
+};
+
 export type Reply = {
   v: number;
   id: number;
   session: string;
   origin?: 'user' | 'agent';
-  ready?: {pid: number; version: string};
+  // interrupt is empty when R can be interrupted, otherwise the reason it cannot.
+  ready?: {pid: number; version: string; interrupt?: string};
   readCapacity?: number;
   rejected?: string;
   continuation?: boolean;
   cancelled?: boolean;
   running?: true;
   accepted?: true;
+  // The request an interrupt was sent to.
+  interrupting?: number;
   owner?: number;
   prompt?: number;
-  kind?: 'input' | 'code';
+  kind?: 'input' | 'code' | 'debug';
+  segment?: string;
+  scope?: DebugScope;
   question?: string;
   turn?: boolean;
   output: string;
@@ -79,27 +90,62 @@ export function parseReply(line: string): Reply {
   if (reply.v !== protocolVersion || typeof reply.session !== 'string' || !/^[0-9a-f]{32}$/.test(reply.session))
     throw new Error('Invalid runtime protocol or session.');
   if ('tableText' in reply) throw new Error('Unexpected table text.');
-  const kinds = ['ready', 'rejected', 'continuation', 'cancelled', 'turn', 'result', 'running', 'prompt', 'accepted'];
+  const kinds = [
+    'ready',
+    'rejected',
+    'continuation',
+    'cancelled',
+    'turn',
+    'result',
+    'running',
+    'prompt',
+    'accepted',
+    'interrupting'
+  ];
   const token = (value: number) => Number.isInteger(value) && value > 0 && value <= 0xffffffff;
   if (
     kinds.filter(key => key in reply).length !== 1 ||
     ('running' in reply && reply.running !== true) ||
     ('accepted' in reply && reply.accepted !== true) ||
+    ('interrupting' in reply && !token(reply.interrupting)) ||
     (reply.running || 'prompt' in reply ? !token(reply.owner) : 'owner' in reply) ||
     ('prompt' in reply
-      ? !token(reply.prompt) || !['code', 'input'].includes(reply.kind) || typeof reply.question !== 'string'
+      ? !token(reply.prompt) || !['code', 'input', 'debug'].includes(reply.kind) || typeof reply.question !== 'string'
       : 'kind' in reply || 'question' in reply) ||
+    (reply.kind === 'debug' ? typeof reply.segment !== 'string' : 'segment' in reply) ||
     ('continuation' in reply && typeof reply.continuation !== 'boolean') ||
     ('cancelled' in reply && reply.cancelled !== true) ||
     ('turn' in reply && reply.turn !== true) ||
     ('rejected' in reply && (typeof reply.rejected !== 'string' || !reply.rejected))
   )
     throw new Error('Invalid R reply.');
+  if ('scope' in reply) {
+    const scope: DebugScope = reply.scope;
+    if (
+      reply.kind !== 'debug' ||
+      !token(scope?.frame) ||
+      !Array.isArray(scope.frames) ||
+      scope.frame > scope.frames.length ||
+      !Array.isArray(scope.objects) ||
+      !scope.frames.every(
+        f => typeof f?.name === 'string' && (f.line === null || token(f.line)) && Object.keys(f).length === 2
+      ) ||
+      !scope.objects.every(
+        o =>
+          typeof o?.name === 'string' &&
+          typeof o.kind === 'string' &&
+          (o.sample === null || typeof o.sample === 'string') &&
+          Object.keys(o).length === 3
+      )
+    )
+      throw new Error('Invalid debugger scope.');
+  }
   if ('result' in reply) {
     const result = reply.result;
     if (
       !Number.isSafeInteger(result?.count) ||
       result.count < 0 ||
+      (result.cpuMs !== undefined && (!Number.isSafeInteger(result.cpuMs) || result.cpuMs < 0)) ||
       (result.error !== null && typeof result.error !== 'string') ||
       typeof reply.output !== 'string' ||
       !['user', 'agent'].includes(reply.origin)

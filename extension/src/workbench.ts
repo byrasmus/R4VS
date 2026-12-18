@@ -103,18 +103,26 @@ export type Query =
   | {render: {plot: string; pane: boolean} & PlotSize}
   | {forget: {plot: string}}
   | {export: {plot: string; format: PlotFormat; path: string} & PlotSize};
-export type ConsoleInput = {owner: number; console: string; continuation?: number} | {owner: number; cancel: number};
+export type ConsoleInput =
+  {owner: number; console: string; continuation?: number; source?: true} | {owner: number; cancel: number};
 export type ConsoleResponse = {owner: number; execution: number; prompt?: number} & (
-  {answer: string} | {interrupt: true}
+  {answer: string} | {frame: number} | {interrupt: true}
 );
-export type ConsoleOwner = {owner: number; panel: vscode.WebviewPanel; doc: vscode.TextDocument};
+export type ConsoleOwner = {owner: number; panel: vscode.WebviewPanel; doc: vscode.TextDocument; source?: true};
 type Callback = ConsoleOwner & {
   id: number;
   last: number;
-  request?: {prompt: number; kind: 'input' | 'code'; question: string};
-  sending?: 'answer' | 'interrupt';
+  request?: {
+    prompt: number;
+    kind: NonNullable<Reply['kind']>;
+    question: string;
+    segment?: string;
+    scope?: Reply['scope'];
+  };
+  sending?: 'answer' | 'interrupt' | 'frame';
 };
 export type Result = {
+  cpuMs?: number;
   objects?: Binding[];
   count: number;
   attached?: string[];
@@ -154,6 +162,9 @@ type Command = {
   text: string;
   origin: 'user' | 'agent';
   started: string;
+  fromSource: boolean;
+  cpuMs?: number;
+  plotPages?: number;
   status: 'running' | 'completed' | 'error' | 'rejected';
   durationMs?: number;
 };
@@ -180,8 +191,10 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   private feedbackRevision = 0;
   private snapshot = 0;
   private nextOwner = 0;
+  embedded = false;
   private panels = new Map<vscode.WebviewPanel, vscode.TextDocument>();
   private sourceRanges = new Map<vscode.WebviewPanel, SourceRange>();
+  private applying = new WeakSet<vscode.WebviewPanel>();
   private sourceRevision = 0;
 
   private currentFeedback() {
@@ -239,10 +252,16 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     return doc.version;
   }
 
-  private editSource(doc: vscode.TextDocument, range: vscode.Range, text: string) {
+  private async editSource(doc: vscode.TextDocument, range: vscode.Range, text: string, panel?: vscode.WebviewPanel) {
     const edit = new vscode.WorkspaceEdit();
     edit.replace(doc.uri, range, text);
-    return Promise.resolve(vscode.workspace.applyEdit(edit));
+    if (this.active?.doc === doc) this.sourceRevision++;
+    if (panel) this.applying.add(panel);
+    try {
+      return await vscode.workspace.applyEdit(edit);
+    } finally {
+      if (panel) this.applying.delete(panel);
+    }
   }
   private shortcutError?: string;
 
@@ -329,6 +348,13 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   private state = {type: 'state', phase: 'off', label: '', session: ''};
   private prompt?: {panel: vscode.WebviewPanel; id: number};
   private active?: Callback;
+  // The execution R is evaluating, which any Console of the session may interrupt.
+  private running?: {id: number; interrupting: boolean};
+  interrupter?: (id: number) => Promise<void>;
+
+  setRunning(id: number) {
+    this.running = {id, interrupting: false};
+  }
   private shinyId?: number;
   private objects: Binding[] = [];
   private expansion?: {name: string; detail?: Detail; error?: string};
@@ -360,7 +386,34 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     return !!this.waitingFor;
   }
 
-  callback(target: ConsoleOwner, {id, running, prompt, kind, question}: Reply) {
+  get debugStop() {
+    const active = this.active;
+    if (
+      !active ||
+      this.applying.has(active.panel) ||
+      (active.source &&
+        !vscode.workspace.getConfiguration('r4vs').get<string[]>('sharedSurfaces')?.includes('source')) ||
+      active.sending ||
+      active.request?.kind !== 'debug' ||
+      !active.panel.active ||
+      !active.panel.visible ||
+      !this.connected(active.panel, active.doc)
+    )
+      return;
+    const stop = [active.id, active.last, this.sourceRevision, active.doc.version].join('/');
+    return {
+      stop,
+      output: active.request.segment!,
+      scope: active.request.scope,
+      send: (answer: string | number) => {
+        if (this.debugStop?.stop !== stop) throw new Error('The debugger has moved.');
+        return this.respond(active, answer, 'agent');
+      }
+    };
+  }
+
+  callback(target: ConsoleOwner, {id, running, prompt, kind, question, segment, scope}: Reply) {
+    const sameOutput = this.active?.sending === 'frame' && segment === '';
     if (running) {
       if (this.active) return false;
       this.active = {...target, id, last: 0};
@@ -370,12 +423,17 @@ export class Workbench implements vscode.CustomTextEditorProvider {
         prompt !== this.active.last + 1 ||
         !kind ||
         question === undefined ||
-        (this.active.request && this.active.sending !== 'answer')
+        (this.active.request && this.active.sending !== 'answer' && this.active.sending !== 'frame')
       )
         return false;
-      this.active = {...target, id, last: prompt, request: {prompt, kind, question}};
+      if (this.active.sending === 'frame') {
+        if (kind !== 'debug') return false;
+        segment = (this.active.request?.segment ?? '') + (segment ?? '');
+      }
+      const request = {prompt, kind, question, ...(kind === 'debug' && {segment, scope})};
+      this.active = {...target, id, last: prompt, request};
     }
-    this.notifyPanels();
+    this.notifyPanels(sameOutput);
     this.releaseCallback();
     return true;
   }
@@ -394,16 +452,26 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     );
   }
 
-  private async respond(active: Callback, answer?: string) {
+  private async respond(active: Callback, answer?: string | number, origin: 'user' | 'agent' = 'user') {
     const target = {owner: active.owner, execution: active.id, prompt: active.request?.prompt};
-    const sending: Callback = {...active, sending: answer === undefined ? 'interrupt' : 'answer'};
+    const command: ConsoleResponse =
+      typeof answer === 'number'
+        ? {...target, frame: answer}
+        : answer === undefined
+          ? {...target, interrupt: true}
+          : {...target, answer};
+    const sending: Callback = {
+      ...active,
+      sending: 'frame' in command ? 'frame' : 'answer' in command ? 'answer' : 'interrupt'
+    };
     this.active = sending;
     this.notifyPanels();
     try {
-      await this.control(answer === undefined ? {...target, interrupt: true} : {...target, answer});
+      await this.control(command, origin);
     } catch (error) {
       if (this.active !== sending) {
-        if (this.active?.id === active.id && this.connected(active.panel, active.doc)) throw error;
+        if (origin === 'agent' || (this.active?.id === active.id && this.connected(active.panel, active.doc)))
+          throw error;
         return;
       }
       this.active = active;
@@ -412,7 +480,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       throw error;
     }
     // A newer callback or terminal result can arrive in the same stdout read as the acknowledgement.
-    if (this.active !== sending || answer === undefined) return;
+    if (this.active !== sending || sending.sending !== 'answer') return;
     this.active = {...active, request: undefined};
     this.notifyPanels();
     this.releaseCallback();
@@ -438,7 +506,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
 
   disclosure(surface: 'console' | 'environment' | 'history') {
     if (surface === 'history')
-      return `Share the origin, time, duration and status of ${this.history.length} recent commands. Code and output stay local.`;
+      return `Share origin, Source use, start time, elapsed time, R process CPU, plot page counts and status for all ${this.history.length} commands in this session. Code and output stay local.`;
     if (surface === 'console')
       return `Share ${this.entries.length} recent Console entries including commands, output and errors.`;
     return `Share the count, expanded name and ${this.objects.length} object descriptions, including field names and function arguments. Sample values stay local.`;
@@ -778,7 +846,16 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       case 'history':
         return {
           commands: this.history
-            .map(({id, origin, started, durationMs, status}) => ({id, origin, started, durationMs, status}))
+            .map(({id, origin, fromSource, started, durationMs, cpuMs, plotPages, status}) => ({
+              id,
+              origin,
+              fromSource,
+              started,
+              durationMs,
+              cpuMs,
+              plotPages,
+              status
+            }))
             .reverse()
         };
       case 'console':
@@ -903,7 +980,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       sender?: vscode.WebviewPanel
     ) => Promise<Result & {image?: Uint8Array}>,
     private readonly stopApp: () => Promise<void>,
-    private readonly control: (command: ConsoleResponse) => Promise<void>,
+    private readonly control: (command: ConsoleResponse, origin: 'user' | 'agent') => Promise<void>,
     private readonly build: Build
   ) {}
 
@@ -997,7 +1074,6 @@ export class Workbench implements vscode.CustomTextEditorProvider {
         sharing: !!settings.get('agentTools') && !!settings.get<string[]>('sharedSurfaces')?.includes('plot')
       });
     };
-    let applying = false;
     const fixes = new Map<number, NonNullable<Feedback['fix']>>();
     let syntaxErrors = 0;
     const clearFeedback = () => {
@@ -1014,7 +1090,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
           report?.changed();
           clearFeedback();
           this.selectSource(panel);
-          if (!applying) sync();
+          if (!this.applying.has(panel)) sync();
         });
     const config = vscode.workspace.onDidChangeConfiguration(event => {
       if (event.affectsConfiguration('r4vs.rstudioBindings')) shortcuts();
@@ -1187,6 +1263,30 @@ export class Workbench implements vscode.CustomTextEditorProvider {
           case 'respond': {
             const active = this.active;
             const interrupt = message.interrupt === true;
+            const frame = message.frame;
+            const running = this.running;
+            if (!active && interrupt && frame === undefined && running && !running.interrupting) {
+              if (
+                message.execution !== running.id ||
+                message.session !== this.state.session ||
+                !panel.visible ||
+                !this.connected(panel, doc)
+              ) {
+                if (this.connected(panel, doc)) send(this.panelState(panel));
+                throw new Error('That R execution already finished.');
+              }
+              running.interrupting = true;
+              this.notifyPanels();
+              try {
+                await this.interrupter?.(running.id);
+              } catch (error) {
+                if (this.running !== running) break;
+                running.interrupting = false;
+                this.notifyPanels();
+                throw error;
+              }
+              break;
+            }
             if (
               !active ||
               active.sending ||
@@ -1198,22 +1298,41 @@ export class Workbench implements vscode.CustomTextEditorProvider {
               message.session !== this.state.session ||
               message.execution !== active.id ||
               message.prompt !== active.request?.prompt ||
-              (interrupt
-                ? message.answer !== undefined
-                : message.interrupt !== false ||
-                  !active.request ||
-                  typeof message.answer !== 'string' ||
-                  !message.answer.isWellFormed())
+              (frame !== undefined
+                ? !active.request?.scope ||
+                  !Number.isInteger(frame) ||
+                  frame < 1 ||
+                  frame > active.request.scope.frames.length ||
+                  interrupt ||
+                  message.answer !== undefined
+                : interrupt
+                  ? message.answer !== undefined
+                  : message.interrupt !== false ||
+                    !active.request ||
+                    typeof message.answer !== 'string' ||
+                    !message.answer.isWellFormed())
             ) {
               if (this.connected(panel, doc)) send(this.panelState(panel));
               throw new Error('R input changed or is unavailable. Check the original Console.');
             }
-            await this.respond(active, message.answer);
+            await this.respond(active, frame ?? message.answer);
             break;
           }
           case 'execute': {
             if (typeof message.code !== 'string' || typeof message.session !== 'string') return;
             const {code, continuation} = message;
+            if (message.version !== undefined) {
+              if (
+                viewer ||
+                (this.embedded && (this.applying.has(panel) || message.version !== doc.version)) ||
+                message.prompt ||
+                continuation ||
+                message.cancel
+              )
+                throw new Error('Source changed. Review the selection and run it again.');
+              await this.run({owner, console: code, source: true}, doc, message.session, panel);
+              break;
+            }
             if (continuation !== undefined && !Number.isSafeInteger(continuation)) throw new Error('Invalid prompt.');
             if (message.cancel === true && !continuation) throw new Error('No Console expression to cancel.');
             const command =
@@ -1287,7 +1406,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             break;
           case 'feedback': {
             const {version, errors, caret, evidence, fix} = message;
-            if (viewer || applying || version !== doc.version || this.panels.get(panel) !== doc) break;
+            if (viewer || this.applying.has(panel) || version !== doc.version || this.panels.get(panel) !== doc) break;
             this.feedback.delete(panel);
             if (errors != null) {
               if (!Array.isArray(errors)) throw new Error('Invalid Source diagnostics.');
@@ -1336,7 +1455,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             break;
           }
           case 'selection':
-            if (!viewer && !applying) this.selectSource(panel, message);
+            if (!viewer && !this.applying.has(panel)) this.selectSource(panel, message);
             break;
           case 'edit': {
             if (viewer) return;
@@ -1345,7 +1464,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             const {version, from, to, text} = message;
             if (
               version !== doc.version ||
-              applying ||
+              this.applying.has(panel) ||
               !Number.isSafeInteger(from) ||
               !Number.isSafeInteger(to) ||
               from < 0 ||
@@ -1354,10 +1473,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             )
               return sync();
             const range = new vscode.Range(sourcePosition(doc, from), sourcePosition(doc, to));
-            applying = true;
-            const ok = await this.editSource(doc, range, text).finally(() => {
-              applying = false;
-            });
+            const ok = await this.editSource(doc, range, text, panel);
             if (ok && doc.version === version + 1) send({type: 'ack', version: doc.version});
             else sync();
             break;
@@ -1412,10 +1528,14 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             : active.request
               ? 'waiting'
               : 'busy';
+      if (panel === active.panel && active.sending === 'frame') return {...state, phase: 'switching'};
       if (panel === active.panel && !active.sending)
         return {...state, phase, execution: active.id, request: active.request};
       return {...state, phase};
     }
+    const running = this.running;
+    if (running && state.phase === 'busy')
+      return running.interrupting ? {...state, phase: 'interrupting'} : {...state, execution: running.id};
     return this.prompt?.panel === panel ? {...state, continuation: this.prompt.id} : state;
   }
 
@@ -1427,15 +1547,21 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     }
     // A manual start may finish before the first webview sends ready.
     if (phase === 'starting') this.autoStart = false;
+    if (phase !== 'busy') this.running = undefined;
     this.state = {type: 'state', phase, label, session};
     this.prompt = prompt;
     if (prompt) this.invalidateApprovals();
     this.notifyPanels();
   }
 
-  private notifyPanels() {
+  private notifyPanels(sameOutput = false) {
     for (const [panel, doc] of this.panels) {
-      if (this.belongs(doc)) void panel.webview.postMessage(this.panelState(panel));
+      if (!this.belongs(doc)) continue;
+      const state = this.panelState(panel);
+      // The owner retains this stop's output during a frame change. A fresh
+      // panelState still includes it on reload and for approved inspection.
+      if (sameOutput && 'request' in state && state.request) state.request = {...state.request, segment: undefined};
+      void panel.webview.postMessage(state);
     }
   }
 
@@ -1456,10 +1582,19 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     this.broadcast(entry, sender);
   }
 
-  finish(command: Command, status: Exclude<Command['status'], 'running'>, durationMs: number) {
+  finish(command: Command, status: Exclude<Command['status'], 'running'>, durationMs: number, result?: Result) {
     command.status = status;
     command.durationMs = durationMs;
-    this.broadcast({type: 'finished', id: command.id, status, durationMs});
+    command.cpuMs = result?.cpuMs;
+    command.plotPages = result && (result.pages?.length ?? 0) + Number(!!result.plot);
+    this.broadcast({
+      type: 'finished',
+      id: command.id,
+      status,
+      durationMs,
+      cpuMs: command.cpuMs,
+      plotPages: command.plotPages
+    });
   }
 
   update(

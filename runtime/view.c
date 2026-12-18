@@ -1,9 +1,18 @@
 #define R_NO_REMAP
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <pthread.h>
+#include <unistd.h>
+#endif
 #include <Rinternals.h>
 #include <R_ext/Memory.h>
 #include <R_ext/Parse.h>
 #include <R_ext/Visibility.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 _Static_assert(sizeof(void *) == 8 && sizeof(int) == 4, "R4VS requires 64-bit R");
@@ -323,6 +332,122 @@ static SEXP image(SEXP marker, SEXP header, SEXP raster, SEXP width, SEXP height
     return status;
 }
 
+// Interrupts. The supervisor names a private endpoint in R4VS_INTERRUPT and writes
+// frames of a line generation and a zero length, the embedding probe's format. One
+// thread reads them and sets R's own interrupt flag, but only for the line R is
+// evaluating. It touches only this lock, these counters and that flag, never the R
+// API or R memory, like R's console control handler. The library is never unloaded.
+#ifdef _WIN32
+LibExtern int UserBreak;
+static SRWLOCK interrupt_lock = SRWLOCK_INIT;
+#define LOCK_INTERRUPTS() AcquireSRWLockExclusive(&interrupt_lock)
+#define UNLOCK_INTERRUPTS() ReleaseSRWLockExclusive(&interrupt_lock)
+#define INTERRUPT_FLAG UserBreak
+#else
+LibExtern int R_interrupts_pending;
+static pthread_mutex_t interrupt_lock = PTHREAD_MUTEX_INITIALIZER;
+#define LOCK_INTERRUPTS() pthread_mutex_lock(&interrupt_lock)
+#define UNLOCK_INTERRUPTS() pthread_mutex_unlock(&interrupt_lock)
+#define INTERRUPT_FLAG R_interrupts_pending
+#endif
+static uint32_t generation, armed, pending;
+static const char *interrupt_problem = "R4VS did not open an interrupt channel";
+
+static int receive_interrupt(void *endpoint, unsigned char *frame) {
+    for (uint32_t got = 0; got < 8;) {
+#ifdef _WIN32
+        DWORD n;
+        if (!ReadFile((HANDLE)endpoint, frame + got, 8 - got, &n, NULL) || !n) return 0;
+#else
+        ssize_t n = read((int)(intptr_t)endpoint, frame + got, 8 - got);
+        if (n <= 0) return 0;
+#endif
+        got += (uint32_t)n;
+    }
+    return 1;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI listen_interrupts(void *endpoint) {
+    if (!ConnectNamedPipe((HANDLE)endpoint, NULL) && GetLastError() != ERROR_PIPE_CONNECTED) return 0;
+#else
+static void *listen_interrupts(void *endpoint) {
+#endif
+    unsigned char f[8];
+    while (receive_interrupt(endpoint, f)) {
+        uint32_t target = (uint32_t)f[0] | (uint32_t)f[1] << 8 | (uint32_t)f[2] << 16 | (uint32_t)f[3] << 24;
+        if (f[4] | f[5] | f[6] | f[7]) break;
+        LOCK_INTERRUPTS();
+        if (armed && target == armed) INTERRUPT_FLAG = 1;
+        // The supervisor can finish writing before R returns from readLines.
+        // Only one line can be outstanding. Never save a late interrupt.
+        else if (target && target == generation + 1) pending = target;
+        UNLOCK_INTERRUPTS();
+    }
+    return 0;
+}
+
+static void open_interrupts(void) {
+    const char *name = getenv("R4VS_INTERRUPT");
+    if (!name || !*name) return;
+#ifdef _WIN32
+    HANDLE pipe = CreateNamedPipeA(name, PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                   PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                                   1, 0, 64, 0, NULL);
+    if (pipe == INVALID_HANDLE_VALUE) {
+        interrupt_problem = "R4VS could not create its interrupt pipe";
+        return;
+    }
+    HANDLE thread = CreateThread(NULL, 0, listen_interrupts, pipe, 0, NULL);
+    if (!thread) {
+        CloseHandle(pipe);
+        interrupt_problem = "R4VS could not start its interrupt thread";
+        return;
+    }
+    CloseHandle(thread);
+#else
+    // The supervisor made this FIFO in its private directory. Read and write access
+    // opens it without waiting for the writer.
+    int fd = open(name, O_RDWR | O_CLOEXEC);
+    pthread_t thread;
+    if (fd < 0) {
+        interrupt_problem = "R4VS could not open its interrupt channel";
+        return;
+    }
+    if (pthread_create(&thread, NULL, listen_interrupts, (void *)(intptr_t)fd)) {
+        close(fd);
+        interrupt_problem = "R4VS could not start its interrupt thread";
+        return;
+    }
+    pthread_detach(thread);
+#endif
+    interrupt_problem = NULL;
+}
+
+// R calls these on its own thread around each line from the supervisor.
+static SEXP interrupts(void) {
+    return Rf_ScalarString(Rf_mkCharCE(interrupt_problem ? interrupt_problem : "", CE_UTF8));
+}
+
+static SEXP arm(void) {
+    LOCK_INTERRUPTS();
+    if (++generation == 0) generation = 1;
+    int cancelled = pending == generation;
+    pending = 0;
+    armed = cancelled ? 0 : generation;
+    INTERRUPT_FLAG = 0;
+    UNLOCK_INTERRUPTS();
+    return Rf_ScalarLogical(cancelled);
+}
+
+static SEXP disarm(void) {
+    LOCK_INTERRUPTS();
+    armed = 0;
+    INTERRUPT_FLAG = 0;
+    UNLOCK_INTERRUPTS();
+    return R_NilValue;
+}
+
 #ifdef _WIN32
 __declspec(dllexport)
 #else
@@ -334,8 +459,12 @@ void R_init_r4vsview(DllInfo *dll) {
         {"query", (DL_FUNC)query, 5},
         {"share", (DL_FUNC)share, 6},
         {"image", (DL_FUNC)image, 5},
+        {"interrupts", (DL_FUNC)interrupts, 0},
+        {"arm", (DL_FUNC)arm, 0},
+        {"disarm", (DL_FUNC)disarm, 0},
         {NULL, NULL, 0}
     };
+    open_interrupts();
     R_registerRoutines(dll, NULL, methods, NULL, NULL);
     R_useDynamicSymbols(dll, FALSE);
     R_forceSymbols(dll, TRUE);

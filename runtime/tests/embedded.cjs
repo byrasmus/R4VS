@@ -14,13 +14,13 @@ test('a late interrupt already in the pipe cannot stop the next execution', {tim
   // Hold the real C front end between two evaluations. The normal supervisor
   // refuses this stale request before it reaches the pipe.
   const start = `local({
-    .Call("r4vs_console", TRUE)
+    .Call("r4vs_console", function(frame) "null")
     .Call("r4vs_console", FALSE)
     cat("ended\\n")
     flush(stdout())
     input <- file("stdin", "r")
     stopifnot(readLines(input, n = 1L) == "continue")
-    .Call("r4vs_console", TRUE)
+    .Call("r4vs_console", function(frame) "null")
     cat(readline("next"), "\\n", sep = "")
     .Call("r4vs_console", FALSE)
   })`;
@@ -101,8 +101,8 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
       child.stdin.write(JSON.stringify({v, id: ++id, session: target, command, origin}) + '\n');
       return id;
     }
-    async function run(console) {
-      const execution = send({owner, console});
+    async function run(console, source = false) {
+      const execution = send({owner, console, source});
       assert.equal((await read()).continuation, false);
       assert.deepEqual(await read(), {v, session, id: execution, owner, running: true});
       return execution;
@@ -131,7 +131,9 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     send(response);
     assert.ok((await read()).accepted);
     const debug = await read();
-    assert.equal(debug.kind, 'code');
+    assert.equal(debug.kind, 'debug');
+    assert.equal(debug.scope.frames[0].name, '.GlobalEnv');
+    assert.match(debug.segment, /^Browse\[1\]> [\r\n]/);
     assert.equal(debug.prompt, 2);
     send(response);
     assert.ok((await read()).rejected);
@@ -139,8 +141,113 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     assert.ok((await read()).accepted);
     const result = await read();
     assert.equal(result.result.error, null);
-    assert.match(result.output, /^Browse\[1\]> [\r\n]/);
+    assert.doesNotMatch(result.output, /Browse/);
     assert.match(result.output, /hej ø$/);
+    send({owner, console: 'browser()', source: true}, 'agent');
+    assert.match((await read()).rejected, /foreign Console/);
+    send({owner, console: 'x <- 0; sum(', source: true});
+    assert.equal((await read()).continuation, false);
+    assert.ok((await read()).result.error);
+    send('cat(x, Sys.getpid())');
+    assert.equal((await read()).output, '42 ' + ready.pid);
+    const paused = await run(
+      'x <- 99; touched <- FALSE; g <- function(z) { z + 1 }; f <- function(x, missingArg, ...) { værdi <- x + 1; delayedAssign("lazy", {touched <<- TRUE; 0}); makeActiveBinding("active", function() {touched <<- TRUE; 0}, environment()); browser(); værdi <- g(værdi); værdi }; f(40)'
+    );
+    let stop = await read();
+    assert.equal(stop.kind, 'debug');
+    assert.match(stop.segment, /f\(40\)/);
+    const binding = name => stop.scope.objects.find(item => item.name === name);
+    assert.deepEqual(
+      stop.scope.frames.map(f => f.name),
+      ['f']
+    );
+    assert.equal(binding('værdi').sample, '41');
+    assert.equal(binding('active').kind, 'active binding');
+    assert.equal(binding('lazy').kind, 'promise');
+    assert.equal(binding('missingArg').kind, 'unavailable');
+    async function debugLine(answer, origin = 'user') {
+      send({owner, execution: stop.id, prompt: stop.prompt, answer}, origin);
+      assert.equal((await read()).accepted, true);
+      return read();
+    }
+    for (const [answer, origin] of [
+      ['x <- 0', 'agent'],
+      ['c\nx <- 0', 'agent']
+    ]) {
+      send({owner, execution: paused, prompt: stop.prompt, answer}, origin);
+      assert.ok((await read()).rejected);
+    }
+    stop = await debugLine('invisible(options(continue="Browse[1]> "))');
+    for (const answer of ['print(', 'Q # note', 'Q;', '1; Q', '\x60Q\x60', '"\\z"']) {
+      stop = await debugLine(answer);
+      assert.match(stop.segment, /Use Interrupt/);
+    }
+    stop = await debugLine('stop("debug error")');
+    assert.match(stop.segment, /debug error/);
+    stop = await debugLine('print(c(x, værdi))');
+    assert.match(stop.segment, /40 41/);
+    stop = await debugLine('cat(strrep("ø", 1000000), "sidste")');
+    assert.equal(stop.segment, 'ø'.repeat(1000000) + ' sidste');
+    stop = await debugLine('n', 'agent');
+    assert.equal(stop.kind, 'debug');
+    send({owner, execution: paused, prompt: 1, answer: 'c'}, 'agent');
+    assert.ok((await read()).rejected);
+    stop = await debugLine('s', 'agent');
+    assert.match(stop.segment, /g\(værdi\)/);
+    assert.deepEqual(
+      stop.scope.frames.map(f => f.name),
+      ['g', 'f']
+    );
+    assert.equal(binding('z').kind, 'promise');
+    const frameRequest = {owner, execution: paused, prompt: stop.prompt, frame: 2};
+    for (const change of [{frame: 0}, {frame: 3}, {answer: 'c'}, {owner: 20}]) {
+      send({...frameRequest, ...change});
+      assert.ok((await read()).rejected);
+    }
+    send(frameRequest, 'agent');
+    assert.ok((await read()).accepted);
+    stop = await read();
+    assert.equal(stop.scope.frame, 2);
+    assert.equal(binding('værdi').sample, '41');
+    assert.equal(binding('z'), undefined);
+    send(frameRequest);
+    assert.ok((await read()).rejected);
+    send({owner, execution: paused, prompt: stop.prompt, answer: 'c'});
+    assert.ok((await read()).rejected);
+    send({...frameRequest, prompt: stop.prompt, frame: 1});
+    assert.ok((await read()).accepted);
+    stop = await read();
+    assert.equal(stop.scope.frame, 1);
+    stop = await debugLine('f', 'agent');
+    assert.equal(binding('værdi').sample, '42');
+    const resumed = await debugLine('c');
+    assert.match(resumed.output, /\[1\] 42/);
+    await run('debugonce(f);\nf(9)', true);
+    stop = await read();
+    assert.equal(stop.kind, 'debug');
+    assert.equal(stop.scope.frames[0].name, 'f');
+    send({owner: owner + 1, execution: stop.id, prompt: stop.prompt, answer: 'c'});
+    assert.match((await read()).rejected, /owner|foreign|stale/i);
+    send({owner, execution: stop.id, prompt: stop.prompt, interrupt: true});
+    assert.ok((await read()).accepted);
+    assert.equal((await read()).result.error, 'Interrupted');
+    send('cat(Sys.getpid(), x, touched); x <- 42');
+    assert.equal((await read()).output, ready.pid + ' 99 FALSE');
+    // The browser can evaluate a promise in its caller's environment. Keep
+    // each call frame distinct even when the browser resolves x elsewhere.
+    await run(
+      'force_arg <- function(z){ x <- 99; z }; caller <- function(){ x <- 41; force_arg({browser(); x}) }; caller()'
+    );
+    stop = await read();
+    assert.deepEqual(
+      stop.scope.frames.map(f => f.name),
+      ['force_arg', 'caller']
+    );
+    assert.equal(binding('x').sample, '99');
+    stop = await debugLine('print(x)');
+    assert.match(stop.segment, /\[1\] 41/);
+    assert.equal(binding('x').sample, '99');
+    assert.match((await debugLine('c')).output, /\[1\] 41/);
     send('readline("private")', 'agent');
     assert.match((await read()).result.error, /No active Console/);
     const loop = await run('step <- 0L; repeat {step <- step + 1L; if (step == 1L) readline("ready?")}');

@@ -116,6 +116,8 @@ enum Action<'a> {
     Execute {
         code: &'a str,
         session: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        version: Option<u32>,
         prompt: bool,
         continuation: Option<u32>,
         cancel: bool,
@@ -125,6 +127,8 @@ enum Action<'a> {
         execution: u32,
         prompt: Option<u32>,
         answer: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        frame: Option<u32>,
         interrupt: bool,
     },
     Edit {
@@ -144,6 +148,21 @@ struct InputRequest {
     prompt: u32,
     kind: String,
     question: String,
+    segment: Option<String>,
+    scope: Option<DebugScope>,
+}
+
+#[derive(Deserialize)]
+struct StackFrame {
+    name: String,
+    line: Option<u32>,
+}
+
+#[derive(Deserialize, Default)]
+struct DebugScope {
+    frame: u32,
+    frames: Vec<StackFrame>,
+    objects: Vec<Binding>,
 }
 
 #[derive(Deserialize)]
@@ -275,19 +294,31 @@ struct Command {
     id: u32,
     text: String,
     origin: String,
+    #[serde(default)]
+    from_source: bool,
     started: String,
     status: String,
-    duration_ms: Option<u32>,
+    duration_ms: Option<u64>,
+    cpu_ms: Option<u64>,
+    plot_pages: Option<usize>,
     #[serde(default)]
     submitted: bool,
 }
 
 impl Command {
     fn outcome(&self) -> String {
-        match self.duration_ms {
-            Some(ms) => format!("{} · {ms} ms", self.status),
-            None => self.status.clone(),
+        let mut text = self.status.clone();
+        if let Some(ms) = self.duration_ms {
+            write!(text, " · {ms} ms elapsed").unwrap();
         }
+        if let Some(ms) = self.cpu_ms {
+            write!(text, " · {ms} ms CPU").unwrap();
+        }
+        if let Some(pages) = self.plot_pages.filter(|n| *n > 0) {
+            let unit = if pages == 1 { "plot" } else { "plots" };
+            write!(text, " · {pages} {unit}").unwrap();
+        }
+        text
     }
 }
 
@@ -407,7 +438,11 @@ enum Message {
         id: u32,
         status: String,
         #[serde(rename = "durationMs")]
-        duration_ms: u32,
+        duration_ms: u64,
+        #[serde(rename = "cpuMs")]
+        cpu_ms: Option<u64>,
+        #[serde(rename = "plotPages")]
+        plot_pages: Option<usize>,
     },
     Rejected {
         session: String,
@@ -451,6 +486,9 @@ struct Ui {
     execution: Option<u32>,
     prompt: Option<u32>,
     restore_console: bool,
+    debug_draft: String,
+    debug_scope: Option<DebugScope>,
+    restore_frame: bool,
     submitted: Option<String>,
     history: Vec<Command>,
     cursor: usize,
@@ -688,6 +726,10 @@ impl Ui {
         if self.submitted.is_some() || !self.ready && (source || self.continuation.is_none()) {
             return;
         }
+        if source && !el("conflict").hidden() {
+            el("state").set_inner_text("Resolve the Source conflict first.");
+            return;
+        }
         let editor = area(if source { "script" } else { "input" });
         let (code, draft, next) = if source {
             if self.source.text.is_empty() {
@@ -717,17 +759,18 @@ impl Ui {
         if code.trim().is_empty() && self.continuation.is_none() {
             return;
         }
-        self.submit(&code, draft);
+        self.submit(&code, draft, source.then_some(self.version));
         if let Some(n) = next {
             editor.set_selection_range(n, n).unwrap();
         }
     }
 
-    fn submit(&mut self, code: &str, draft: String) {
+    fn submit(&mut self, code: &str, draft: String, version: Option<u32>) {
         el("state").set_inner_text("Waiting for R…");
         send(Action::Execute {
             code,
             session: &self.session,
+            version,
             prompt: !draft.is_empty(),
             continuation: self.continuation,
             cancel: self.continuation.is_some() && code.trim().is_empty(),
@@ -737,7 +780,7 @@ impl Ui {
 
     fn cancel_input(&mut self) {
         if self.continuation.is_some() && self.submitted.is_none() {
-            self.submit("", area("input").value());
+            self.submit("", area("input").value(), None);
         }
     }
 
@@ -754,6 +797,7 @@ impl Ui {
             execution,
             prompt: self.prompt,
             answer: (!interrupt).then(|| answer.value()).as_deref(),
+            frame: None,
             interrupt,
         });
         answer.set_value("");
@@ -774,7 +818,7 @@ impl Ui {
             && let Some(item) = self.objects.get(index)
         {
             let code = view_call(&item.name);
-            self.submit(&code, String::new());
+            self.submit(&code, String::new(), None);
         }
     }
 
@@ -1114,7 +1158,7 @@ impl Ui {
         } else {
             format!("library({name})")
         };
-        self.submit(&code, String::new());
+        self.submit(&code, String::new(), None);
     }
 
     fn library(&self) {
@@ -1231,9 +1275,14 @@ impl Ui {
             };
             write!(
                 rows,
-                "<button data-index='{i}' title='Copy to Console'><span><b>{}</b> {} UTC \
+                "<button data-index='{i}' title='Copy to Console'><span><b>{}{}</b> {} UTC \
                  <span id='outcome-{}'>{}</span></span><code>{}</code></button>",
                 if agent { "Agent" } else { "You" },
+                if command.from_source {
+                    " · Source"
+                } else {
+                    ""
+                },
                 escape(command.started.get(11..19).unwrap_or_default()),
                 command.id,
                 escape(&command.outcome()),
@@ -1251,11 +1300,53 @@ impl Ui {
         el("commands").set_inner_html(&rows);
     }
 
+    fn show_scope(&mut self, scope: Option<DebugScope>) {
+        if scope.is_none() && self.debug_scope.is_none() {
+            return;
+        }
+        let picker = select_box("debug-frame");
+        let status = el("frame-status");
+        let mut options = String::new();
+        el("global-label").set_hidden(scope.is_some());
+        el("count").set_hidden(scope.is_some());
+        status.set_hidden(scope.is_none());
+        if let Some(scope) = &scope {
+            for (index, frame) in scope.frames.iter().enumerate() {
+                let id = index + 1;
+                let name = escape(&frame.name);
+                let line = frame
+                    .line
+                    .map(|line| format!(" · call line {line}"))
+                    .unwrap_or_default();
+                write!(options, "<option value='{id}'>#{id}  {name}{line}</option>").unwrap();
+            }
+            status.set_inner_text(if scope.frames.is_empty() {
+                "Frame unavailable"
+            } else if scope.frame > 1 {
+                "Caller"
+            } else {
+                "Call stack"
+            });
+        }
+        picker.set_hidden(options.is_empty());
+        picker.set_inner_html(&options);
+        picker.set_disabled(false);
+        if let Some(scope) = &scope {
+            picker.set_value(&scope.frame.to_string());
+        }
+        self.debug_scope = scope;
+        self.environment();
+    }
+
     fn environment(&self) {
+        let bindings = self
+            .debug_scope
+            .as_ref()
+            .map_or(&self.objects, |scope| &scope.objects);
         let query = field("filter").value().to_lowercase();
         let mut groups = [String::new(), String::new(), String::new(), String::new()];
         let mut counts = [0; 4];
-        for (i, item) in self.objects.iter().enumerate() {
+        for (i, item) in bindings.iter().enumerate() {
             if !query.is_empty()
                 && !item.name.to_lowercase().contains(&query)
                 && !item.kind.to_lowercase().contains(&query)
@@ -1297,8 +1388,9 @@ impl Ui {
             let open = self
                 .expanded
                 .as_ref()
-                .filter(|(name, _)| name == &item.name);
-            let expandable = table || index == 1 || item.kind == "list" || item.length.is_some();
+                .filter(|(name, _)| self.debug_scope.is_none() && name == &item.name);
+            let expandable = self.debug_scope.is_none()
+                && (table || index == 1 || item.kind == "list" || item.length.is_some());
             let row = &mut groups[index];
             let line = format!("<code>{name}</code><small>{kind}</small><span>{preview}</span>");
             if expandable {
@@ -1341,7 +1433,18 @@ impl Ui {
             }
         }
         if html.is_empty() {
-            let (title, hint) = if query.is_empty() {
+            let (title, hint) = if self
+                .debug_scope
+                .as_ref()
+                .is_some_and(|s| s.frames.is_empty())
+            {
+                (
+                    "Frame unavailable",
+                    "Check that rlang is installed. Continue or interrupt the paused R command.",
+                )
+            } else if query.is_empty() && self.debug_scope.is_some() {
+                ("No local bindings", "This frame has no local objects.")
+            } else if query.is_empty() {
                 ("No objects yet", "Objects you create in R appear here.")
             } else {
                 ("No matches", "Try another name or type.")
@@ -1641,18 +1744,60 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             session,
             continuation,
             execution,
-            request,
+            mut request,
             preserve_draft,
         } => {
+            if phase == "switching" {
+                el("frame-status").set_inner_text("Loading…");
+                el("state").set_inner_text("Loading frame…");
+                disabled("debug-frame", true);
+                disabled("answer", true);
+                disabled("send-answer", true);
+                disabled("interrupt", true);
+                el("debug-actions").set_hidden(true);
+                ui.execution = None;
+                return;
+            }
             let focused = el("console")
                 .owner_document()
                 .unwrap()
                 .active_element()
                 .map(|e| e.id());
             let prompt = request.as_ref().map(|r| r.prompt);
-            if ui.session != session || ui.execution != execution || ui.prompt != prompt {
-                field("answer").set_value("");
+            let debugging = request.as_ref().is_some_and(|r| r.kind == "debug");
+            let scope = request.as_mut().and_then(|r| r.scope.take());
+            let caller = scope.as_ref().is_some_and(|s| s.frame > 1);
+            let answer = field("answer");
+            if ui.session != session || phase == "ready" {
+                ui.debug_draft.clear();
+                answer.set_value("");
+            } else if ui.execution != execution || ui.prompt != prompt {
+                // A step from Chat can arrive while a local expression is being typed.
+                // Keep it in this panel and never put it in a private input prompt.
+                if ui.debug_scope.is_some() {
+                    ui.debug_draft = answer.value();
+                }
+                answer.set_value("");
             }
+            let output = el("debug-output");
+            output.set_hidden(!debugging);
+            let segment = request.as_ref().and_then(|r| r.segment.as_deref());
+            let keep_output = debugging && segment.is_none() && ui.session == session;
+            if !keep_output {
+                output.set_text_content(segment);
+            }
+            ui.show_scope(debugging.then(|| scope.unwrap_or_default()));
+            if std::mem::take(&mut ui.restore_frame)
+                && debugging && focused.as_deref() == Some("") && !el("environment").hidden()
+            {
+                focus("debug-frame");
+            }
+            el("debug-actions").set_hidden(!debugging || caller);
+            answer.set_type(if debugging { "text" } else { "password" });
+            if debugging && !ui.debug_draft.is_empty() {
+                answer.set_value(&std::mem::take(&mut ui.debug_draft));
+            }
+            el("send-answer").set_inner_text(if debugging { "Evaluate" } else { "Send" });
             ui.execution = execution;
             ui.prompt = prompt;
             el("interrupt").set_hidden(execution.is_none());
@@ -1666,13 +1811,17 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                     &request.question
                 };
                 el("question").set_text_content(Some(question));
-                el("warning").set_inner_text(if request.kind == "code" {
+                el("warning").set_inner_text(if caller {
+                    "Inspecting a caller. Select frame #1 in Environment to evaluate or step."
+                } else if debugging {
+                    "R evaluates in browser(). A lazy argument can use a different environment from call #1."
+                } else if request.kind == "code" {
                     "R may execute this as code. It can change objects and appear in output."
                 } else {
                     "R can save this answer in objects or print it in output."
                 });
-                field("answer").set_disabled(false);
-                disabled("send-answer", false);
+                answer.set_disabled(caller);
+                disabled("send-answer", caller);
             }
             let off = phase == "off";
             if ui.session != session || ui.snapshot != snapshot {
@@ -1723,6 +1872,8 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 "starting" => "Starting R…",
                 "checking" => "Checking input…",
                 "cancelling" => "Cancelling input…",
+                "waiting" if caller => "Inspecting caller",
+                "waiting" if debugging => "Paused in R",
                 "waiting" if prompt.is_some() => "R needs input",
                 "waiting" => "Waiting for input in another tab",
                 "responding" => "Sending input…",
@@ -1735,6 +1886,10 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             });
             el("offline").set_hidden(!off);
             el("prompt").set_hidden(off || phase == "starting" || prompt.is_some());
+            if debugging && !keep_output {
+                let console = el("session");
+                console.set_scroll_top(console.scroll_height());
+            }
             if prompt.is_some()
                 && focused.as_deref() == Some("input")
                 && area("input").value().is_empty()
@@ -1787,7 +1942,9 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 ui.environment();
             }
         }
-        Message::History { commands } => {
+        Message::History { mut commands } => {
+            // After Clear Console the host can restore more than one local window.
+            commands.drain(..commands.len().saturating_sub(HISTORY_LIMIT));
             ui.history = commands;
             ui.cursor = ui.history.len();
             if !el("history").hidden() {
@@ -1798,10 +1955,14 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             id,
             status,
             duration_ms,
+            cpu_ms,
+            plot_pages,
         } => {
             if let Some(command) = ui.history.last_mut().filter(|command| command.id == id) {
                 command.status = status;
                 command.duration_ms = Some(duration_ms);
+                command.cpu_ms = cpu_ms;
+                command.plot_pages = plot_pages;
                 if !el("history").hidden() {
                     el(&format!("outcome-{id}")).set_inner_text(&command.outcome());
                 }
@@ -2403,6 +2564,26 @@ pub fn mount() {
         dispatch(Operation::ClearConsole, "input");
         show_console()
     });
+    for (id, command) in [
+        ("debug-continue", "c"),
+        ("debug-next", "n"),
+        ("debug-in", "s"),
+        ("debug-finish", "f"),
+    ] {
+        click(id, move || {
+            if el("debug-actions").hidden() {
+                return;
+            }
+            let answer = field("answer");
+            if !answer.value().is_empty() {
+                el("state").set_inner_text("Evaluate or clear the expression first.");
+                focus("answer");
+                return;
+            }
+            answer.set_value(command);
+            UI.with_borrow_mut(|ui| ui.respond(false));
+        });
+    }
     click("send-answer", || UI.with_borrow_mut(|ui| ui.respond(false)));
     click("interrupt", || UI.with_borrow_mut(|ui| ui.respond(true)));
     // Single-line inputs strip line breaks before Rust can check the original text.
@@ -2580,6 +2761,26 @@ pub fn mount() {
     });
     listen(&el("package-filter"), "input", |_: web_sys::Event| {
         UI.with_borrow(Ui::library)
+    });
+    listen(&el("debug-frame"), "change", |_: web_sys::Event| {
+        UI.with_borrow_mut(|ui| {
+            let picker = select_box("debug-frame");
+            if let (Some(execution), Some(prompt), Ok(frame)) =
+                (ui.execution, ui.prompt, picker.value().parse())
+            {
+                ui.restore_frame = true;
+                picker.set_disabled(true);
+                el("frame-status").set_inner_text("Loading…");
+                send(Action::Respond {
+                    session: &ui.session,
+                    execution,
+                    prompt: Some(prompt),
+                    frame: Some(frame),
+                    answer: None,
+                    interrupt: false,
+                });
+            }
+        });
     });
     listen(&el("filter"), "input", |_: web_sys::Event| {
         UI.with_borrow(Ui::environment)

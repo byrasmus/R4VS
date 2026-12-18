@@ -53,6 +53,20 @@ fn launch(
         "r4vsview.so"
     });
     child.env("R4VS_VIEW_LIBRARY", library);
+    if matches!(program, Program::Session) {
+        let endpoint = interrupt_endpoint(scratch);
+        // The viewer library opens this FIFO. Windows has no FIFO, so there it creates a named pipe.
+        #[cfg(unix)]
+        if !process::Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&endpoint)
+            .status()?
+            .success()
+        {
+            return Err(io::Error::other("Could not create the R interrupt channel"));
+        }
+        child.env("R4VS_INTERRUPT", endpoint);
+    }
     r_environment(&mut child, scratch);
     if let Some(output) = output {
         // A build reads nothing. R, make and compilers share one pipe, so their
@@ -67,6 +81,16 @@ fn launch(
         child.stdin(Stdio::piped()).stdout(Stdio::piped());
     }
     child.args(["--vanilla", "--slave", "-e", &start]).spawn()
+}
+
+// Where the viewer library in a session's R listens for interrupts. Both ends derive it
+// from the private session directory, whose name holds the random session ID.
+fn interrupt_endpoint(scratch: &Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    let endpoint = Path::new(r"\\.\pipe").join(scratch.file_name().unwrap_or_default());
+    #[cfg(unix)]
+    let endpoint = scratch.join("interrupt");
+    endpoint
 }
 
 fn r_environment(child: &mut process::Command, scratch: &Path) {
@@ -226,7 +250,14 @@ fn run_session(session: &str, marker: &str, scratch: &Path) -> io::Result<()> {
     let result = if app {
         shiny::run(input, output, marker)
     } else {
-        session::run(input, output, session, marker, callbacks)
+        session::run(
+            input,
+            output,
+            session,
+            marker,
+            callbacks,
+            &interrupt_endpoint(scratch),
+        )
     };
     let _ = child.kill();
     child.wait()?;

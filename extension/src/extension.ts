@@ -42,8 +42,16 @@ async function setupLayout() {
     uri = files?.[0];
   }
   if (!uri) return;
-  const previous = vscode.window.tabGroups.activeTabGroup.activeTab;
-  await vscode.commands.executeCommand('vscode.openWith', uri, 'r4vs.workbench', {preview: false});
+  await openInWorkbench(uri, vscode.window.tabGroups.activeTabGroup.activeTab);
+}
+
+// Open a script or report in the workbench and close the text tab it replaces.
+async function openInWorkbench(uri: vscode.Uri, previous: vscode.Tab | undefined, preserveFocus = false) {
+  await vscode.commands.executeCommand('vscode.openWith', uri, 'r4vs.workbench', {
+    preview: false,
+    preserveFocus,
+    viewColumn: previous?.group.viewColumn
+  });
   if (
     previous?.input instanceof vscode.TabInputText &&
     !previous.isDirty &&
@@ -52,6 +60,23 @@ async function setupLayout() {
     previous.group.tabs.includes(previous)
   ) {
     await vscode.window.tabGroups.close(previous, true);
+  }
+}
+
+// VS Code opens files from the command line before it knows the workbench editor, so they start as
+// text even though the workbench is the default. Reopen those once on activation, unless the user
+// associated the file type with another editor.
+async function reopenStartupFiles() {
+  const associations =
+    vscode.workspace.getConfiguration('workbench').get<Record<string, string>>('editorAssociations') ?? {};
+  for (const tab of vscode.window.tabGroups.all.flatMap(group => group.tabs)) {
+    if (!(tab.input instanceof vscode.TabInputText)) continue;
+    const extension = /\.(r|[qr]md)$/i.exec(tab.input.uri.path)?.[0].toLowerCase();
+    if (!extension || tab.isDirty || tab.isPinned) continue;
+    const chosen = Object.entries(associations).some(
+      ([pattern, editor]) => editor !== 'r4vs.workbench' && pattern.toLowerCase().endsWith(extension)
+    );
+    if (!chosen) await openInWorkbench(tab.input.uri, tab, !tab.isActive);
   }
 }
 
@@ -156,6 +181,7 @@ export function activate(context: vscode.ExtensionContext) {
       supportsMultipleEditorsPerDocument: false
     })
   );
+  void reopenStartupFiles();
 
   function selectedProject() {
     const folders = vscode.workspace.workspaceFolders ?? [];

@@ -687,8 +687,8 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   }
 
   async inspectPlot(move: 'previous' | 'next' | undefined, includeCode: boolean, recheck: () => void) {
-    const {index, page, total, code} = this.plotTarget(move);
-    if (includeCode && !code)
+    const {index, page, total, code: shared} = this.plotTarget(move);
+    if (includeCode && !shared)
       throw new Error('Drawing command unavailable or no longer shared. Request only the image.');
     const plot = this.plots[index]!;
     const selected = this.plots[this.plotIndex];
@@ -698,6 +698,9 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       throw new Error('The plot has changed. Nothing was shared.');
     // Drawing can take long enough for the session, approval or sharing to change.
     recheck();
+    // Console sharing or the Console history may also have changed while drawing.
+    const {code} = this.plotTarget(move);
+    if (includeCode && !code) throw new Error('Drawing command no longer shared. Nothing was shared.');
     plot.shared = true;
     if (move) this.selectPlot(index);
     else this.broadcast({type: 'shared', id: this.selectionRevision});

@@ -18,11 +18,11 @@ struct Current {
 impl Current {
     fn replace(&mut self, id: u64) -> io::Result<()> {
         self.id = id;
-        if let Some(child) = &mut self.child
-            && child.try_wait()?.is_none()
-        {
-            // A chunk can start processes that hold the output pipes, so end the whole tree.
+        if let Some(child) = &mut self.child {
+            // A chunk can start processes that hold the output pipes, even after R exits,
+            // so end the whole tree. Without taskkill or kill, still end the converter.
             crate::build::stop_tree(child.id());
+            let _ = child.kill();
         }
         Ok(())
     }

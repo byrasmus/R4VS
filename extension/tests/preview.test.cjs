@@ -7,10 +7,19 @@ const path = require('node:path');
 const build = process.env.R4VS_TEST_OUT || path.join(__dirname, '../out');
 const binary = path.join(build, process.platform === 'win32' ? 'r4vs-runtime.exe' : 'r4vs-runtime');
 
-test('report preview skips code, reuses only matching results and recovers after failure and stop', async t => {
+test('report preview skips code, reuses only matching results and recovers after failure and stop', {
+  timeout: 120000
+}, async t => {
   const cwd = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'r4vs-report-'));
   const child = spawn(binary, ['--preview'], {cwd, stdio: ['pipe', 'pipe', 'inherit']});
   const exited = once(child, 'close');
+  // Hooks run in order: end a chunk's leftover process before waiting for the worker.
+  let pid;
+  t.after(() => {
+    try {
+      if (pid) process.kill(pid);
+    } catch {}
+  });
   t.after(async () => {
     try {
       child.stdin.end();
@@ -51,9 +60,9 @@ test('report preview skips code, reuses only matching results and recovers after
   const dataProbe = spawnSync('Rscript', [
     '--vanilla',
     '-e',
-    'quit(status=as.integer(!all(vapply(c("knitr","processx"),requireNamespace,TRUE,quietly=TRUE))))'
+    'quit(status=as.integer(!requireNamespace("knitr",quietly=TRUE)))'
   ]);
-  if (dataProbe.status === 1) return t.skip('Install knitr and processx for the clean data run.');
+  if (dataProbe.status === 1) return t.skip('Install knitr for the clean data run.');
   const output = await render('data', doc, 'data');
   assert.match(output, /\[1\] 42/);
   assert.match(output, /data:image\/png;base64,/);
@@ -68,6 +77,12 @@ test('report preview skips code, reuses only matching results and recovers after
   const inline = 'Value `r 6*7`';
   assert.match(await render('data', inline, 'data'), /Value 42/);
   assert.doesNotMatch(await render('reuse', 'New ' + inline, 'changed'), /Value 42/);
+  const processx = spawnSync('Rscript', [
+    '--vanilla',
+    '-e',
+    'quit(status=as.integer(!requireNamespace("processx",quietly=TRUE)))'
+  ]);
+  if (processx.status === 1) return t.skip('Install processx to test Stop with a child process.');
   const watcher = fs.watch(cwd);
   try {
     const started = once(watcher, 'change', {signal: AbortSignal.timeout(15000)});
@@ -77,24 +92,19 @@ test('report preview skips code, reuses only matching results and recovers after
       doc.replace(
         'print(6*7)',
         'rscript <- file.path(R.home("bin"), if (.Platform$OS.type == "windows") "Rscript.exe" else "Rscript"); ' +
-          'child <- processx::process$new(rscript, c("-e", "Sys.sleep(60)"), stdout = "", cleanup = FALSE); ' +
-          'writeLines(as.character(child$get_pid()), "running"); Sys.sleep(30)'
+          'child <- processx::process$new(rscript, c("-e", "Sys.sleep(600)"), stdout = "", cleanup = FALSE); ' +
+          'file.create(paste0("running-", child$get_pid())); Sys.sleep(600)'
       )
     );
-    await started;
-    assert.ok(fs.existsSync(path.join(cwd, 'running')));
+    // The file name carries the process ID, so it is complete when the event arrives.
+    const [, name] = await started;
+    pid = Number(String(name).slice('running-'.length));
+    assert.ok(pid > 0);
     send('stop');
   } finally {
     watcher.close();
   }
-  const stopped = performance.now();
+  // A process left holding the output would block this render until the test times out.
   assert.match(await render('draft', doc, 'draft'), /Opgørelse/);
-  assert.ok(performance.now() - stopped < 15000, 'Stop left a process holding the output');
-  const pid = Number(fs.readFileSync(path.join(cwd, 'running'), 'utf8'));
-  t.after(() => {
-    try {
-      process.kill(pid);
-    } catch {}
-  });
   assert.throws(() => process.kill(pid, 0), {code: 'ESRCH'}, 'Stop left the chunk process running');
 });

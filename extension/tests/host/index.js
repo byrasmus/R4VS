@@ -289,12 +289,13 @@ exports.run = async () => {
     ui.update({count: 0, plot: 'p' + title, render: {width: 1, height: 1}}, Buffer.from(title), entry);
   }
   const latest = ui.plotId;
-  const before = await ui.inspectPlot('previous', true);
+  const allowed = () => {};
+  const before = await ui.inspectPlot('previous', true, allowed);
   assert.ok(before.content[1] instanceof vscode.LanguageModelDataPart);
   assert.equal(Buffer.from(before.content[1].data).toString(), 'Før');
   assert.equal(JSON.parse(before.content[0].value).command, 'plot(1, main="Før")');
-  await assert.rejects(ui.inspectPlot('previous', false), /No such plot/);
-  const after = await ui.inspectPlot('next', false);
+  await assert.rejects(ui.inspectPlot('previous', false, allowed), /No such plot/);
+  const after = await ui.inspectPlot('next', false, allowed);
   assert.equal(JSON.parse(after.content[0].value).command, undefined);
   assert.notEqual(latest, ui.plotId, 'leaving and returning expires prior approval');
   const selected = ui.plotId;
@@ -302,12 +303,12 @@ exports.run = async () => {
   assert.notEqual(selected, ui.plotId, 'an intervening command expires plot approval');
   try {
     await settings.update('sharedSurfaces', ['plot'], vscode.ConfigurationTarget.Global);
-    await assert.rejects(ui.inspectPlot('previous', true), /no longer shared/);
+    await assert.rejects(ui.inspectPlot('previous', true, allowed), /no longer shared/);
     assert.equal(ui.plotTarget().page, 2);
     const png = new Uint8Array(1024 * 1024 + 1);
     ui.update({count: 0, plot: 'large', render: {width: 1, height: 1}}, png, command);
     const largePlot = ui.plotId;
-    const image = (await ui.inspectPlot(undefined, false)).content[1].data;
+    const image = (await ui.inspectPlot(undefined, false, allowed)).content[1].data;
     assert.ok(
       image.buffer === png.buffer && image.byteOffset === png.byteOffset && image.byteLength === png.byteLength,
       'Native image part must reuse the whole approved PNG allocation'
@@ -326,12 +327,12 @@ exports.run = async () => {
       }
     );
     pages.update({count: 0, pages: ['p1'], plot: 'p2', render: {width: 7, height: 5}}, Buffer.from('p2'), command);
-    await assert.rejects(pages.inspectPlot('previous', false), /Open Plots to draw this page/);
+    await assert.rejects(pages.inspectPlot('previous', false, allowed), /Open Plots to draw this page/);
     assert.equal(pages.plotTarget().page, 2, 'a refused share keeps the selection');
     const pagePanel = vscode.window.createWebviewPanel('r4vs.data', 'Plots: test', vscode.ViewColumn.Beside);
     try {
       pages.panels.set(pagePanel, await vscode.workspace.openTextDocument({content: 'plot(1)'}));
-      const shared = pages.inspectPlot('previous', false);
+      const shared = pages.inspectPlot('previous', false, allowed);
       draw.resolve({count: 0, image: Buffer.from('p1'), render: {width: 7, height: 5}});
       const drawn = await shared;
       assert.equal(Buffer.from(drawn.content[1].data).toString(), 'p1');
@@ -339,10 +340,19 @@ exports.run = async () => {
       assert.equal(JSON.parse(drawn.content[0].value).page, 1, 'the shared page is now selected');
       draw = Promise.withResolvers();
       pages.update({count: 0, pages: ['p3'], plot: 'p4', render: {width: 7, height: 5}}, Buffer.from('p4'), command);
-      const stale = pages.inspectPlot('previous', false);
+      const stale = pages.inspectPlot('previous', false, allowed);
       pages.update({count: 0, plot: 'p5', render: {width: 7, height: 5}}, Buffer.from('p5'), command);
       draw.resolve({count: 0, image: Buffer.from('p3'), render: {width: 7, height: 5}});
       await assert.rejects(stale, /plot has changed. Nothing was shared/);
+      // Sharing, approval or the session can change while drawing. Nothing is shared or selected then.
+      draw = Promise.withResolvers();
+      pages.update({count: 0, pages: ['p6'], plot: 'p7', render: {width: 7, height: 5}}, Buffer.from('p7'), command);
+      const revoked = pages.inspectPlot('previous', false, () => {
+        throw new Error('Sharing revoked');
+      });
+      draw.resolve({count: 0, image: Buffer.from('p6'), render: {width: 7, height: 5}});
+      await assert.rejects(revoked, /Sharing revoked/);
+      assert.equal(pages.plotTarget().page, pages.plotTarget().total, 'a revoked share keeps the selection');
     } finally {
       pagePanel.dispose();
     }
@@ -446,6 +456,27 @@ exports.run = async () => {
     assert.ok(other.tabs.some(tab => tab.input?.uri?.fsPath === fixture));
   } finally {
     await vscode.commands.executeCommand('r4vs.stopApp');
+  }
+  // A preview runs in its own process, so Copilot can read it while the Console runs code.
+  await vscode.commands.executeCommand('vscode.open', report, {preview: false});
+  const reopened = Date.now() + 15000;
+  let viewed;
+  do {
+    viewed = (await status()).preview;
+    assert.ok(Date.now() < reopened, 'Missing reopened preview');
+  } while (!viewed?.job || viewed.running);
+  const sleeping = vscode.lm.invokeTool('r4vs_execute', {
+    input: {session, revision: (await status()).revision, code: 'Sys.sleep(3)'},
+    toolInvocationToken: undefined
+  });
+  try {
+    const started = Date.now() + 5000;
+    while (!(await status()).busy) assert.ok(Date.now() < started, 'R never became busy');
+    const shared = await inspect({surface: 'source', preview: (await status()).preview.id, previewAction: 'inspect'});
+    assert.match(shared.content[0].value, /"kind":"draft"/);
+  } finally {
+    await sleeping;
+    await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
   }
   const foreign = vscode.Uri.file(path.resolve(__dirname, '../../../runtime/src/session.R'));
   await vscode.commands.executeCommand('vscode.open', foreign);

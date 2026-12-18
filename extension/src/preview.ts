@@ -3,6 +3,7 @@ import {spawn, ChildProcessWithoutNullStreams} from 'node:child_process';
 import * as path from 'node:path';
 
 let serial = 0;
+const editCancelled = 'Data run cancelled because the document changed. Save and run it again.';
 export type PreviewAction = 'inspect' | 'refresh' | 'data' | 'cancel' | 'pause' | 'resume' | 'draft' | 'reuse';
 
 export class DocumentPreview {
@@ -74,13 +75,15 @@ export class DocumentPreview {
   }
 
   changed() {
-    if (this.dirty && this.doc.isDirty && !this.running && !this.error) {
+    if (this.dirty && this.doc.isDirty && !this.running && (!this.error || this.error === editCancelled)) {
       this.invalidate();
       return;
     }
+    // An edit cancels a running data run. Say so until the next render instead of only showing stale.
+    const cancelled = this.running?.data || this.error === editCancelled;
     this.dirty = this.doc.isDirty;
     this.stop();
-    this.error = undefined;
+    this.error = cancelled ? editCancelled : undefined;
     this.publish();
   }
 

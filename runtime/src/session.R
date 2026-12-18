@@ -440,8 +440,9 @@ function(input) {
     # so a run that draws several pages adds each of them to Plots.
     keep_page <- function() {
       if (is.null(owned) || !identical(grDevices::dev.cur(), owned)) return(invisible())
-      drawing <- grDevices::recordPlot()
-      if (drawn(drawing)) {
+      # This hook runs inside the user's plot call. Losing one page beats failing that call.
+      drawing <- tryCatch(grDevices::recordPlot(), error = function(e) NULL)
+      if (!is.null(drawing) && isTRUE(tryCatch(drawn(drawing), error = function(e) FALSE))) {
         plot_count <<- plot_count + 1L
         recordings[[paste0("p", plot_count)]] <<- drawing
         pages <<- c(pages, paste0("p", plot_count))

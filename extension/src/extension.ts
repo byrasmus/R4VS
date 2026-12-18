@@ -455,7 +455,9 @@ export function activate(context: vscode.ExtensionContext) {
     includeCode?: boolean;
   };
   function checkInspection(input: Inspect, phase: 'start' | 'result' = 'start') {
-    if (input.session !== toolSession() || (phase === 'start' && busy()) || ui.awaitingInput)
+    // A document preview runs in its own process, so a busy Console does not block it.
+    const sessionTarget = input.previewAction === undefined;
+    if (input.session !== toolSession() || (sessionTarget && ((phase === 'start' && busy()) || ui.awaitingInput)))
       throw new Error('Busy or stale R session.');
     checkSharing(input.surface);
     if (input.preview !== undefined || input.previewAction !== undefined) {
@@ -486,7 +488,13 @@ export function activate(context: vscode.ExtensionContext) {
       throw new Error('Request the full table separately after applying any changes.');
     if (input.source !== undefined && input.surface !== 'source')
       throw new Error('Only Source accepts a selection identifier.');
-    if (input.surface !== 'plot' && input.surface !== 'data' && input.revision !== ui.executionRevision)
+    // A preview action is bound to the preview ID instead, which changes with the document and its job.
+    if (
+      sessionTarget &&
+      input.surface !== 'plot' &&
+      input.surface !== 'data' &&
+      input.revision !== ui.executionRevision
+    )
       throw new Error('Missing or stale R revision. Refresh session status and confirm the target again.');
     if (input.object !== undefined) {
       if (input.surface !== 'environment' || typeof input.object !== 'string')
@@ -596,20 +604,22 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.lm.registerTool('r4vs_session_status', {
       invoke: async () => {
         const session = toolSession();
-        // A build runs in its own R process, so its state is current even while R is busy.
-        const packageBuild = settings().get<string[]>('sharedSurfaces')?.includes('build')
-          ? await build.refresh()
-          : undefined;
-        if (ui.waitingFor) return toolResult({session, busy: true, waitingFor: ui.waitingFor, build: packageBuild});
+        // A build and a document preview run in their own processes, so their state is current
+        // even while R is busy.
+        const sharedSurfaces = settings().get<string[]>('sharedSurfaces');
+        const packageBuild = sharedSurfaces?.includes('build') ? await build.refresh() : undefined;
+        const preview = sharedSurfaces?.includes('source') ? ui.report?.status : undefined;
+        if (ui.waitingFor)
+          return toolResult({session, busy: true, waitingFor: ui.waitingFor, build: packageBuild, preview});
         if (busy())
           return toolResult({
             session,
             busy: true,
             operations: [...pending.values()].map(({operation, origin}) => ({operation, origin})),
-            build: packageBuild
+            build: packageBuild,
+            preview
           });
         const selected = ui.plotId ? ui.plotTarget() : undefined;
-        const sharedSurfaces = settings().get<string[]>('sharedSurfaces');
         return toolResult({
           session,
           revision: ui.executionRevision,
@@ -620,7 +630,7 @@ export function activate(context: vscode.ExtensionContext) {
           build: packageBuild,
           source: sharedSurfaces?.includes('source') ? ui.sourceId : undefined,
           feedback: sharedSurfaces?.includes('source') ? ui.feedbackStatus : undefined,
-          preview: sharedSurfaces?.includes('source') ? ui.report?.status : undefined,
+          preview,
           page: selected?.page,
           total: selected?.total,
           drawingCodeAvailable: !!selected?.code,

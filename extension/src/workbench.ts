@@ -586,6 +586,8 @@ export class Workbench implements vscode.CustomTextEditorProvider {
         // Execution has priority. The finished run renders again at the latest size.
         const text = error instanceof Error ? error.message : String(error);
         if (!/busy/i.test(text)) this.broadcast({type: 'plotStatus', text});
+        else if (!this.plots[this.plotIndex]?.png)
+          this.broadcast({type: 'plotStatus', text: 'Waiting for R to finish before drawing this page…'});
       } finally {
         this.rendering = false;
       }

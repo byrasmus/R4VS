@@ -423,3 +423,75 @@ pub fn run(scratch: &Path, marker: &str) -> io::Result<()> {
         result
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Document;
+
+    const REPORT: &str = "---\ntitle: \"Opgørelse\"\n---\n\nTekst æøå\n\n```{r sample}\nprint(6*7)\n```\n\n```r\nnot run\n```\n\n~~~{.python}\nnot run\n~~~\n\n````{r}\n```\ninside\n````\n";
+
+    #[test]
+    fn parse_finds_only_executable_chunks() {
+        let doc = Document::parse(REPORT);
+        let chunks: Vec<_> = doc.regions.iter().map(|r| &REPORT[r.clone()]).collect();
+        assert_eq!(
+            chunks,
+            [
+                "```{r sample}\nprint(6*7)\n```\n",
+                "````{r}\n```\ninside\n````\n"
+            ]
+        );
+        assert_eq!(doc.key[0], "---\ntitle: \"Opgørelse\"\n---\n");
+        assert_eq!(&doc.key[1..], chunks);
+        assert!(!doc.incomplete);
+        assert!(Document::parse("```{r}\nx\n").incomplete);
+    }
+
+    #[test]
+    fn inline_r_makes_the_whole_document_one_region() {
+        let text = "Mean is `r mean(1:3)`.\n\n```{r}\nx\n```\n";
+        assert_eq!(Document::parse(text).regions, vec![0..text.len()]);
+    }
+
+    #[test]
+    fn marked_output_is_extracted_and_combined_in_place() {
+        let doc = Document::parse(REPORT);
+        let knitted = doc
+            .marked("MARK")
+            .replace("print(6*7)\n```", "print(6*7)\n## [1] 42\n```")
+            .replace("```\ninside\n````", "out");
+        let parts = doc.extract(&knitted, "MARK").unwrap();
+        let html = doc.combine(&parts);
+        assert!(html.contains(
+            "Tekst æøå\n\n\n\n```{r sample}\nprint(6*7)\n## [1] 42\n```\n\n\n```r\nnot run"
+        ));
+        assert!(html.ends_with("~~~\n\n\n\n````{r}\nout\n\n"));
+        assert!(doc.extract("no markers", "MARK").is_err());
+        assert!(doc.extract(&format!("{knitted}MARK"), "MARK").is_err());
+    }
+
+    #[test]
+    fn failure_points_at_the_source_line() {
+        let doc = Document::parse("Intro\n\n```{r sample}\nx <- 1\nstop(\"boom\")\n```\n");
+        // In the marked document the chunk body moves down by the four marker lines.
+        let reason = "Error in eval: boom\nMARK\nQuitting from :9-9 [sample]";
+        let error = doc.failure(reason, "MARK").to_string();
+        assert_eq!(
+            error,
+            "Line 5 · Clean R render failed [sample]\nError in eval: boom"
+        );
+        let error = doc.failure("plain failure", "MARK").to_string();
+        assert_eq!(error, "Clean R render failed\nplain failure");
+    }
+
+    #[test]
+    fn draft_shows_code_without_running_it() {
+        let draft = Document::parse(REPORT).draft();
+        assert!(draft.contains("```r\nprint(6*7)\n```"));
+        assert!(draft.contains("~~~{.python}\nnot run"));
+        assert!(
+            draft.contains("````{r}\n"),
+            "a longer fence keeps its info string"
+        );
+    }
+}

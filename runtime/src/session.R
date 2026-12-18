@@ -34,6 +34,16 @@ function(input) {
       stop("Invalid plot scale.")
     value
   }
+  # par(), layout() and palette() set up a page without drawing on it.
+  # A drawn page normally starts with plot.new, so stop at the first other entry.
+  drawn <- function(drawing) {
+    for (entry in drawing[[1L]]) {
+      routine <- entry[[2L]][[1L]]
+      name <- if (is.list(routine) && is.character(routine$name)) routine$name else deparse(routine)[[1L]]
+      if (!name %in% c("C_par", "C_layout", "C_clip", "palette", "palette2")) return(TRUE)
+    }
+    FALSE
+  }
   agg <- function(action) {
     if (!requireNamespace("ragg", quietly = TRUE))
       stop("Install the ragg package to ", action, ": install.packages(\"ragg\")")
@@ -418,6 +428,7 @@ function(input) {
     help <- NULL
     table <- NULL
     owned <- capture <- NULL
+    pages <- character()
     old <- options(device = function(...) {
       # Draw in memory at the size of the visible Plots pane.
       capture <<- capture_device(screen$width, screen$height, screen$scale)
@@ -425,6 +436,29 @@ function(input) {
       owned <<- grDevices::dev.cur()
     })
     on.exit(options(old), add = TRUE)
+    # A new page on the capture device clears the finished one. Keep it under its own ID
+    # so a run that draws several pages adds each of them to Plots.
+    keep_page <- function() {
+      if (is.null(owned) || !identical(grDevices::dev.cur(), owned)) return(invisible())
+      drawing <- grDevices::recordPlot()
+      if (drawn(drawing)) {
+        plot_count <<- plot_count + 1L
+        recordings[[paste0("p", plot_count)]] <<- drawing
+        pages <<- c(pages, paste0("p", plot_count))
+      }
+      invisible()
+    }
+    # par(mfrow) and layout() place several figures on one page. Only a full page counts.
+    base_page <- function() {
+      if (identical(grDevices::dev.cur(), owned) && isTRUE(graphics::par("page"))) keep_page()
+    }
+    setHook("before.plot.new", base_page)
+    setHook("before.grid.newpage", keep_page)
+    on.exit({
+      for (hook in c("before.plot.new", "before.grid.newpage"))
+        setHook(hook, Filter(function(f) !identical(f, base_page) && !identical(f, keep_page), getHook(hook)),
+                "replace")
+    }, add = TRUE)
     callbacks <- interactive() && console
     failure <- tryCatch({
       if (is.character(command)) {
@@ -493,7 +527,7 @@ function(input) {
         # A broken pipe may contain a partial frame. Never send a second marker.
         return(invisible(status > 0L))
       }
-      encode(list(error = failure, plot = image,
+      encode(list(error = failure, plot = image, pages = if (length(pages)) I(pages),
                   objects = if (is.character(command) && !identical(current, last_inventory)) current,
                   count = object_count,
                   attached = if (is.character(command) && !identical(attached, last_attached)) attached,
@@ -511,7 +545,8 @@ function(input) {
       if (is.character(command))
         problem <- paste(problem, "Code may have changed objects. Inspect before rerunning.")
       # Never serialize the offending values again. Keep creation checks fail-closed.
-      body <- encode(list(error = problem, count = object_count, objects = if (is.character(command)) list()))
+      body <- encode(list(error = problem, count = object_count, objects = if (is.character(command)) list(),
+                          pages = if (length(pages)) I(pages)))
       rendered <- NULL
     } else if (is.character(command)) {
       last_inventory <<- current
@@ -526,7 +561,8 @@ function(input) {
       if (status != 0L) return(invisible(status > 0L))
       # Resend the Environment next time because this reply cannot carry it.
       if (is.character(command)) last_inventory <<- NULL
-      body <- encode(list(error = "R ran, but the plot could not be encoded.", count = object_count))
+      body <- encode(list(error = "R ran, but the plot could not be encoded.", count = object_count,
+                          pages = if (length(pages)) I(pages)))
     }
     send(body)
   }

@@ -1405,17 +1405,24 @@ impl Ui {
         img.set_hidden(total == 0);
         disabled("prev", page <= 1);
         disabled("next", page >= total);
+        // R keeps every page of a run. An earlier page gets its image when it is shown.
         for button in ["zoom", "export", "clear-plot"] {
-            disabled(button, png.is_none());
+            disabled(button, total == 0);
         }
-        el("plot-status").set_inner_text("");
-        if let Some(png) = png {
-            el("page").set_inner_text(&format!("{page} / {total}"));
-            img.set_attribute("src", &png).unwrap();
+        el("plot-status").set_inner_text(if png.is_none() && total != 0 {
+            "Drawing plot…"
         } else {
-            img.remove_attribute("src").unwrap();
+            ""
+        });
+        match png {
+            Some(png) => img.set_attribute("src", &png).unwrap(),
+            None => img.remove_attribute("src").unwrap(),
+        }
+        if total == 0 {
             el("page").set_inner_text("");
             close_export();
+        } else {
+            el("page").set_inner_text(&format!("{page} / {total}"));
         }
     }
 }

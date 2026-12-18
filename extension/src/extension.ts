@@ -806,7 +806,7 @@ export function activate(context: vscode.ExtensionContext) {
           };
         }
         if (input.surface === 'plot') {
-          const {page, total, code} = ui.plotForSharing(input.move);
+          const {page, total, code} = ui.plotTarget(input.move);
           const message = new vscode.MarkdownString().appendText(
             label + '\nShare the full PNG' + (input.includeCode ? ' and the complete Console command below.' : ' only.')
           );

@@ -289,12 +289,12 @@ exports.run = async () => {
     ui.update({count: 0, plot: 'p' + title, render: {width: 1, height: 1}}, Buffer.from(title), entry);
   }
   const latest = ui.plotId;
-  const before = ui.inspectPlot('previous', true);
+  const before = await ui.inspectPlot('previous', true);
   assert.ok(before.content[1] instanceof vscode.LanguageModelDataPart);
   assert.equal(Buffer.from(before.content[1].data).toString(), 'Før');
   assert.equal(JSON.parse(before.content[0].value).command, 'plot(1, main="Før")');
-  assert.throws(() => ui.inspectPlot('previous', false), /No such plot/);
-  const after = ui.inspectPlot('next', false);
+  await assert.rejects(ui.inspectPlot('previous', false), /No such plot/);
+  const after = await ui.inspectPlot('next', false);
   assert.equal(JSON.parse(after.content[0].value).command, undefined);
   assert.notEqual(latest, ui.plotId, 'leaving and returning expires prior approval');
   const selected = ui.plotId;
@@ -302,17 +302,50 @@ exports.run = async () => {
   assert.notEqual(selected, ui.plotId, 'an intervening command expires plot approval');
   try {
     await settings.update('sharedSurfaces', ['plot'], vscode.ConfigurationTarget.Global);
-    assert.throws(() => ui.inspectPlot('previous', true), /no longer shared/);
+    await assert.rejects(ui.inspectPlot('previous', true), /no longer shared/);
     assert.equal(ui.plotTarget().page, 2);
     const png = new Uint8Array(1024 * 1024 + 1);
     ui.update({count: 0, plot: 'large', render: {width: 1, height: 1}}, png, command);
     const largePlot = ui.plotId;
-    const image = ui.inspectPlot(undefined, false).content[1].data;
+    const image = (await ui.inspectPlot(undefined, false)).content[1].data;
     assert.ok(
       image.buffer === png.buffer && image.byteOffset === png.byteOffset && image.byteLength === png.byteLength,
       'Native image part must reuse the whole approved PNG allocation'
     );
     assert.equal(ui.plotId, largePlot);
+    // An earlier page of a run has no image until it is drawn. Sharing draws it first.
+    const renders = [];
+    let draw = Promise.withResolvers();
+    const pages = new Workbench(
+      ui.root,
+      () => true,
+      undefined,
+      command => {
+        renders.push(command.render);
+        return draw.promise;
+      }
+    );
+    pages.update({count: 0, pages: ['p1'], plot: 'p2', render: {width: 7, height: 5}}, Buffer.from('p2'), command);
+    await assert.rejects(pages.inspectPlot('previous', false), /Open Plots to draw this page/);
+    assert.equal(pages.plotTarget().page, 2, 'a refused share keeps the selection');
+    const pagePanel = vscode.window.createWebviewPanel('r4vs.data', 'Plots: test', vscode.ViewColumn.Beside);
+    try {
+      pages.panels.set(pagePanel, await vscode.workspace.openTextDocument({content: 'plot(1)'}));
+      const shared = pages.inspectPlot('previous', false);
+      draw.resolve({count: 0, image: Buffer.from('p1'), render: {width: 7, height: 5}});
+      const drawn = await shared;
+      assert.equal(Buffer.from(drawn.content[1].data).toString(), 'p1');
+      assert.deepEqual(renders, [{plot: 'p1', width: 7, height: 5, scale: 1, pane: false}]);
+      assert.equal(JSON.parse(drawn.content[0].value).page, 1, 'the shared page is now selected');
+      draw = Promise.withResolvers();
+      pages.update({count: 0, pages: ['p3'], plot: 'p4', render: {width: 7, height: 5}}, Buffer.from('p4'), command);
+      const stale = pages.inspectPlot('previous', false);
+      pages.update({count: 0, plot: 'p5', render: {width: 7, height: 5}}, Buffer.from('p5'), command);
+      draw.resolve({count: 0, image: Buffer.from('p3'), render: {width: 7, height: 5}});
+      await assert.rejects(stale, /plot has changed. Nothing was shared/);
+    } finally {
+      pagePanel.dispose();
+    }
     await settings.update('sharedSurfaces', [], vscode.ConfigurationTarget.Global);
     const current = await status();
     assert.equal(current.session, session);

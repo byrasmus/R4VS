@@ -277,6 +277,34 @@ test.suite('R sessions', {concurrency}, () => {
     assert.equal((await r.read()).output, '1 0', 'no open devices or files remain');
   });
 
+  test('every page of a run stays in Plots and earlier pages draw on demand', {timeout: 60000}, async t => {
+    const r = await start(t);
+    const run = async code => {
+      r.send(code);
+      return (await r.read()).result;
+    };
+    const size = png => [png.readUInt32BE(16), png.readUInt32BE(20)];
+    let result = await run('setHook("before.plot.new", function() NULL); for (i in 1:3) plot(i, main = i)');
+    assert.deepEqual([result.pages, result.plot], [['p1', 'p2'], 'p3']);
+    r.send({render: {plot: 'p1', width: 300, height: 200, scale: 1, pane: false}});
+    assert.deepEqual(size(Buffer.from((await r.read()).image)), [300, 200], 'an earlier page draws later');
+    result = await run('par(mfrow = c(1, 2)); plot(1); plot(2)');
+    assert.deepEqual([result.pages, result.plot], [undefined, 'p4'], 'figures on one page are one plot');
+    result = await run('grid::grid.newpage(); grid::grid.rect(); grid::grid.newpage(); grid::grid.circle()');
+    assert.deepEqual([result.pages, result.plot], [['p5'], 'p6']);
+    result = await run('plot(1); plot(2); stop("late")');
+    assert.match(result.error, /late/);
+    assert.deepEqual([result.pages, result.plot], [['p7'], null], 'finished pages survive a later error');
+    result = await run('pdf(NULL); plot(1); plot(2); invisible(dev.off())');
+    assert.deepEqual([result.pages, result.plot], [undefined, null], "the user's own device gets no Plots entry");
+    result = await run('for (i in 1:500) plot(i)');
+    assert.equal(result.pages.length, 499, 'no page limit');
+    assert.deepEqual([result.pages.at(-1), result.plot], ['p506', 'p507']);
+    r.send('cat(length(getHook("before.plot.new")), length(getHook("before.grid.newpage")))');
+    // This run adds one hook of each kind. Earlier runs left none and the user's hook stays.
+    assert.equal((await r.read()).output, '2 1');
+  });
+
   test('a failed ggplot leaves the original data and Console usable', {timeout: 30000}, async t => {
     const r = await start(t);
     r.send(

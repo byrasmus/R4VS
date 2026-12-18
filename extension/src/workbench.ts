@@ -120,6 +120,8 @@ export type Result = {
   count: number;
   attached?: string[];
   plot?: string;
+  // Earlier pages of the same run, recorded in R without an image.
+  pages?: string[];
   error?: string;
   packages?: object[];
   reference?: object;
@@ -133,10 +135,12 @@ export type Result = {
 export type PlotSize = {width: number; height: number; scale: number};
 export const plotFormats = {png: 'PNG', jpeg: 'JPEG', tiff: 'TIFF', svg: 'SVG', pdf: 'PDF'} as const;
 export type PlotFormat = keyof typeof plotFormats;
-type Plot = {id: string; png: Uint8Array; size: PlotSize; command: Command; shared: boolean};
+// A page without png has not been drawn yet. It is drawn when it is selected or shared.
+type Plot = {id: string; png?: Uint8Array; size?: PlotSize; command: Command; shared: boolean};
 // Each view shows the selected plot at its own size. Pane images stay with their plot for navigation.
 type PlotView = 'pane' | 'zoom' | 'preview';
-const sameSize = (a: PlotSize, b: PlotSize) => a.width === b.width && a.height === b.height && a.scale === b.scale;
+const sameSize = (a: PlotSize | undefined, b: PlotSize) =>
+  a?.width === b.width && a.height === b.height && a.scale === b.scale;
 export function checkPlotSize(size: PlotSize) {
   if (
     ![size.width, size.height].every(n => Number.isInteger(n) && n >= 1 && n <= 100000) ||
@@ -551,7 +555,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
           for (const [view, size] of this.plotSizes) {
             const plot = this.plots[this.plotIndex];
             if (!plot) return;
-            const shown = view === 'pane' ? {plot, size: plot.size} : this.plotViews.get(view);
+            const shown = view === 'pane' ? plot.png && {plot, size: plot.size} : this.plotViews.get(view);
             if (shown?.plot === plot && sameSize(shown.size, size)) continue;
             const attempt = JSON.stringify([plot.id, view, size]);
             if (attempt === this.failedRender) continue;
@@ -664,20 +668,38 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     return {index, page: index + 1, total: this.plots.length, code: available ? plot.command.text : undefined};
   }
 
-  plotForSharing(move?: 'previous' | 'next') {
-    const target = this.plotTarget(move);
-    const bytes = this.plots[target.index]!.png;
-    return {...target, bytes};
+  // Draw a page that has no image yet at the pane size, or at the last drawn size.
+  private async draw(plot: Plot) {
+    const size = this.plotSizes.get('pane') ?? this.plots.findLast(p => p.size)?.size;
+    const doc = [...this.panels.values()].find(this.belongs);
+    if (!size || !doc) throw new Error('Open Plots to draw this page.');
+    const {image, render, error} = await this.run(
+      {render: {plot: plot.id, ...size, pane: false}},
+      doc,
+      this.state.session
+    );
+    if (error || !image || render?.width !== size.width || render.height !== size.height)
+      throw new Error(error ?? 'R returned no plot image.');
+    plot.png ??= image;
+    plot.size ??= size;
+    if (plot === this.plots[this.plotIndex]) this.broadcast(this.plotMessage());
+    return plot.png;
   }
 
-  inspectPlot(move: 'previous' | 'next' | undefined, includeCode: boolean) {
-    const {index, page, total, code, bytes} = this.plotForSharing(move);
+  async inspectPlot(move: 'previous' | 'next' | undefined, includeCode: boolean) {
+    const {index, page, total, code} = this.plotTarget(move);
     if (includeCode && !code)
       throw new Error('Drawing command unavailable or no longer shared. Request only the image.');
-    const image = vscode.LanguageModelDataPart.image(bytes, 'image/png');
-    this.plots[index]!.shared = true;
+    const plot = this.plots[index]!;
+    const selected = this.plots[this.plotIndex];
+    // Draw before selecting, so the pane reuses this image instead of drawing it again.
+    const bytes = plot.png ?? (await this.draw(plot));
+    if (this.plots[this.plotIndex] !== selected || this.plots[index] !== plot)
+      throw new Error('The plot has changed. Nothing was shared.');
+    plot.shared = true;
     if (move) this.selectPlot(index);
     else this.broadcast({type: 'shared', id: this.selectionRevision});
+    const image = vscode.LanguageModelDataPart.image(bytes, 'image/png');
     return new vscode.LanguageModelToolResult([
       new vscode.LanguageModelTextPart(
         JSON.stringify({
@@ -1435,14 +1457,15 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   }
 
   update(
-    {objects, count, attached, plot, help, table, render}: Result,
+    {objects, count, attached, plot, pages, help, table, render}: Result,
     image: Uint8Array | undefined,
     command: Command,
     source?: vscode.TextDocument
   ) {
     if (objects) this.objects = objects;
     if (attached) this.attached = attached;
-    if (plot && image && render) {
+    for (const id of pages ?? []) this.plots.push({id, command, shared: false});
+    if (plot && image && render)
       this.plots.push({
         id: plot,
         png: image,
@@ -1450,8 +1473,9 @@ export class Workbench implements vscode.CustomTextEditorProvider {
         command,
         shared: false
       });
-      this.selectPlot(this.plots.length - 1);
-    } else this.renderPlots();
+    // The last page of the run is selected. An earlier page is drawn only when shown.
+    if (pages?.length || (plot && image && render)) this.selectPlot(this.plots.length - 1);
+    else this.renderPlots();
     this.count = count;
     if (objects || attached) this.broadcast({type: 'snapshot', snapshot: this.snapshot, objects, count, attached});
     if (help) this.broadcast({type: 'help', ...help});

@@ -158,6 +158,9 @@ struct Snapshot<'a> {
     attached: Option<Vec<EncodedText<'a>>>,
     error: Option<EncodedText<'a>>,
     plot: Option<EncodedText<'a>>,
+    // Earlier pages of the same run. R records them, but only `plot` has an image.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pages: Option<Vec<EncodedText<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     packages: Option<&'a RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -807,7 +810,7 @@ fn escaped_commands_keep_the_original_request_allocation() {
 #[test]
 fn display_payloads_borrow_the_frame_even_with_json_escapes() {
     let frame = br#"{"count":1,"objects":[{"name":"x","kind":"character","sample":"a\nb"}],
-        "attached":["stats"],"error":"bad\n\u00e6","detail":{"fields":[]},"plot":"png\nbytes","packages":[],
+        "attached":["stats"],"error":"bad\n\u00e6","detail":{"fields":[]},"plot":"png\nbytes","pages":["p1"],"packages":[],
         "help":{"html":"\u00e6"},"table":{"open":true,"automatic":true,"title":"df",
         "total":1,"rows":1,"cols":1,"row":0,"col":0,"names":["1"],"columns":[{"cells":["\t"]}]}}"#;
     let result: Snapshot = serde_json::from_slice(frame).unwrap();
@@ -818,6 +821,7 @@ fn display_payloads_borrow_the_frame_even_with_json_escapes() {
         result.error.unwrap().0,
         result.detail.unwrap(),
         result.plot.unwrap().0,
+        result.pages.unwrap()[0].0,
         result.packages.unwrap(),
         result.help.unwrap(),
         table,
@@ -825,6 +829,7 @@ fn display_payloads_borrow_the_frame_even_with_json_escapes() {
         assert!(frame.as_ptr_range().contains(&field.get().as_ptr()));
     }
     assert!(serde_json::from_str::<Snapshot>(r#"{"count":0,"plot":{}}"#).is_err());
+    assert!(serde_json::from_str::<Snapshot>(r#"{"count":0,"pages":[1]}"#).is_err());
 }
 
 #[test]

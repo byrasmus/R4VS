@@ -233,6 +233,29 @@ test('Plot shortcuts use enabled toolbar actions and the selected plot identity'
   expect(await page.evaluate(() => window.plot)).toEqual({type: 'plot', action: 'zoom', id: 42, session: 'fixture'});
 });
 
+test('An undrawn page of a run keeps its position and actions until R draws it', async ({page}) => {
+  const notify = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
+  const status = page.locator('#plot-status');
+  const image = page.locator('#image');
+  await notify({type: 'plot', id: 50, page: 1, total: 3, shared: false});
+  await expect(status).toHaveText('Drawing plot…');
+  await expect(page.locator('#page')).toHaveText('1 / 3');
+  await expect(image).not.toHaveAttribute('src');
+  await expect(page.locator('#empty')).toBeHidden();
+  await expect(page.locator('#prev')).toBeDisabled();
+  for (const button of ['#next', '#zoom', '#export', '#clear-plot']) await expect(page.locator(button)).toBeEnabled();
+  await page.locator('#zoom').click();
+  expect(await page.evaluate(() => window.plot)).toEqual({type: 'plot', action: 'zoom', id: 50, session: 'fixture'});
+  await notify({type: 'plot', id: 51, page: 1, total: 3, shared: false, png: new Uint8Array([0])});
+  await expect(status).toHaveText('');
+  await expect(image).toHaveAttribute('src', /./);
+  await notify({type: 'plot', page: 0, total: 0, shared: false});
+  await expect(status).toHaveText('');
+  await expect(page.locator('#page')).toHaveText('');
+  await expect(page.locator('#zoom')).toBeDisabled();
+  await expect(page.locator('#empty')).toBeVisible();
+});
+
 test('Plots reports its device-pixel size and exports at an exact size like RStudio', async ({page}) => {
   const notify = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
   const size = view => () => page.evaluate(view => window.plotSize?.[view], view);

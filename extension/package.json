@@ -131,7 +131,8 @@
               "console",
               "history",
               "plot",
-              "shiny"
+              "shiny",
+              "build"
             ]
           },
           "uniqueItems": true,
@@ -142,7 +143,8 @@
             "console",
             "history",
             "plot",
-            "shiny"
+            "shiny",
+            "build"
           ],
           "description": "Content available to approved R4VS inspections. Separately approved R execution can access other data."
         }
@@ -161,6 +163,26 @@
       }
     ],
     "languageModelTools": [
+      {
+        "name": "r4vs_build",
+        "displayName": "Build R package",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "rBuild",
+        "icon": "$(tools)",
+        "userDescription": "Run Test, Check or Document for the package in a separate R process, or read the latest build log.",
+        "modelDescription": "For 'kør mine tests', 'check my package', 'document' or a failing build. Use r4vs_session_status first and copy session and build.revision. Action test, check or document runs devtools in a separate R process after approval and returns phase and exit status. Then read the complete log with action log and the returned revision before claiming a result. Ask the user to save open files if refused. For Load All use r4vs_execute with build.loadAll exactly. Never start a second build.",
+        "when": "config.r4vs.agentTools && r4vs.active",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "session": {"type": "string"},
+            "revision": {"type": "integer", "description": "build.revision from r4vs_session_status, or the revision returned by a build."},
+            "action": {"type": "string", "enum": ["test", "check", "document", "log"]}
+          },
+          "required": ["session", "revision", "action"],
+          "additionalProperties": false
+        }
+      },
       {
         "name": "r4vs_shiny",
         "displayName": "Run or stop Shiny",
@@ -187,8 +209,8 @@
         "canBeReferencedInPrompt": true,
         "toolReferenceName": "rSession",
         "icon": "$(pulse)",
-        "userDescription": "Find the active R session, Source selection, selected plot, Shiny state and open Data Viewer without sending their contents.",
-        "modelDescription": "First step for questions about what is on screen in R4VS, including 'my selection', 'min markering', 'my plot', 'mit plot', 'jeg kan ikke lide overskriften', axes, tables, my environment, mit miljø or an R variable. Get the live session, revision, Source selection identifier, selected plot, viewer and available surfaces. If busy, stop. When waitingFor is console, let the user finish or cancel their expression in its original tab. Otherwise use r4vs_inspect on an idle session. Never ask the user for IDs, screenshots or pasted logs. Only the approved r4vs_shiny tool may start an isolated app. Use its action and shiny.revision from status.",
+        "userDescription": "Find the active R session, Source selection, selected plot, Shiny state, package build and open Data Viewer without sending their contents.",
+        "modelDescription": "First step for questions about what is on screen in R4VS, including 'my selection', 'min markering', 'my plot', 'mit plot', 'jeg kan ikke lide overskriften', axes, tables, my environment, mit miljø or an R variable. Get the live session, revision, Source selection identifier, selected plot, viewer and available surfaces. If busy, stop. When waitingFor is console, let the user finish or cancel their expression in its original tab. Otherwise use r4vs_inspect on an idle session. Never ask the user for IDs, screenshots or pasted logs. Only the approved r4vs_shiny tool may start an isolated app. Use its action and shiny.revision from status. For package tests, checks and documentation use build with r4vs_build. Build state stays current while R is busy.",
         "when": "config.r4vs.agentTools && r4vs.active",
         "inputSchema": {
           "type": "object",

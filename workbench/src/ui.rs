@@ -42,6 +42,10 @@ enum Action<'a> {
         session: &'a str,
         id: u32,
     },
+    Build {
+        action: &'a str,
+        session: &'a str,
+    },
     Selection {
         version: u32,
         start: u32,
@@ -297,6 +301,12 @@ enum Message {
     Shiny {
         id: Option<u32>,
     },
+    Build(build::State),
+    #[serde(rename = "buildOutput")]
+    BuildOutput {
+        revision: u32,
+        text: String,
+    },
     Preferences {
         keys: bool,
         sharing: bool,
@@ -429,6 +439,8 @@ struct Ui {
     selection: Option<(u32, u32, u32)>,
     pending: bool,
     save: Option<Action<'static>>,
+    // A build waits like Save, so it never runs files older than Source shows.
+    build: Option<(&'static str, String)>,
     keys: bool,
     shortcuts: Option<Keymap>,
     native_pipe: bool,
@@ -614,6 +626,7 @@ fn set_input(value: &str) {
 }
 
 mod assistance;
+mod build;
 mod report;
 mod viewer;
 use viewer::{column_tools, mode, step, viewer_events};
@@ -657,8 +670,17 @@ impl Ui {
                 disabled("preview-data", true);
                 disabled("preview-mode", true);
             }
-        } else if let Some(action) = self.save.take() {
-            send(action);
+        } else {
+            if let Some(action) = self.save.take() {
+                send(action);
+            }
+            // The session of the click, so a later session refuses it.
+            if let Some((action, session)) = self.build.take() {
+                send(Action::Build {
+                    action,
+                    session: &session,
+                });
+            }
         }
     }
 
@@ -1534,6 +1556,8 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             ui.load_table();
         }
         Message::Shiny { id } => ui.shiny = id,
+        Message::Build(state) => build::update(state),
+        Message::BuildOutput { revision, text } => build::append(revision, &text),
         Message::Shortcuts { bindings } => match Keymap::resolve(&bindings, mac_client()) {
             Ok(map) => ui.shortcuts = Some(map),
             Err(error) => send(Action::Shortcuts { error }),
@@ -1572,6 +1596,9 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             };
             if ui.pending && text != ui.source.text {
                 el("conflict").set_hidden(false);
+                if ui.build.take().is_some() {
+                    el("build-status").set_inner_text("Resolve the Source conflict first.");
+                }
                 ui.hints.dismiss();
                 return;
             }
@@ -1665,6 +1692,10 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             }
             el("prompt-mark").set_inner_text(if continuation.is_some() { "+" } else { ">" });
             el("cancel-input").set_hidden(continuation.is_none());
+            // A build still waiting for Source belongs to the session it was started in.
+            if ui.session != session {
+                ui.build = None;
+            }
             ui.session = session;
             if ui.ready {
                 ui.refresh_card();
@@ -2548,6 +2579,7 @@ pub fn mount() {
     });
     assistance::mount();
     report::mount();
+    build::mount();
     listen(&el("input"), "input", |_: web_sys::Event| {
         let session = el("session");
         session.set_scroll_top(session.scroll_height());

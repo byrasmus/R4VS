@@ -67,7 +67,8 @@ test.beforeEach(async ({page}) => {
             'shortcuts',
             'plot',
             'help',
-            'reference'
+            'reference',
+            'build'
           ].includes(message.type)
         ) {
           window[message.type] = message;
@@ -884,3 +885,102 @@ for (const pane of ['inspect', 'output']) {
     await expect(page.locator('#' + pane)).toHaveScreenshot(pane + '.png');
   });
 }
+
+test('Build runs, streams, stops and reports like RStudio without leaving the pane', async ({page}) => {
+  const post = message => page.evaluate(m => window.postMessage(m, location.origin), message);
+  await page.locator('#tab-build').click();
+  await expect(page.locator('#build-empty')).toBeVisible();
+  await expect(page.locator('#build-test')).toBeDisabled();
+  const loadAll = 'devtools::load_all("C:/pakker/æøå 🌊/addr")';
+  await post({type: 'build', revision: 3, package: 'addr', loadAll, phase: 'idle', log: ''});
+  await expect(page.locator('#build-empty')).toBeHidden();
+  await expect(page.locator('#build-status')).toHaveText('Package addr');
+  await page.locator('#build-test').click();
+  await expect
+    .poll(() => page.evaluate(() => window.build))
+    .toEqual({type: 'build', action: 'test', session: 'fixture'});
+  await post({
+    type: 'build',
+    revision: 4,
+    package: 'addr',
+    loadAll,
+    phase: 'running',
+    action: 'test',
+    origin: 'agent',
+    log: ''
+  });
+  await expect(page.locator('#build-status')).toHaveText('Copilot · Test running…');
+  await expect(page.locator('#build-stop')).toBeVisible();
+  for (const id of ['#build-test', '#build-check', '#build-document']) await expect(page.locator(id)).toBeDisabled();
+  // A late chunk from an earlier build never reaches the new log.
+  await post({type: 'buildOutput', revision: 3, text: 'stale\n'});
+  await post({type: 'buildOutput', revision: 4, text: '==> devtools::test(stop_on_failure = TRUE)\n\næøå '});
+  await post({type: 'buildOutput', revision: 4, text: '🌊 [ FAIL 1 | PASS 2 ]\n'});
+  await expect(page.locator('#build-log')).toHaveText(
+    '==> devtools::test(stop_on_failure = TRUE)\n\næøå 🌊 [ FAIL 1 | PASS 2 ]\n'
+  );
+  await page.locator('#build-stop').click();
+  await expect.poll(() => page.evaluate(() => window.build.action)).toBe('stop');
+  await post({
+    type: 'build',
+    revision: 5,
+    package: 'addr',
+    loadAll,
+    phase: 'failed',
+    action: 'test',
+    origin: 'agent',
+    exitCode: 1,
+    durationMs: 2400
+  });
+  await expect(page.locator('#build-status')).toHaveText('Copilot · Test failed (exit 1) · 2.4 s');
+  await expect(page.locator('#build-stop')).toBeHidden();
+  await expect(page.locator('#build-log')).toContainText('FAIL 1');
+  // Output that arrives after the build ended still joins its log.
+  await post({type: 'buildOutput', revision: 5, text: 'Could not remove C:/tmp/r4vs-x\n'});
+  await expect(page.locator('#build-log')).toContainText('FAIL 1 | PASS 2 ]\nCould not remove C:/tmp/r4vs-x');
+  await expect(page.locator('#build-test')).toBeEnabled();
+  // Load All runs the exact call in the R Console, so it enters History.
+  await page.locator('#build-load').click();
+  await expect.poll(() => page.evaluate(() => window.execute?.code)).toBe(loadAll);
+  await expect(page.locator('#tab-build')).toHaveAttribute('aria-selected', 'true');
+});
+
+test('Build waits for unacknowledged Source edits like Save, so it builds what Source shows', async ({page}) => {
+  const post = message => page.evaluate(m => window.postMessage(m, location.origin), message);
+  await page.evaluate(() => {
+    window.holdEdit = true;
+  });
+  await page.locator('#script').fill('x');
+  await page.locator('#script').press('y');
+  await page.locator('#tab-build').click();
+  await post({
+    type: 'build',
+    revision: 1,
+    package: 'addr',
+    loadAll: 'devtools::load_all("/p")',
+    phase: 'idle',
+    log: ''
+  });
+  await page.locator('#build-test').click();
+  await expect(page.locator('#build-status')).toHaveText('Waiting for Source…');
+  expect(await page.evaluate(() => window.build.type)).toBeUndefined();
+  // The first acknowledgement releases the second edit, the next one the build.
+  const ack = () =>
+    page.evaluate(() =>
+      window.dispatchEvent(new MessageEvent('message', {data: {type: 'ack', version: window.edit.version + 1}}))
+    );
+  await ack();
+  expect(await page.evaluate(() => window.build.type)).toBeUndefined();
+  await ack();
+  await expect
+    .poll(() => page.evaluate(() => window.build))
+    .toEqual({type: 'build', action: 'test', session: 'fixture'});
+  // A Source conflict cannot be built until the user resolves it.
+  await page.evaluate(() => {
+    window.build = undefined;
+    document.getElementById('conflict').hidden = false;
+  });
+  await page.locator('#build-check').click();
+  await expect(page.locator('#build-status')).toHaveText('Resolve the Source conflict first.');
+  expect(await page.evaluate(() => window.build)).toBeUndefined();
+});

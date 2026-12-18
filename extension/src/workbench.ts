@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import type {Reply} from './reply';
 import {EmbeddedTerminal} from './terminal';
+import {type Build, buildActions} from './build';
 import {DocumentPreview} from './preview';
 import {randomBytes} from 'node:crypto';
 import * as path from 'node:path';
@@ -874,8 +875,13 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       sender?: vscode.WebviewPanel
     ) => Promise<Result & {image?: Uint8Array}>,
     private readonly stopApp: () => Promise<void>,
-    private readonly control: (command: ConsoleResponse) => Promise<void>
+    private readonly control: (command: ConsoleResponse) => Promise<void>,
+    private readonly build: Build
   ) {}
+
+  buildChanged(message: object) {
+    this.broadcast(message);
+  }
 
   shinyChanged(id?: number) {
     this.shinyId = id;
@@ -1010,6 +1016,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       });
       if (this.expansion) send({type: 'detail', ...this.expansion});
       if (this.plotId) send(this.plotMessage());
+      send(this.build.message());
     };
     let detached = false;
     const folders = vscode.workspace.onDidChangeWorkspaceFolders(() => {
@@ -1083,6 +1090,14 @@ export class Workbench implements vscode.CustomTextEditorProvider {
           case 'start':
             await this.start(doc);
             break;
+          case 'build': {
+            const {action, session} = message;
+            if (!this.connected(panel, doc)) return;
+            if (session !== this.state.session) throw new Error('The R session changed. Start the build again.');
+            if (action === 'stop') await this.build.stop();
+            else if (Object.hasOwn(buildActions, action)) await this.build.run(action, 'user');
+            break;
+          }
           case 'stopshiny':
             if (
               panel.active &&
@@ -1332,6 +1347,8 @@ export class Workbench implements vscode.CustomTextEditorProvider {
         }
         if (message?.type === 'edit' && !viewer) sync();
         const text = error instanceof Error ? error.message : String(error);
+        // A refused build restores the status line that showed the request.
+        if (message?.type === 'build') send({type: 'build', ...this.build.status()});
         if (message?.type === 'packages') send({type: 'packages', session: message.session, error: text});
         else
           send(

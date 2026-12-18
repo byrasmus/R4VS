@@ -25,7 +25,7 @@ exports.run = async () => {
     .sort();
   assert.deepEqual(
     names,
-    ['r4vs_execute', 'r4vs_export_plot', 'r4vs_inspect', 'r4vs_session_status', 'r4vs_shiny'],
+    ['r4vs_build', 'r4vs_execute', 'r4vs_export_plot', 'r4vs_inspect', 'r4vs_session_status', 'r4vs_shiny'],
     'Check test profile, R and jsonlite'
   );
   const status = async () => {
@@ -61,6 +61,13 @@ exports.run = async () => {
   await assert.rejects(inspect({surface: 'console'}), /stale R revision/);
   await assert.rejects(inspect({surface: 'plot', plot: 1}), /changed plot/);
   await assert.rejects(inspect({surface: 'data', view: 1}), /stale Data Viewer/);
+  // The fixture folder is not a package, so Build offers nothing and refuses a stale target.
+  const {build} = await status();
+  assert.equal(build.package, undefined);
+  const runBuild = (action, revision) =>
+    vscode.lm.invokeTool('r4vs_build', {input: {session, action, revision}, toolInvocationToken: undefined});
+  await assert.rejects(runBuild('test', build.revision), /Refresh session status/);
+  await assert.rejects(runBuild('log', build.revision + 1), /Refresh session status/);
   await assert.rejects(inspect({surface: 'source', source: 1, revision}), /changed Source selection/);
   await assert.rejects(inspect({surface: 'source', feedback: 99999, fixDelimiter: true, revision}), /feedback changed/);
   const report = vscode.Uri.file(path.join(path.dirname(fixture), 'report.qmd'));

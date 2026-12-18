@@ -1134,6 +1134,19 @@ textarea {
 #log .error {
   padding: 0 0 3px 16px;
 }
+#build-log {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 4px 10px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#build-status {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 #commands button {
   width: 100%;
   height: auto;

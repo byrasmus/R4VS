@@ -573,7 +573,7 @@ switchToChunkStan
 switchToTab Ctrl+Shift+. ?
 synctexSearch
 terminateR
-testPackage ? ?
+testPackage Ctrl+Shift+T Meta+Shift+T
 testShinytestFile
 testTestthatFile
 toggleDetectMissingPackages

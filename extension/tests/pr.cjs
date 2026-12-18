@@ -70,7 +70,8 @@ async function check() {
         !file.startsWith('runtime/tests/') &&
         file !== 'runtime/view.c' &&
         file !== 'extension/tests/session.test.cjs' &&
-        file !== 'extension/tests/shiny.test.cjs'
+        file !== 'extension/tests/shiny.test.cjs' &&
+        file !== 'extension/tests/build.test.cjs'
     );
     cargo('fmt', '--all', '--check');
     biome();

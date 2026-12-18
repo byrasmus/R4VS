@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import {Shiny} from './shiny';
+import {Build, buildActions} from './build';
 import {readReplies, protocolVersion, Reply} from './reply';
 import {spawn} from 'node:child_process';
 import {existsSync, realpathSync} from 'node:fs';
@@ -108,6 +109,7 @@ export function activate(context: vscode.ExtensionContext) {
     id => ui.shinyChanged(id)
   );
   let selectedR: string | undefined;
+  const build = new Build(binary, message => ui.buildChanged(message));
   const probe = context.asAbsolutePath('out/' + (process.platform === 'win32' ? 'embedded.exe' : 'embedded'));
   function runApp(verify: () => void, token?: vscode.CancellationToken) {
     if (selectedR && path.relative(probe, selectedR) === '')
@@ -144,7 +146,8 @@ export function activate(context: vscode.ExtensionContext) {
       if (pending.get(command.execution)?.target?.owner !== command.owner) throw new Error('R execution has ended.');
       const reply = await dispatch(command, 'user', 'respond');
       if (!reply.accepted) throw new Error(reply.rejected ?? 'R input was refused.');
-    }
+    },
+    build
   );
   context.subscriptions.push(
     ui.diagnostics,
@@ -162,6 +165,7 @@ export function activate(context: vscode.ExtensionContext) {
 
   async function stop() {
     const stopped = shiny.stop();
+    const built = build.select(undefined);
     runtime?.stdin?.end();
     runtime = undefined;
     session = '';
@@ -169,7 +173,7 @@ export function activate(context: vscode.ExtensionContext) {
     pending.clear();
     ui.reset();
     void vscode.commands.executeCommand('setContext', 'r4vs.active', false);
-    await Promise.all([closed, stopped]);
+    await Promise.all([closed, stopped, built]);
   }
 
   async function start(file?: vscode.Uri) {
@@ -229,6 +233,9 @@ export function activate(context: vscode.ExtensionContext) {
         label = `${reply.ready.version.split(' (')[0]?.replace('R version', 'R')}  ·  PID ${reply.ready.pid}`;
         ui.status('ready', label, session);
         startup.resolve();
+        // Build follows the session's project and R. The callback trial binary cannot build.
+        const root = project ? vscode.Uri.parse(project) : looseFolder ? vscode.Uri.file(looseFolder) : undefined;
+        void build.select(trial ? undefined : root, selectedR);
         void vscode.commands.executeCommand('setContext', 'r4vs.active', true);
         return;
       }
@@ -503,6 +510,7 @@ export function activate(context: vscode.ExtensionContext) {
     shiny.invalidate();
   }
   type ShinyAction = {session: string; revision: number; action: 'start' | 'stop'};
+  type BuildRequest = {session: string; revision: number; action: string};
   type PlotExport = {session: string; plot: number; format: PlotFormat; width: number; height: number; path: string};
   // Resolve the export inside the open project. The plot must still be the one the user sees.
   function checkPlotExport(input: PlotExport) {
@@ -586,14 +594,19 @@ export function activate(context: vscode.ExtensionContext) {
       await stop();
     }),
     vscode.lm.registerTool('r4vs_session_status', {
-      invoke: () => {
+      invoke: async () => {
         const session = toolSession();
-        if (ui.waitingFor) return toolResult({session, busy: true, waitingFor: ui.waitingFor});
+        // A build runs in its own R process, so its state is current even while R is busy.
+        const packageBuild = settings().get<string[]>('sharedSurfaces')?.includes('build')
+          ? await build.refresh()
+          : undefined;
+        if (ui.waitingFor) return toolResult({session, busy: true, waitingFor: ui.waitingFor, build: packageBuild});
         if (busy())
           return toolResult({
             session,
             busy: true,
-            operations: [...pending.values()].map(({operation, origin}) => ({operation, origin}))
+            operations: [...pending.values()].map(({operation, origin}) => ({operation, origin})),
+            build: packageBuild
           });
         const selected = ui.plotId ? ui.plotTarget() : undefined;
         const sharedSurfaces = settings().get<string[]>('sharedSurfaces');
@@ -604,6 +617,7 @@ export function activate(context: vscode.ExtensionContext) {
           view: ui.viewId,
           plot: ui.plotId,
           shiny: sharedSurfaces?.includes('shiny') ? shiny.status() : undefined,
+          build: packageBuild,
           source: sharedSurfaces?.includes('source') ? ui.sourceId : undefined,
           feedback: sharedSurfaces?.includes('source') ? ui.feedbackStatus : undefined,
           preview: sharedSurfaces?.includes('source') ? ui.report?.status : undefined,
@@ -640,6 +654,53 @@ export function activate(context: vscode.ExtensionContext) {
         if (approval !== approvalRevision || session !== input.session || token.isCancellationRequested)
           throw new Error('Shiny result withheld. Refresh status before taking any further action.');
         return toolResult({session, action: input.action, phase: shiny.status()?.phase ?? 'idle'});
+      }
+    }),
+    vscode.lm.registerTool<BuildRequest>('r4vs_build', {
+      async prepareInvocation({input}) {
+        checkSharing('build');
+        if (input.session !== toolSession()) throw new Error('Stale R session. Refresh status.');
+        const status = build.status();
+        if (input.action === 'log') {
+          build.log(input.revision);
+          return {
+            invocationMessage: 'Reading the build log',
+            confirmationMessages: {
+              title: `Share the complete ${status.action ? buildActions[status.action].label : 'build'} log with Copilot?`,
+              message: new vscode.MarkdownString().appendText(
+                `${label} · ${status.package} · ${status.phase}\nShare every line R, make and compilers wrote, including file paths and environment details.`
+              )
+            }
+          };
+        }
+        const action = await build.target(input.action, input.revision);
+        const {label: name, call, effect} = buildActions[action];
+        return {
+          invocationMessage: `Running ${name} for ${status.package}`,
+          confirmationMessages: {
+            title: `Run ${name} for ${status.package} in a separate R process?`,
+            message: new vscode.MarkdownString()
+              .appendText(`${label} · Runs project code with your account permissions. ${effect}\n`)
+              .appendCodeblock(call, 'r')
+          }
+        };
+      },
+      async invoke({input}, token) {
+        checkSharing('build');
+        if (input.session !== toolSession()) throw new Error('Stale R session. Refresh status.');
+        if (input.action === 'log') return toolResult(build.log(input.revision));
+        const action = await build.target(input.action, input.revision);
+        if (token.isCancellationRequested) throw new Error('Cancelled.');
+        const {revision, phase, exitCode, durationMs} = await build.run(action, 'agent', token);
+        return toolResult({
+          revision,
+          action,
+          phase,
+          exitCode,
+          durationMs,
+          verification:
+            'Read the log with action log and this revision. The exit status alone does not show which checks ran.'
+        });
       }
     }),
     vscode.lm.registerTool<PlotExport>('r4vs_export_plot', {

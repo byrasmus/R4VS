@@ -105,7 +105,16 @@
       <div class="empty"><svg><use href="#i-database"/></svg><strong>Connections</strong><span>Browse databases and preview tables here. Not available in this build.</span></div>
     </div>
     <div id="build" class="panel" role="tabpanel" aria-labelledby="tab-build" hidden>
-      <div class="empty"><svg><use href="#i-build"/></svg><strong>Build</strong><span>Check, test and install R packages here. Not available in this build.</span></div>
+      <div class="toolbar">
+        <button id="build-test" title="Test Package" disabled><svg><use href="#i-play"/></svg><span>Test</span></button>
+        <button id="build-check" title="Check Package" disabled><svg><use href="#i-build"/></svg><span>Check</span></button>
+        <button id="build-document" title="Document" disabled><span>Document</span></button>
+        <button id="build-load" title="Load All in R Console" disabled><span>Load All</span></button>
+        <button id="build-stop" title="Stop the running build" aria-label="Stop the running build" hidden><svg><use href="#i-close"/></svg><span>Stop</span></button>
+        <span id="build-status" class="subtle" role="status"></span>
+      </div>
+      <pre id="build-log" tabindex="0" aria-label="Build output" hidden></pre>
+      <div class="empty" id="build-empty"><svg><use href="#i-build"/></svg><strong>Build</strong><span>Open a project whose DESCRIPTION names an R package to test, check and document it here.</span></div>
     </div>
   </section>
   <div id="split-y" class="split" role="separator" aria-label="Console height" tabindex="0"></div>

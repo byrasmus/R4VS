@@ -49,6 +49,10 @@ pub(super) const COMMANDS: &[(&str, Operation)] = {
         ("helpBack", Button("help", "back")),
         ("helpForward", Button("help", "forward")),
         ("refreshPackages", RefreshPackages),
+        ("testPackage", Button("build", "build-test")),
+        ("checkPackage", Button("build", "build-check")),
+        ("roxygenizePackage", Button("build", "build-document")),
+        ("devtoolsLoadAll", Button("build", "build-load")),
     ]
 };
 

@@ -203,6 +203,15 @@ struct Cache {
     outputs: Vec<String>,
 }
 
+/// The fence and info string of a line that opens a fenced code block.
+fn fence(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    let mark = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let info = trimmed.trim_start_matches(mark);
+    let fence = &trimmed[..trimmed.len() - info.len()];
+    (fence.len() >= 3).then_some((fence, info.trim()))
+}
+
 struct Document<'a> {
     text: &'a str,
     regions: Vec<Range<usize>>,
@@ -232,12 +241,7 @@ impl<'a> Document<'a> {
                     }
                     start = None;
                 }
-            } else if trimmed.starts_with("~~~") || trimmed.starts_with("```") {
-                let fence = &trimmed[..trimmed.len()
-                    - trimmed
-                        .trim_start_matches(trimmed.chars().next().unwrap())
-                        .len()];
-                let info = trimmed[fence.len()..].trim();
+            } else if let Some((fence, info)) = fence(line) {
                 start = Some((at, fence, info.starts_with('{') && !info.starts_with("{.")));
             } else if trimmed.contains("`r ") || trimmed.contains("`{") {
                 whole = true;
@@ -339,11 +343,12 @@ impl<'a> Document<'a> {
     fn draft(&self) -> String {
         let mut out = String::new();
         for line in self.text.split_inclusive('\n') {
-            let trimmed = line.trim_start();
-            if let Some(info) = trimmed.strip_prefix("```{") {
+            if let Some((fence, info)) = fence(line)
+                && let Some(info) = info.strip_prefix('{')
+            {
                 let language = info.split([',', ' ', '}']).next().unwrap_or_default();
                 if !language.is_empty() && language.chars().all(|c| c.is_ascii_alphanumeric()) {
-                    out.push_str("```");
+                    out.push_str(fence);
                     out.push_str(language);
                     out.push('\n');
                     continue;
@@ -472,14 +477,28 @@ mod tests {
 
     #[test]
     fn failure_points_at_the_source_line() {
-        let doc = Document::parse("Intro\n\n```{r sample}\nx <- 1\nstop(\"boom\")\n```\n");
-        // In the marked document the chunk body moves down by the four marker lines.
-        let reason = "Error in eval: boom\nMARK\nQuitting from :9-9 [sample]";
-        let error = doc.failure(reason, "MARK").to_string();
-        assert_eq!(
-            error,
-            "Line 5 · Clean R render failed [sample]\nError in eval: boom"
-        );
+        // What knitr reports when the line containing `needle` fails in the marked document.
+        let quitting = |doc: &Document<'_>, needle: &str, chunk: &str| {
+            let marked = doc.marked("MARK");
+            let line = marked.lines().position(|l| l.contains(needle)).unwrap() + 1;
+            format!("Error in eval: boom\nMARK\nQuitting from :{line}-{line} {chunk}")
+        };
+        let text = "Intro\n\n```{r one}\nx <- 1\n```\n\n```{r two}\ny <- 2\nstop(\"boom\")\n```\n";
+        for text in [text.to_owned(), text.replace('\n', "\r\n")] {
+            let doc = Document::parse(&text);
+            assert_eq!(doc.regions.len(), 2);
+            let error = doc.failure(&quitting(&doc, "x <- 1", "[one]"), "MARK");
+            assert_eq!(
+                error.to_string(),
+                "Line 4 · Clean R render failed [one]\nError in eval: boom"
+            );
+            let error = doc.failure(&quitting(&doc, "stop(", "[two]"), "MARK");
+            assert_eq!(
+                error.to_string(),
+                "Line 9 · Clean R render failed [two]\nError in eval: boom"
+            );
+        }
+        let doc = Document::parse(text);
         let error = doc.failure("plain failure", "MARK").to_string();
         assert_eq!(error, "Clean R render failed\nplain failure");
     }
@@ -489,9 +508,8 @@ mod tests {
         let draft = Document::parse(REPORT).draft();
         assert!(draft.contains("```r\nprint(6*7)\n```"));
         assert!(draft.contains("~~~{.python}\nnot run"));
-        assert!(
-            draft.contains("````{r}\n"),
-            "a longer fence keeps its info string"
-        );
+        assert!(draft.contains("````r\n```\ninside\n````"));
+        let tilde = Document::parse("~~~{r, echo=FALSE}\nx\n~~~\n").draft();
+        assert_eq!(tilde, "~~~r\nx\n~~~\n");
     }
 }

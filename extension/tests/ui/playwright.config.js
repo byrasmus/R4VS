@@ -21,6 +21,7 @@ module.exports = defineConfig({
   // Pixel baselines are reviewed on the owner's machine and are not tracked, so CI skips them.
   ignoreSnapshots: !!process.env.CI,
   use: {
-    viewport: {width: 1024, height: 640}, reducedMotion: 'reduce'
+    viewport: {width: 1024, height: 640},
+    reducedMotion: 'reduce'
   }
 });

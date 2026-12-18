@@ -1,4 +1,5 @@
 //! Synchronous entry points for the registered R routines in view.c.
+mod image;
 mod share;
 mod table;
 mod window;

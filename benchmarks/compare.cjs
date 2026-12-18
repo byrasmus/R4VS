@@ -1,20 +1,19 @@
 // Run from the repository root after npm --prefix extension run build. Synthetic sessions only.
 const assert = require('node:assert/strict');
 const { spawn, execFileSync } = require('node:child_process');
-const { createInterface } = require('node:readline');
 const { once } = require('node:events');
-const { parseReply } = require('../extension/out/reply');
+const { readReplies } = require('../extension/out/reply');
 
 async function session(run) {
   const child = spawn(process.platform === 'win32' ? 'target/release/r4vs-runtime.exe' : 'target/release/r4vs-runtime', [], {
     stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true
   });
   const exit = once(child, 'exit');
-  const lines = createInterface({input: child.stdout})[Symbol.asyncIterator]();
+  const replies = readReplies(child.stdout);
   async function read() {
-    const {value} = await lines.next();
+    const {value} = await replies.next();
     assert.ok(value, 'Runtime closed during query');
-    return parseReply(value);
+    return value;
   }
   try {
     const {session, ready, v} = await read();

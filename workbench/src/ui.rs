@@ -1,9 +1,8 @@
 use super::commands::Operation;
 use super::shortcuts::{ALT, CTRL, Keymap, META, SHIFT, Surface};
 use super::{
-    HISTORY_LIMIT, byte_at_utf16, change, escape, execution, help, highlight, history_cursor,
-    next_window, operator_insertion, pipe_operator, split_topic, toggle_comment, topic_at,
-    view_call,
+    HISTORY_LIMIT, byte_at_utf16, escape, execution, help, highlight, history_cursor, next_window,
+    operator_insertion, pipe_operator, split_topic, toggle_comment, topic_at, view_call,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -23,6 +22,18 @@ extern "C" {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Action<'a> {
+    Preview {
+        action: &'a str,
+    },
+    Feedback {
+        snapshot: u32,
+        version: u32,
+        errors: Option<Vec<crate::source::Diagnostic>>,
+        fix: Option<usize>,
+        caret: Option<usize>,
+        evidence: Option<String>,
+        environment: bool,
+    },
     Start,
     Shortcuts {
         error: String,
@@ -31,10 +42,16 @@ enum Action<'a> {
         session: &'a str,
         id: u32,
     },
+    Build {
+        action: &'a str,
+        session: &'a str,
+    },
     Selection {
         version: u32,
         start: u32,
         end: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        chunk: Option<bool>,
     },
     Clear {
         session: &'a str,
@@ -46,6 +63,23 @@ enum Action<'a> {
         id: usize,
         session: &'a str,
     },
+    #[serde(rename = "plot")]
+    ExportPlot {
+        action: &'static str,
+        id: usize,
+        session: &'a str,
+        format: &'a str,
+        width: u32,
+        height: u32,
+    },
+    #[serde(rename = "plotSize")]
+    PlotSize {
+        view: &'a str,
+        width: u32,
+        height: u32,
+        scale: f64,
+        closed: bool,
+    },
     Detail {
         session: &'a str,
         command: u32,
@@ -53,6 +87,12 @@ enum Action<'a> {
     },
     Packages {
         session: &'a str,
+    },
+    Reference {
+        session: &'a str,
+        snapshot: u32,
+        package: &'a str,
+        topic: &'a str,
     },
     Csv {
         text: &'a str,
@@ -261,6 +301,12 @@ enum Message {
     Shiny {
         id: Option<u32>,
     },
+    Build(build::State),
+    #[serde(rename = "buildOutput")]
+    BuildOutput {
+        revision: u32,
+        text: String,
+    },
     Preferences {
         keys: bool,
         sharing: bool,
@@ -274,12 +320,17 @@ enum Message {
         text: String,
         version: u32,
         crlf: bool,
+        #[serde(default)]
+        literate: bool,
     },
+    Preview(report::Preview),
     Ack {
         version: u32,
     },
     State {
         phase: String,
+        #[serde(default)]
+        snapshot: u32,
         label: String,
         session: String,
         continuation: Option<u32>,
@@ -289,9 +340,19 @@ enum Message {
         preserve_draft: bool,
     },
     Snapshot {
+        #[serde(default)]
+        snapshot: u32,
         objects: Option<Vec<Binding>>,
         count: usize,
         attached: Option<Vec<String>>,
+    },
+    Reference {
+        session: String,
+        snapshot: u32,
+        package: String,
+        topic: String,
+        reference: Option<crate::source::reference::Page>,
+        error: Option<String>,
     },
     Detail {
         name: Option<String>,
@@ -301,9 +362,20 @@ enum Message {
     Plot {
         id: Option<usize>,
         png: Option<String>,
+        // The pane when absent. Zoom and the export preview redraw at their own size.
+        view: Option<String>,
+        #[serde(default)]
         shared: bool,
+        #[serde(default)]
+        stale: bool,
+        #[serde(default)]
         page: usize,
+        #[serde(default)]
         total: usize,
+    },
+    #[serde(rename = "plotStatus")]
+    PlotStatus {
+        text: String,
     },
     Packages {
         session: String,
@@ -359,12 +431,16 @@ enum PackageLoad {
 
 #[derive(Default)]
 struct Ui {
+    snapshot: u32,
+    source: crate::source::Source,
+    hints: assistance::Hints,
     version: u32,
-    synced: String,
+    dirty: Option<crate::source::Edit>,
     selection: Option<(u32, u32, u32)>,
-    pending: Option<String>,
-    save: bool,
-    crlf: bool,
+    pending: bool,
+    save: Option<Action<'static>>,
+    // A build waits like Save, so it never runs files older than Source shows.
+    build: Option<(&'static str, String)>,
     keys: bool,
     shortcuts: Option<Keymap>,
     native_pipe: bool,
@@ -382,10 +458,11 @@ struct Ui {
     objects: Vec<Binding>,
     expanded: Option<(String, String)>,
     plot_id: Option<usize>,
+    // Width ÷ height kept by the export dialog.
+    aspect: Option<f64>,
     sharing: bool,
     shared: bool,
     packages: Vec<Package>,
-    attached: Vec<String>,
     package_load: PackageLoad,
     visited: Vec<(String, Option<String>)>,
     place: usize,
@@ -452,41 +529,9 @@ fn click(id: &str, f: impl Fn() + 'static) {
     listen(&el(id), "click", move |_: web_sys::Event| f());
 }
 
-fn paint(value: &str) {
-    let plain = value.len() > 32_768;
-    el("editor")
-        .class_list()
-        .toggle_with_force("plain", plain)
-        .unwrap();
-    if plain {
-        el("paint").set_text_content(None);
-        el("gutter").set_text_content(None);
-        el("gutter").remove_attribute("data-lines").unwrap();
-    } else {
-        el("paint").set_inner_html(&(highlight(value) + "\n"));
-        let lines = value.split('\n').count();
-        let gutter = el("gutter");
-        if gutter.get_attribute("data-lines").as_deref() == Some(&lines.to_string()) {
-            scroll_source();
-            return;
-        }
-        gutter
-            .set_attribute("data-lines", &lines.to_string())
-            .unwrap();
-        let numbers = (1..=lines)
-            .map(|i| i.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        gutter.set_text_content(Some(&numbers));
-    }
-    scroll_source();
-}
-
-fn scroll_source() {
-    let source = el("script");
-    el("paint").set_scroll_top(source.scroll_top());
-    el("paint").set_scroll_left(source.scroll_left());
-    el("gutter").set_scroll_top(source.scroll_top());
+#[wasm_bindgen]
+pub fn source_resized() {
+    UI.with_borrow_mut(Ui::reposition_source);
 }
 
 fn row_index(event: &MouseEvent, attribute: &str) -> Option<usize> {
@@ -580,15 +625,15 @@ fn set_input(value: &str) {
     area("input").set_value(value);
 }
 
+mod assistance;
+mod build;
+mod report;
 mod viewer;
 use viewer::{column_tools, mode, step, viewer_events};
 
 impl Ui {
-    fn publish_selection(&mut self) {
-        let script = area("script");
-        let start = script.selection_start().ok().flatten().unwrap_or_default();
-        let end = script.selection_end().ok().flatten().unwrap_or_default();
-        let selected = start < end && self.pending.is_none() && el("conflict").hidden();
+    fn publish_selection(&mut self, (start, end): (u32, u32)) {
+        let selected = start < end && !self.pending && el("conflict").hidden();
         let next = selected.then_some((self.version, start, end));
         if self.selection != next {
             self.selection = next;
@@ -596,30 +641,46 @@ impl Ui {
                 version: self.version,
                 start,
                 end: if selected { end } else { start },
+                chunk: (selected && self.source.literate).then(|| {
+                    self.source
+                        .code(self.source.byte(start), self.source.byte(end))
+                        .is_some()
+                }),
             });
         }
     }
 
-    fn sync_edit(&mut self, value: Option<String>) {
-        if self.pending.is_some() || !el("conflict").hidden() {
+    fn sync_edit(&mut self) {
+        if self.pending || !el("conflict").hidden() {
             return;
         }
-        let mut text = value.unwrap_or_else(|| area("script").value());
-        if self.crlf {
-            text = text.replace('\n', "\r\n")
-        }
-        if text != self.synced {
-            let (from, to, insert) = change(&self.synced, &text);
+        if let Some(edit) = self
+            .dirty
+            .take()
+            .filter(|e| e.from != e.to || e.from != e.end)
+        {
             send(Action::Edit {
                 version: self.version,
-                from,
-                to,
-                text: insert,
+                from: edit.from,
+                to: edit.to,
+                text: self.source.inserted(edit),
             });
-            self.pending = Some(text);
-        } else if self.save {
-            self.save = false;
-            send(Action::Save);
+            self.pending = true;
+            if self.source.literate {
+                disabled("preview-data", true);
+                disabled("preview-mode", true);
+            }
+        } else {
+            if let Some(action) = self.save.take() {
+                send(action);
+            }
+            // The session of the click, so a later session refuses it.
+            if let Some((action, session)) = self.build.take() {
+                send(Action::Build {
+                    action,
+                    session: &session,
+                });
+            }
         }
     }
 
@@ -628,22 +689,35 @@ impl Ui {
             return;
         }
         let editor = area(if source { "script" } else { "input" });
-        let value = editor.value();
-        let (code, next) = if source {
-            execution(
-                &value,
-                editor.selection_start().unwrap().unwrap(),
-                editor.selection_end().unwrap().unwrap(),
+        let (code, draft, next) = if source {
+            if self.source.text.is_empty() {
+                return;
+            }
+            let start = editor.selection_start().unwrap().unwrap();
+            let end = editor.selection_end().unwrap().unwrap();
+            let Some(range) = self
+                .source
+                .code(self.source.byte(start), self.source.byte(end))
+            else {
+                el("state").set_inner_text("Place the cursor inside one R chunk");
+                return;
+            };
+            let offset = self.source.offset(range.start) as u32;
+            let (code, next) = execution(
+                &self.source.text[range],
+                start - offset,
+                end - offset,
                 advance,
-            )
+            );
+            (code.to_owned(), String::new(), next.map(|n| n + offset))
         } else {
-            (value.as_str(), None)
+            let value = editor.value();
+            (value.clone(), value, None)
         };
         if code.trim().is_empty() && self.continuation.is_none() {
             return;
         }
-        let draft = if source { String::new() } else { value.clone() };
-        self.submit(code, draft);
+        self.submit(&code, draft);
         if let Some(n) = next {
             editor.set_selection_range(n, n).unwrap();
         }
@@ -1035,7 +1109,7 @@ impl Ui {
         let Some(Package { name, .. }) = self.packages.get(index) else {
             return;
         };
-        let code = if self.attached.contains(name) {
+        let code = if self.source.attached.contains(name) {
             format!("detach(\"package:{name}\", unload = TRUE)")
         } else {
             format!("library({name})")
@@ -1088,7 +1162,7 @@ impl Ui {
         for i in 0..boxes.length() {
             let item: HtmlElement = boxes.item(i).unwrap().unchecked_into();
             let index: usize = item.get_attribute("data-package").unwrap().parse().unwrap();
-            let on = self.attached.contains(&self.packages[index].name);
+            let on = self.source.attached.contains(&self.packages[index].name);
             item.set_attribute("aria-checked", if on { "true" } else { "false" })
                 .unwrap();
         }
@@ -1331,18 +1405,143 @@ impl Ui {
         img.set_hidden(total == 0);
         disabled("prev", page <= 1);
         disabled("next", page >= total);
+        // R keeps every page of a run. An earlier page gets its image when it is shown.
         for button in ["zoom", "export", "clear-plot"] {
-            disabled(button, png.is_none());
+            disabled(button, total == 0);
         }
-        if let Some(png) = png {
-            el("page").set_inner_text(&format!("{page} / {total}"));
-            img.set_attribute("src", &png).unwrap();
+        el("plot-status").set_inner_text(if png.is_none() && total != 0 {
+            "Drawing plot…"
         } else {
-            img.remove_attribute("src").unwrap();
+            ""
+        });
+        match png {
+            Some(png) => img.set_attribute("src", &png).unwrap(),
+            None => img.remove_attribute("src").unwrap(),
+        }
+        if total == 0 {
             el("page").set_inner_text("");
-            el("desk").class_list().remove_1("zoom").unwrap();
+            close_export();
+        } else {
+            el("page").set_inner_text(&format!("{page} / {total}"));
         }
     }
+}
+
+fn export_size() -> Option<(u32, u32)> {
+    let value = |id| {
+        field(id)
+            .value()
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&n| n > 0)
+    };
+    Some((value("plot-width")?, value("plot-height")?))
+}
+
+// R renders the preview at exactly the exported size. The browser only scales it down.
+// The preview keeps the export's layout in inches but draws only as many pixels
+// as its box shows, so typing a large size never makes R allocate that raster.
+fn preview_export() {
+    let Some((width, height)) = export_size() else {
+        return;
+    };
+    let ratio = web_sys::window().unwrap().device_pixel_ratio();
+    let preview = el("plot-preview");
+    let fit = (f64::from(preview.client_width()) * ratio / f64::from(width))
+        .min(f64::from(preview.client_height()) * ratio / f64::from(height));
+    if fit > 0.0 {
+        send(Action::PlotSize {
+            view: "preview",
+            width: (f64::from(width) * fit).round().max(1.0) as u32,
+            height: (f64::from(height) * fit).round().max(1.0) as u32,
+            scale: fit,
+            closed: false,
+        });
+    }
+}
+
+fn open_export() {
+    let canvas = el("plot-canvas");
+    field("plot-width").set_value(&canvas.client_width().max(1).to_string());
+    field("plot-height").set_value(&canvas.client_height().max(1).to_string());
+    el("plot-preview").remove_attribute("src").unwrap();
+    canvas.set_hidden(true);
+    el("plot-export").set_hidden(false);
+    UI.with_borrow_mut(|ui| ui.aspect = export_size().map(|(w, h)| f64::from(w) / f64::from(h)));
+    preview_export();
+    focus("plot-format");
+}
+
+fn close_export() {
+    if el("plot-export").hidden() {
+        return;
+    }
+    el("plot-export").set_hidden(true);
+    el("plot-canvas").set_hidden(false);
+    send(Action::PlotSize {
+        view: "preview",
+        width: 0,
+        height: 0,
+        scale: 1.0,
+        closed: true,
+    });
+}
+
+fn keep_aspect(changed: &str) {
+    let ratio = UI.with_borrow(|ui| ui.aspect);
+    if let (true, Some(ratio), Ok(value)) = (
+        field("plot-aspect").checked(),
+        ratio,
+        field(changed).value().trim().parse::<u32>(),
+    ) && value > 0
+    {
+        let (other, size) = if changed == "plot-width" {
+            ("plot-height", f64::from(value) / ratio)
+        } else {
+            ("plot-width", f64::from(value) * ratio)
+        };
+        field(other).set_value(&size.round().max(1.0).to_string());
+    }
+    preview_export();
+}
+
+/// Reports the device-pixel size of the pane or Zoom window so R redraws the plot to fit.
+#[wasm_bindgen]
+pub fn plot_resized(view: &str) {
+    let canvas = el(if view == "zoom" {
+        "zoom-view"
+    } else {
+        "plot-canvas"
+    });
+    let ratio = web_sys::window().unwrap().device_pixel_ratio();
+    let (width, height) = (canvas.client_width(), canvas.client_height());
+    if width < 1 || height < 1 {
+        return; // Hidden. Keep the last image.
+    }
+    send(Action::PlotSize {
+        view,
+        width: (f64::from(width) * ratio).round() as u32,
+        height: (f64::from(height) * ratio).round() as u32,
+        scale: ratio,
+        closed: false,
+    });
+}
+
+/// Plot Zoom shows only the selected plot, redrawn at the window's size.
+#[wasm_bindgen]
+pub fn mount_zoom() {
+    web_sys::window()
+        .unwrap()
+        .document()
+        .unwrap()
+        .body()
+        .unwrap()
+        .set_inner_html(
+            "<main id=zoom-view class=canvas aria-label='Plot Zoom'><img id=image alt='R plot' hidden>\
+             <div class=empty id=empty><strong>No plot selected</strong>\
+             <span>Draw or select a plot in R4VS Plots.</span></div></main>",
+        );
 }
 
 #[wasm_bindgen]
@@ -1364,6 +1563,8 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             ui.load_table();
         }
         Message::Shiny { id } => ui.shiny = id,
+        Message::Build(state) => build::update(state),
+        Message::BuildOutput { revision, text } => build::append(revision, &text),
         Message::Shortcuts { bindings } => match Keymap::resolve(&bindings, mac_client()) {
             Ok(map) => ui.shortcuts = Some(map),
             Err(error) => send(Action::Shortcuts { error }),
@@ -1384,41 +1585,58 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 ui.sharing_status();
             }
         }
+        Message::Preview(preview) => preview.show(ui.pending),
         Message::Document {
             text,
             version,
             crlf,
+            literate,
         } => {
-            if ui.pending.is_some()
-                && text
-                    != area("script")
-                        .value()
-                        .replace('\n', if crlf { "\r\n" } else { "\n" })
-            {
+            if literate && !ui.source.literate {
+                ui.source.literate = true;
+                report::open();
+            }
+            let text = if crlf || text.contains('\r') {
+                text.replace("\r\n", "\n").replace('\r', "\n")
+            } else {
+                text
+            };
+            if ui.pending && text != ui.source.text {
                 el("conflict").set_hidden(false);
+                if ui.build.take().is_some() {
+                    el("build-status").set_inner_text("Resolve the Source conflict first.");
+                }
+                ui.hints.dismiss();
                 return;
             }
             ui.version = version;
-            ui.crlf = crlf;
-            ui.pending = None;
-            ui.synced = text;
+            ui.pending = false;
+            ui.dirty = None;
             let script = area("script");
             let pos = script.selection_start().unwrap().unwrap_or_default();
-            script.set_value(&ui.synced);
+            script.set_value(&text);
             script.set_selection_range(pos, pos).unwrap();
-            ui.publish_selection();
-            paint(&script.value());
+            let cursor = assistance::selection();
+            ui.publish_selection(cursor);
+            ui.source.update(text);
+            ui.hints.dismiss();
+            ui.source_viewport();
+            ui.sync_edit();
+            ui.feedback(true, cursor);
         }
         Message::Ack { version } => {
-            if let Some(text) = ui.pending.take() {
-                ui.synced = text;
+            if ui.pending && ui.version.checked_add(1) == Some(version) {
+                ui.pending = false;
                 ui.version = version;
-                ui.sync_edit(None);
-                ui.publish_selection();
+                ui.sync_edit();
+                let cursor = assistance::selection();
+                ui.publish_selection(cursor);
+                ui.feedback(true, cursor);
             }
         }
         Message::State {
             phase,
+            snapshot,
             label,
             session,
             continuation,
@@ -1457,6 +1675,9 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 disabled("send-answer", false);
             }
             let off = phase == "off";
+            if ui.session != session || ui.snapshot != snapshot {
+                ui.reset_reference(snapshot);
+            }
             ui.ready = phase == "ready";
             if continuation.is_some() && continuation != ui.continuation {
                 if let Some(mut sent) = ui.submitted.take()
@@ -1478,7 +1699,17 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             }
             el("prompt-mark").set_inner_text(if continuation.is_some() { "+" } else { ">" });
             el("cancel-input").set_hidden(continuation.is_none());
+            // A build still waiting for Source belongs to the session it was started in.
+            if ui.session != session {
+                ui.build = None;
+            }
             ui.session = session;
+            if ui.ready {
+                ui.refresh_card();
+            }
+            if ui.ready && ui.version > 0 {
+                ui.feedback(false, assistance::selection());
+            }
             if ui.ready && ui.package_load == PackageLoad::Waiting {
                 ui.load_packages();
             }
@@ -1523,6 +1754,9 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 ui.draft.clear();
                 ui.cursor = 0;
                 ui.objects.clear();
+                ui.source.live.clear();
+                ui.hints.dismiss();
+                ui.draw_source();
                 ui.plot(None, None, 0, 0, false);
                 ui.submitted = None;
                 ui.packages.clear();
@@ -1532,7 +1766,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 if !el("packages").hidden() {
                     ui.load_packages();
                 }
-                ui.attached.clear();
+                ui.source.attached.clear();
                 ui.visited.clear();
                 ui.place = 0;
                 ui.library();
@@ -1681,15 +1915,43 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
         Message::Error { text } => append("error", &text),
         Message::Clear => el("log").set_inner_text(""),
         Message::Plot {
+            view: Some(view),
+            png,
+            stale,
+            ..
+        } => {
+            let image = el(if view == "preview" {
+                "plot-preview"
+            } else {
+                "image"
+            });
+            match png {
+                Some(png) => image.set_attribute("src", &png).unwrap(),
+                None => image.remove_attribute("src").unwrap(),
+            }
+            image
+                .class_list()
+                .toggle_with_force("stale", stale)
+                .unwrap();
+            if view == "zoom" {
+                image.set_hidden(!image.has_attribute("src"));
+                el("empty").set_hidden(image.has_attribute("src"));
+            }
+        }
+        Message::Plot {
             id,
             png,
             page,
             total,
             shared,
+            ..
         } => {
             ui.plot(id, png, page, total, shared);
-            show("plots");
+            if !ui.source.literate || el("viewer").hidden() {
+                show("plots");
+            }
         }
+        Message::PlotStatus { text } => el("plot-status").set_inner_text(&text),
         Message::Detail {
             name,
             detail,
@@ -1707,18 +1969,40 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             });
             ui.environment();
         }
+        Message::Reference {
+            session,
+            snapshot,
+            package,
+            topic,
+            reference,
+            error,
+        } => {
+            if session == ui.session && snapshot == ui.snapshot {
+                ui.receive_reference(
+                    package,
+                    topic,
+                    reference
+                        .ok_or_else(|| error.unwrap_or_else(|| "Reference unavailable.".into())),
+                );
+            }
+        }
         Message::Snapshot {
+            snapshot,
             objects,
             count,
             attached,
         } => {
+            if ui.snapshot != snapshot {
+                ui.reset_reference(snapshot);
+            }
             if let Some(names) = attached {
-                ui.attached = names;
+                ui.source.attached = names;
                 ui.check_attached();
             }
             if let Some(mut rows) = objects {
                 rows.sort_unstable_by(|a, b| a.name.cmp(&b.name));
                 ui.objects = rows;
+                ui.live_functions();
                 el("count").set_inner_text(&if count > ui.objects.len() {
                     format!("{} / {count}", ui.objects.len())
                 } else {
@@ -1825,9 +2109,6 @@ fn dispatch(operation: Operation, id: &str) {
         el("expand-data")
             .set_attribute("aria-pressed", "false")
             .unwrap();
-        if !matches!(operation, Operation::Button("plots", _)) {
-            el("desk").class_list().remove_1("zoom").unwrap();
-        }
     }
     match operation {
         Operation::Run { advance } => {
@@ -1873,6 +2154,16 @@ fn keyboard(event: KeyboardEvent) {
     let ctrl = event.ctrl_key() || event.meta_key();
     let terminal = target.closest("#terminal-screen").ok().flatten().is_some();
     let profile = UI.with_borrow(|ui| ui.keys);
+    if id == "script"
+        && !ctrl
+        && !event.alt_key()
+        && !event.shift_key()
+        && assistance::key(&key, profile)
+    {
+        event.prevent_default();
+        event.stop_propagation();
+        return;
+    }
     let surface = match id.as_str() {
         _ if terminal => Surface::Terminal,
         "script" => Surface::Source,
@@ -1908,9 +2199,9 @@ fn keyboard(event: KeyboardEvent) {
                 .unwrap();
             focus("expand-data");
         }
-        (_, "Escape") if el("desk").class_list().contains("zoom") => {
-            el("desk").class_list().remove_1("zoom").unwrap();
-            focus("zoom");
+        (_, "Escape") if !el("plot-export").hidden() => {
+            close_export();
+            focus("export");
         }
         ("filter", "Escape") => {
             field("filter").set_value("");
@@ -1934,9 +2225,18 @@ fn keyboard(event: KeyboardEvent) {
             }
         }
         ("topic", "Enter") => ask_help(field("topic").value().trim()),
+        ("script", "K" | "k")
+            if profile
+                && modifiers == (SHIFT | if mac_client() { META } else { CTRL })
+                && UI.with_borrow(|ui| ui.source.literate) =>
+        {
+            report::refresh()
+        }
         ("script", "s") if ctrl => UI.with_borrow_mut(|ui| {
-            ui.save = true;
-            ui.sync_edit(None);
+            if ui.save.is_none() {
+                ui.save = Some(Action::Save);
+            }
+            ui.sync_edit();
         }),
         ("answer", "Enter")
             if !event.repeat() && !ctrl && !event.alt_key() && !event.shift_key() =>
@@ -2074,7 +2374,7 @@ fn mac_client() -> bool {
         .is_ok_and(|p| p.starts_with("Mac"))
 }
 
-#[wasm_bindgen(start)]
+#[wasm_bindgen]
 pub fn mount() {
     match Keymap::resolve(&[], mac_client()) {
         Ok(map) => UI.with_borrow_mut(|ui| ui.shortcuts = Some(map)),
@@ -2123,7 +2423,7 @@ pub fn mount() {
         UI.with_borrow_mut(Ui::cancel_input);
         focus("input");
     });
-    for action in ["prev", "next", "export", "clear-plot"] {
+    for action in ["prev", "next", "zoom", "clear-plot"] {
         click(action, move || {
             UI.with_borrow(|ui| {
                 if let Some(id) = ui.plot_id {
@@ -2140,12 +2440,39 @@ pub fn mount() {
             })
         });
     }
-    for id in ["zoom", "image"] {
-        click(id, || {
-            el("desk").class_list().toggle("zoom").unwrap();
-            focus("zoom")
-        });
+    click("export", open_export);
+    click("plot-cancel", || {
+        close_export();
+        focus("export");
+    });
+    for id in ["plot-width", "plot-height"] {
+        listen(&el(id), "input", move |_: web_sys::Event| keep_aspect(id));
     }
+    listen(&el("plot-aspect"), "change", |_: web_sys::Event| {
+        UI.with_borrow_mut(|ui| {
+            ui.aspect = export_size().map(|(w, h)| f64::from(w) / f64::from(h))
+        });
+    });
+    listen(&el("plot-export"), "submit", |event: web_sys::Event| {
+        event.prevent_default();
+        let Some((width, height)) = export_size() else {
+            el("plot-status")
+                .set_inner_text("Enter a whole number of pixels for width and height.");
+            return;
+        };
+        UI.with_borrow(|ui| {
+            if let Some(id) = ui.plot_id {
+                send(Action::ExportPlot {
+                    action: "export",
+                    id,
+                    session: &ui.session,
+                    format: &select_box("plot-format").value(),
+                    width,
+                    height,
+                });
+            }
+        });
+    });
     listen(&el("objects"), "click", |e: MouseEvent| {
         if let Some(index) = row_index(&e, "data-index") {
             UI.with_borrow_mut(|ui| ui.view(index));
@@ -2257,15 +2584,9 @@ pub fn mount() {
     listen(&el("filter"), "input", |_: web_sys::Event| {
         UI.with_borrow(Ui::environment)
     });
-    listen(&el("script"), "selectionchange", |_: web_sys::Event| {
-        UI.with_borrow_mut(Ui::publish_selection);
-    });
-    listen(&el("script"), "input", |_: web_sys::Event| {
-        let text = area("script").value();
-        paint(&text);
-        UI.with_borrow_mut(|ui| ui.sync_edit(Some(text)))
-    });
-    listen(&el("script"), "scroll", |_: web_sys::Event| scroll_source());
+    assistance::mount();
+    report::mount();
+    build::mount();
     listen(&el("input"), "input", |_: web_sys::Event| {
         let session = el("session");
         session.set_scroll_top(session.scroll_height());

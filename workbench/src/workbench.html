@@ -25,12 +25,18 @@
 <main id="desk" data-phase="starting">
   <section id="source" aria-label="Source">
     <header id="source-header" role="toolbar" aria-label="Source toolbar">
+      <div id="report-controls" hidden>
+        <button id="preview-refresh" title="Save and update Viewer without executing code"><svg><use href="#i-viewer"/></svg><span id="render-label">Render</span></button>
+        <label title="Automatically update Viewer when this document is saved. Never runs code."><input type="checkbox" role="switch" id="preview-auto" checked>Render on save</label>
+      </div>
       <span class="space"></span>
       <button id="execute" title="Execute line or selection" aria-label="Execute line or selection" disabled><svg><use href="#i-play"/></svg>Run</button>
     </header>
     <div id="editor">
       <pre id="gutter" aria-hidden="true"></pre><pre id="paint" aria-hidden="true"></pre>
-      <textarea id="script" aria-label="R source" spellcheck="false" wrap="off" autocomplete="off" autocapitalize="off"></textarea>
+      <textarea id="script" aria-label="R source" aria-controls="hints" aria-describedby="hint-description" spellcheck="false" wrap="off" autocomplete="off" autocapitalize="off"></textarea>
+      <pre id="measure" aria-hidden="true"></pre>
+      <aside id="hints" aria-label="R code assistance" hidden></aside>
     </div>
     <div id="data" class="panel" aria-labelledby="data-title" hidden>
       <div class="toolbar dataset">
@@ -99,7 +105,16 @@
       <div class="empty"><svg><use href="#i-database"/></svg><strong>Connections</strong><span>Browse databases and preview tables here. Not available in this build.</span></div>
     </div>
     <div id="build" class="panel" role="tabpanel" aria-labelledby="tab-build" hidden>
-      <div class="empty"><svg><use href="#i-build"/></svg><strong>Build</strong><span>Check, test and install R packages here. Not available in this build.</span></div>
+      <div class="toolbar">
+        <button id="build-test" title="Test Package" disabled><svg><use href="#i-play"/></svg><span>Test</span></button>
+        <button id="build-check" title="Check Package" disabled><svg><use href="#i-build"/></svg><span>Check</span></button>
+        <button id="build-document" title="Document" disabled><span>Document</span></button>
+        <button id="build-load" title="Load All in R Console" disabled><span>Load All</span></button>
+        <button id="build-stop" title="Stop the running build" aria-label="Stop the running build" hidden><svg><use href="#i-close"/></svg><span>Stop</span></button>
+        <span id="build-status" class="subtle" role="status"></span>
+      </div>
+      <pre id="build-log" tabindex="0" aria-label="Build output" hidden></pre>
+      <div class="empty" id="build-empty"><svg><use href="#i-build"/></svg><strong>Build</strong><span>Open a project whose DESCRIPTION names an R package to test, check and document it here.</span></div>
     </div>
   </section>
   <div id="split-y" class="split" role="separator" aria-label="Console height" tabindex="0"></div>
@@ -147,18 +162,32 @@
     </div>
     <div id="plots" class="panel" role="tabpanel" aria-labelledby="tab-plots">
       <div class="toolbar">
-        <button id="export" title="Export selected PNG" aria-label="Export selected PNG" disabled><svg><use href="#i-export"/></svg><span>Export</span></button>
-        <button id="zoom" title="Toggle plot size" aria-label="Toggle plot size" disabled><svg><use href="#i-expand"/></svg><span>Zoom</span></button>
+        <button id="export" title="Save plot as image" aria-label="Save plot as image" disabled><svg><use href="#i-export"/></svg><span>Export</span></button>
+        <button id="zoom" title="Open plot in a new window" aria-label="Open plot in a new window" disabled><svg><use href="#i-expand"/></svg><span>Zoom</span></button>
         <button id="clear-plot" title="Remove selected plot" aria-label="Remove selected plot" disabled><svg><use href="#i-clear"/></svg><span>Clear</span></button>
         <button id="prev" title="Previous plot" aria-label="Previous plot" disabled><svg><use href="#i-arrow"/></svg></button>
         <button id="next" title="Next plot" aria-label="Next plot" disabled><svg><use href="#i-arrow"/></svg></button>
         <span id="page" class="subtle"></span>
+        <span id="plot-status" class="subtle" role="status"></span>
         <span class="space"></span>
         <span id="sharing" role="status" hidden><svg aria-hidden="true"><use href="#i-chat"/></svg><span id="share-label"></span></span>
       </div>
-      <div class="canvas"><img id="image" alt="R plot" hidden>
+      <div class="canvas" id="plot-canvas"><img id="image" alt="R plot" hidden>
         <div class="empty" id="empty"><svg><use href="#i-chart"/></svg><strong>No plots yet</strong><span>Run plot() and the result appears here.</span></div>
       </div>
+      <form id="plot-export" aria-label="Save plot as image" hidden>
+        <div class="fields">
+          <label>Format <select id="plot-format"><option value="png">PNG</option><option value="jpeg">JPEG</option>
+            <option value="tiff">TIFF</option><option value="svg">SVG</option><option value="pdf">PDF</option></select></label>
+          <label>Width <input id="plot-width" type="number" min="1" step="1" required> px</label>
+          <label>Height <input id="plot-height" type="number" min="1" step="1" required> px</label>
+          <label><input id="plot-aspect" type="checkbox" checked> Keep aspect ratio</label>
+          <span class="space"></span>
+          <button type="button" id="plot-cancel">Cancel</button>
+          <button type="submit" id="plot-save" class="primary">Save…</button>
+        </div>
+        <div class="canvas"><img id="plot-preview" alt="Preview at the exported size"></div>
+      </form>
     </div>
     <div id="packages" class="panel" role="tabpanel" aria-labelledby="tab-packages" hidden>
       <div class="toolbar">
@@ -178,7 +207,24 @@
       <div id="article" tabindex="0"></div>
     </div>
     <div id="viewer" class="panel" role="tabpanel" aria-labelledby="tab-viewer" hidden>
-      <div class="empty"><svg><use href="#i-viewer"/></svg><strong>Viewer</strong><span>Widgets and rendered documents are unavailable in this build.</span></div>
+      <div class="empty" id="viewer-empty"><svg><use href="#i-viewer"/></svg><strong>Viewer</strong><span>Open a .qmd or .Rmd document to preview it here.</span></div>
+      <div id="report-view" hidden>
+        <div class="toolbar" aria-label="Preview controls">
+          <select id="preview-mode" aria-label="Saved document preview" title="Reuse only matching results from this tab. External data may have changed.">
+            <option value="draft">Skip code</option><option value="reuse">Use cache</option>
+          </select>
+          <button id="preview-data" title="Run the saved document in a clean R process with knitr">Run data</button>
+          <button id="preview-cancel" hidden>Cancel</button>
+          <span class="space"></span>
+          <button id="preview-less" aria-label="Zoom out">−</button>
+          <button id="preview-size" title="Reset zoom">100%</button>
+          <button id="preview-more" aria-label="Zoom in">+</button>
+        </div>
+        <div id="preview-state" role="status"></div>
+        <div id="preview-error" role="alert" hidden></div>
+        <button id="preview-jump" hidden>Go to chunk</button>
+        <div id="paper-scroll" tabindex="0" role="region" aria-label="Document preview"><article id="paper" hidden></article></div>
+      </div>
     </div>
   </section>
 </main>

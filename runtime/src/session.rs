@@ -4,7 +4,6 @@ use serde_json::{json, value::RawValue};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::num::NonZeroU32;
-use std::path::Path;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
 
@@ -53,6 +52,10 @@ enum Command {
 #[serde(rename_all = "lowercase")]
 enum Query {
     Packages {},
+    Reference {
+        package: String,
+        topic: String,
+    },
     Object {
         name: String,
         limit: Option<usize>,
@@ -61,6 +64,38 @@ enum Query {
         topic: String,
         package: Option<String>,
     },
+    // Replay a recorded plot in R memory at the requested pixel size. Only the
+    // pane's size becomes the size of the next new plot.
+    Render {
+        plot: String,
+        width: u32,
+        height: u32,
+        scale: f64,
+        #[serde(default)]
+        pane: bool,
+    },
+    // Write a recorded plot directly to a user-selected file.
+    Export {
+        plot: String,
+        format: ImageFormat,
+        width: u32,
+        height: u32,
+        scale: f64,
+        path: String,
+    },
+    Forget {
+        plot: String,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ImageFormat {
+    Png,
+    Jpeg,
+    Tiff,
+    Svg,
+    Pdf,
 }
 
 // Internal requests to the R helper.
@@ -123,12 +158,25 @@ struct Snapshot<'a> {
     attached: Option<Vec<EncodedText<'a>>>,
     error: Option<EncodedText<'a>>,
     plot: Option<EncodedText<'a>>,
+    // Earlier pages of the same run. R records them, but only `plot` has an image.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pages: Option<Vec<EncodedText<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     packages: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reference: Option<&'a RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     help: Option<&'a RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     table: Option<&'a RawValue>,
+    // Length of the PNG that follows the reply line.
+    #[serde(skip_serializing)]
+    image: Option<usize>,
+    // Pixel size of that PNG.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    render: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exported: Option<&'a RawValue>,
 }
 
 #[derive(Serialize)]
@@ -141,6 +189,8 @@ struct Reply<'a> {
     result: &'a Snapshot<'a>,
     #[serde(rename = "tableBytes", skip_serializing_if = "Option::is_none")]
     table_bytes: Option<usize>,
+    #[serde(rename = "imageBytes", skip_serializing_if = "Option::is_none")]
+    image_bytes: Option<usize>,
 }
 
 enum Event {
@@ -150,6 +200,8 @@ enum Event {
         bytes: Vec<u8>,
         output: usize,
         body: usize,
+        // Start of a binary payload after the JSON line, or bytes.len().
+        image: usize,
     },
     Failed(io::Error),
     Closed,
@@ -237,6 +289,16 @@ fn requests(tx: &SyncSender<Event>) -> io::Result<()> {
     }
 }
 
+// The image writer starts its JSON with the payload length.
+fn image_size(body: &[u8]) -> Option<usize> {
+    let digits = body.strip_prefix(br#"{"image":"#)?;
+    let end = digits.iter().position(|b| !b.is_ascii_digit())?;
+    if end == 0 || digits[end] != b',' {
+        return None;
+    }
+    std::str::from_utf8(&digits[..end]).ok()?.parse().ok()
+}
+
 // R can print arbitrary text, including partial lines. Only the per-process
 // delimiter separates a reply. This is framing, never an R security boundary.
 fn replies(
@@ -292,11 +354,19 @@ fn replies(
             .strip_suffix(ending)
             .unwrap_or(&bytes[..start])
             .len();
+        let image = bytes.len();
+        if let Some(size) = image_size(&bytes[body..]) {
+            // Only the Rust image writer emits this prefix and length.
+            if reader.by_ref().take(size as u64).read_to_end(&mut bytes)? != size {
+                return Err(io::Error::other("Incomplete R image"));
+            }
+        }
         if tx
             .send(Event::Reply {
                 bytes: std::mem::take(&mut bytes),
                 output,
                 body,
+                image,
             })
             .is_err()
         {
@@ -309,6 +379,8 @@ struct Session<'a, W> {
     input: W,
     callbacks: Option<io::PipeWriter>,
     frame: Vec<u8>,
+    // Start of the binary payload in frame.
+    image: usize,
     events: Receiver<Event>,
     id: &'a str,
     last_request: u32,
@@ -484,15 +556,16 @@ impl<W: Write> Session<'_, W> {
                         continue;
                     }
                     // A turn holds no code and closes admission until prior reads finish.
+                    // Either origin may wait behind a read, such as a plot redraw. Only a user
+                    // submission waits for a turn. Code never queues.
                     let room = match command {
-                        Command::Wait { wait: true } => true,
+                        Command::Wait { wait: true } => matches!(origin, Origin::User),
                         Command::Query(_) | Command::Table { .. } => {
                             self.waiting.len() < READ_CAPACITY - 1
                         }
                         _ => false,
                     };
                     if self.reading
-                        && matches!(origin, Origin::User)
                         && room
                         && !matches!(self.waiting.back(), Some((_, _, Command::Wait { .. })))
                     {
@@ -505,13 +578,15 @@ impl<W: Write> Session<'_, W> {
                     bytes,
                     output,
                     body,
+                    image,
                 }) => {
                     if active.is_some_and(|exec| exec.capacity.is_some()) {
                         return Err(io::Error::other("R replied during an unanswered prompt"));
                     }
                     self.frame = bytes;
+                    self.image = image;
                     return Ok(Some((
-                        serde_json::from_slice(&self.frame[body..])?,
+                        serde_json::from_slice(&self.frame[body..image])?,
                         &self.frame[..output],
                     )));
                 }
@@ -537,24 +612,22 @@ fn supervise(
     input: impl Write,
     events: Receiver<Event>,
     id: &str,
-    plots: &Path,
     callbacks: Option<io::PipeWriter>,
 ) -> io::Result<()> {
     let mut session = Session {
         callbacks,
         input: BufWriter::new(input),
         frame: Vec::new(),
+        image: 0,
         events,
         id,
         last_request: 0,
         reading: false,
         waiting: VecDeque::new(),
     };
-    let Some((mut info, _)) = session.wait::<serde_json::Map<String, serde_json::Value>>(None)?
-    else {
+    let Some((info, _)) = session.wait::<serde_json::Map<String, serde_json::Value>>(None)? else {
         return Ok(());
     };
-    info.insert("plots".into(), serde_json::to_value(plots)?);
     control(json!({"v":VERSION,"session":id,"ready":info,"readCapacity":READ_CAPACITY}))?;
 
     let mut prompt = None;
@@ -630,6 +703,7 @@ fn supervise(
         let Some((mut result, output)) = reply else {
             break;
         };
+        let image = result.image;
         {
             // A full read is already model text. Keep it separate from host-only
             // metadata without decoding cells or constructing a second document.
@@ -650,6 +724,7 @@ fn supervise(
                     output: &String::from_utf8_lossy(output),
                     result: &result,
                     table_bytes: table.map(str::len),
+                    image_bytes: image,
                 },
             )?;
             if let Some(text) = table {
@@ -658,6 +733,14 @@ fn supervise(
                 stdout.write_all(text.as_bytes())?;
             }
             writeln!(stdout)?;
+            if let Some(size) = image {
+                // Forward the PNG from the receive frame without decoding it.
+                let payload = &session.frame[session.image..];
+                if payload.len() != size {
+                    return Err(io::Error::other("R image length changed"));
+                }
+                stdout.write_all(payload)?;
+            }
             stdout.flush()?;
         }
         session.frame = Vec::new();
@@ -670,7 +753,6 @@ pub(super) fn run(
     output: impl Read + Send + 'static,
     session: &str,
     marker: &str,
-    plots: &Path,
     callbacks: Option<(io::PipeWriter, String)>,
 ) -> io::Result<()> {
     let (tx, rx) = sync_channel(2);
@@ -687,7 +769,7 @@ pub(super) fn run(
         }
     });
     writeln!(input, "{}\n{marker}", crate::HELPER.trim_end())
-        .and_then(|_| supervise(input, rx, session, plots, writer))
+        .and_then(|_| supervise(input, rx, session, writer))
 }
 
 #[test]
@@ -697,6 +779,7 @@ fn escaped_commands_keep_the_original_request_allocation() {
         input: io::sink(),
         events: sync_channel(1).1,
         frame: Vec::new(),
+        image: 0,
         id: "s",
         last_request: 0,
         reading: false,
@@ -728,7 +811,7 @@ fn escaped_commands_keep_the_original_request_allocation() {
 #[test]
 fn display_payloads_borrow_the_frame_even_with_json_escapes() {
     let frame = br#"{"count":1,"objects":[{"name":"x","kind":"character","sample":"a\nb"}],
-        "attached":["stats"],"error":"bad\n\u00e6","detail":{"fields":[]},"plot":"png\nbytes","packages":[],
+        "attached":["stats"],"error":"bad\n\u00e6","detail":{"fields":[]},"plot":"png\nbytes","pages":["p1"],"packages":[],
         "help":{"html":"\u00e6"},"table":{"open":true,"automatic":true,"title":"df",
         "total":1,"rows":1,"cols":1,"row":0,"col":0,"names":["1"],"columns":[{"cells":["\t"]}]}}"#;
     let result: Snapshot = serde_json::from_slice(frame).unwrap();
@@ -739,6 +822,7 @@ fn display_payloads_borrow_the_frame_even_with_json_escapes() {
         result.error.unwrap().0,
         result.detail.unwrap(),
         result.plot.unwrap().0,
+        result.pages.unwrap()[0].0,
         result.packages.unwrap(),
         result.help.unwrap(),
         table,
@@ -746,6 +830,7 @@ fn display_payloads_borrow_the_frame_even_with_json_escapes() {
         assert!(frame.as_ptr_range().contains(&field.get().as_ptr()));
     }
     assert!(serde_json::from_str::<Snapshot>(r#"{"count":0,"plot":{}}"#).is_err());
+    assert!(serde_json::from_str::<Snapshot>(r#"{"count":0,"pages":[1]}"#).is_err());
 }
 
 #[test]
@@ -758,6 +843,7 @@ fn console_and_control_share_storage_and_reject_an_incomplete_reply() {
         bytes,
         body,
         output: length,
+        ..
     } = rx.try_recv().unwrap()
     else {
         panic!("missing reply")
@@ -768,29 +854,43 @@ fn console_and_control_share_storage_and_reject_an_incomplete_reply() {
 }
 
 #[test]
-fn read_queue_is_bounded_and_never_queues_code_or_agent_work() {
+fn read_queue_is_bounded_and_never_queues_code() {
     let (tx, rx) = sync_channel(16);
     let reply = |body: &[u8]| {
         tx.send(Event::Reply {
             bytes: body.to_vec(),
             output: 0,
             body: 0,
+            image: body.len(),
         })
         .unwrap();
     };
     reply(br#"{"pid":1}"#);
     for (index, topic) in [
-        "active", "first", "agent", "second", "third", "overflow", "code", "turn", "late",
+        "active",
+        "first",
+        "agent turn",
+        "agent",
+        "second",
+        "third",
+        "overflow",
+        "code",
+        "turn",
+        "late",
     ]
     .iter()
     .enumerate()
     {
         let command = match *topic {
             "code" => json!("stop('must not run')"),
-            "turn" => json!({"wait":true}),
+            "turn" | "agent turn" => json!({"wait":true}),
             _ => json!({"help":{"topic":topic}}),
         };
-        let origin = if *topic == "agent" { "agent" } else { "user" };
+        let origin = if topic.starts_with("agent") {
+            "agent"
+        } else {
+            "user"
+        };
         tx.send(Event::Request(
             serde_json::to_vec(&json!({
                 "v":VERSION, "id":index+1, "session":"a", "origin":origin, "command":command
@@ -804,7 +904,7 @@ fn read_queue_is_bounded_and_never_queues_code_or_agent_work() {
     }
     tx.send(Event::Closed).unwrap();
     let mut pipe = vec![];
-    supervise(&mut pipe, rx, "a", Path::new("."), None).unwrap();
+    supervise(&mut pipe, rx, "a", None).unwrap();
     let topics: Vec<_> = pipe
         .lines()
         .map(|line| {
@@ -812,7 +912,9 @@ fn read_queue_is_bounded_and_never_queues_code_or_agent_work() {
             query["help"]["topic"].as_str().unwrap().to_owned()
         })
         .collect();
-    assert_eq!(topics, ["active", "first", "second", "third"]);
+    // An agent read waits like a user read. An agent turn, code and reads beyond capacity
+    // are refused. An admitted agent turn would have closed admission for the reads after it.
+    assert_eq!(topics, ["active", "first", "agent", "second"]);
 }
 
 #[test]
@@ -822,6 +924,7 @@ fn busy_session_never_writes_a_second_command_to_r() {
         bytes: br#"{"pid":1}"#.to_vec(),
         output: 0,
         body: 0,
+        image: 9,
     })
     .unwrap();
     for (id, origin) in [(1, Origin::User), (2, Origin::Agent)] {
@@ -835,6 +938,28 @@ fn busy_session_never_writes_a_second_command_to_r() {
     }
     tx.send(Event::Closed).unwrap();
     let mut pipe = vec![];
-    supervise(&mut pipe, rx, "a", Path::new("."), None).unwrap();
+    supervise(&mut pipe, rx, "a", None).unwrap();
     assert_eq!(pipe, b"\"1\"\n");
+}
+
+#[test]
+fn image_payload_follows_its_line_and_may_contain_line_breaks() {
+    let (tx, rx) = sync_channel(2);
+    let png = b"\x89PNG\r\n\x1a\nmarker{\n";
+    let mut wire = format!("out\nmarker{{\"image\":{},\"count\":0}}\n", png.len()).into_bytes();
+    wire.extend_from_slice(png);
+    wire.extend_from_slice(b"\nmarker{\"image\":9,\"count\":0}\nshort");
+    assert!(replies(&wire[..], b"marker", None, &tx).is_err());
+    let Event::Reply {
+        bytes, body, image, ..
+    } = rx.try_recv().unwrap()
+    else {
+        panic!("missing reply")
+    };
+    assert_eq!(&bytes[image..], png);
+    let line = format!("{{\"image\":{},\"count\":0}}\n", png.len());
+    assert_eq!(&bytes[body..image], line.as_bytes());
+    assert!(rx.try_recv().is_err());
+    assert_eq!(image_size(br#"{"image":,"count":0}"#), None);
+    assert_eq!(image_size(br#"{"image":12}"#), None);
 }

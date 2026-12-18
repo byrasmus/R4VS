@@ -14,6 +14,7 @@ hashbrown = "0.16"
 icu_collator = "2.4"
 icu_locale_core = "2.4"
 memchr = "2"
+png = "0.18"
 portable-pty = "0.9"
 rayon = "1"
 serde = { version = "1", features = ["derive"] }

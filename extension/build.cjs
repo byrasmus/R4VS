@@ -4,7 +4,7 @@ const cargoBuild = require('../runtime/cargo.cjs');
 
 // Use the same build for development and isolated PR tests.
 function build(out, {runtime = true, ui = true} = {}) {
-  const run = (bin, ...args) => execFileSync(bin, args, {cwd:__dirname, stdio:'inherit'});
+  const run = (bin, ...args) => execFileSync(bin, args, {cwd: __dirname, stdio: 'inherit'});
   if (runtime) run(process.execPath, '../runtime/build.cjs', '--out', out);
   if (ui) {
     const artifact = cargoBuild('workbench', '--target', 'wasm32-unknown-unknown');

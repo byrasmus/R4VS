@@ -3,7 +3,7 @@ use wasm_bindgen::JsCast;
 use web_sys::{DomParser, Element, SupportedType, js_sys};
 
 // Package authors control help pages. Keep text structure only, without scripts, styles or ids.
-const ELEMENTS: &[&str] = &[
+pub(crate) const ELEMENTS: &[&str] = &[
     "a",
     "abbr",
     "b",

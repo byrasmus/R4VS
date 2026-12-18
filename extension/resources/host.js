@@ -1,8 +1,10 @@
-import init, { receive, grid_resized } from '../out/r4vs_ui.js';
+import init, {receive, grid_resized, source_resized, mount, mount_zoom, plot_resized} from '../out/r4vs_ui.js';
 
 const host = acquireVsCodeApi();
 window.r4vsSend = message => host.postMessage(message);
-let session, terminal, opening, plotUrl;
+let session, terminal, opening;
+// One object URL per plot view. The pane, Zoom and the export preview show different sizes.
+const plotUrls = new Map();
 const info = (message, restart = false) => {
   const bar = document.getElementById('terminal-info');
   bar.hidden = !message;
@@ -24,13 +26,17 @@ window.r4vsTerminal = async () => {
       import('../node_modules/@xterm/xterm/lib/xterm.mjs'),
       import('../node_modules/@xterm/addon-fit/lib/addon-fit.mjs')
     ]);
-    if (session !== target || !screen.checkVisibility({visibilityProperty:true}))
+    if (session !== target || !screen.checkVisibility({visibilityProperty: true}))
       return info('Terminal was not started.', true);
     const id = crypto.randomUUID();
-    const send = (action, options) => host.postMessage({type:'terminal', id, session:target, action, ...options});
-    const term = new Terminal({cursorStyle:'bar', cursorInactiveStyle:'none', scrollback:2000,
+    const send = (action, options) => host.postMessage({type: 'terminal', id, session: target, action, ...options});
+    const term = new Terminal({
+      cursorStyle: 'bar',
+      cursorInactiveStyle: 'none',
+      scrollback: 2000,
       linkHandler: {activate() {}},
-      screenReaderMode: document.body.classList.contains('vscode-using-screen-reader')});
+      screenReaderMode: document.body.classList.contains('vscode-using-screen-reader')
+    });
     const fit = new FitAddon();
     term.loadAddon(fit);
     const theme = () => {
@@ -43,17 +49,24 @@ window.r4vsTerminal = async () => {
     screen.replaceChildren();
     term.open(screen);
     fit.fit();
-    const resize = new ResizeObserver(() => { if (screen.clientWidth && screen.clientHeight) fit.fit(); });
+    const resize = new ResizeObserver(() => {
+      if (screen.clientWidth && screen.clientHeight) fit.fit();
+    });
     resize.observe(screen);
     const colors = new MutationObserver(theme);
-    colors.observe(document.body, {attributes:true, attributeFilter:['class', 'style']});
-    terminal = {term, id, send, close() {
-      resize.disconnect();
-      colors.disconnect();
-      term.dispose();
-      terminal = undefined;
-    }};
-    send('open', {rows:term.rows, cols:term.cols});
+    colors.observe(document.body, {attributes: true, attributeFilter: ['class', 'style']});
+    terminal = {
+      term,
+      id,
+      send,
+      close() {
+        resize.disconnect();
+        colors.disconnect();
+        term.dispose();
+        terminal = undefined;
+      }
+    };
+    send('open', {rows: term.rows, cols: term.cols});
     term.onResize(size => send('resize', size));
     term.onData(data => send('write', {data}));
     // Focus the new shell unless the user moved on. Switching tabs can hide the origin and
@@ -80,12 +93,17 @@ function onMessage({data}) {
     }
     return;
   }
-  if (data.type === 'plot' || (data.type === 'state' && session !== data.session)) {
-    if (plotUrl) URL.revokeObjectURL(plotUrl);
-    plotUrl = undefined;
-    if (data.type === 'plot' && data.png) {
-      plotUrl = URL.createObjectURL(new Blob([data.png], {type:'image/png'}));
-      data.png = plotUrl;
+  if (data.type === 'plot') {
+    const view = data.view ?? 'pane';
+    // keep marks the image already shown as stale without sending its bytes again.
+    if (data.keep) data.png = plotUrls.get(view);
+    else {
+      if (plotUrls.has(view)) URL.revokeObjectURL(plotUrls.get(view));
+      plotUrls.delete(view);
+    }
+    if (data.png && !data.keep) {
+      plotUrls.set(view, URL.createObjectURL(new Blob([data.png], {type: 'image/png'})));
+      data.png = plotUrls.get(view);
     }
   }
   if (data.type === 'state') {
@@ -101,10 +119,18 @@ function onMessage({data}) {
 
 try {
   await init();
-  new ResizeObserver(grid_resized).observe(document.getElementById('grid'));
-  document.getElementById('restart-terminal').onclick = window.r4vsTerminal;
+  if (document.body.dataset.view === 'zoom') {
+    mount_zoom();
+    new ResizeObserver(() => plot_resized('zoom')).observe(document.getElementById('zoom-view'));
+  } else {
+    mount();
+    new ResizeObserver(grid_resized).observe(document.getElementById('grid'));
+    new ResizeObserver(source_resized).observe(document.getElementById('script'));
+    new ResizeObserver(() => plot_resized('pane')).observe(document.getElementById('plot-canvas'));
+    document.getElementById('restart-terminal').onclick = window.r4vsTerminal;
+  }
   window.addEventListener('message', onMessage);
-  host.postMessage({ type: 'ready' });
+  host.postMessage({type: 'ready'});
 } catch (error) {
   document.body.textContent = 'Could not load the R4VS workbench. Rebuild the extension and reopen this editor.';
   console.error(error);

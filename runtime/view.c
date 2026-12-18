@@ -305,6 +305,24 @@ static SEXP share(SEXP marker, SEXP count, SEXP header, SEXP rows, SEXP names, S
     return status;
 }
 
+extern int r4vs_image(const char *, const char *, const unsigned char *, unsigned, unsigned);
+
+// A ragg capture returns a native raster: one packed RGBA int per pixel, row major.
+// Rust reads this rooted storage in place while the call runs.
+static SEXP image(SEXP marker, SEXP header, SEXP raster, SEXP width, SEXP height) {
+    int w = number(width), h = number(height);
+    // The size check comes first so w * h cannot overflow on 32-bit R.
+    if (TYPEOF(raster) != INTSXP || ALTREP(raster) || w < 1 || h < 1 || h > R_XLEN_T_MAX / w ||
+        Rf_xlength(raster) != (R_xlen_t)w * h) Rf_error("Invalid plot raster");
+    SEXP status = PROTECT(Rf_allocVector(INTSXP, 1));
+    int *code = INTEGER(status);
+    *code = r4vs_image(text(marker), text(header), (const unsigned char *)INTEGER_RO(raster),
+                       (unsigned)w, (unsigned)h);
+    if (!*code) Rf_error("Could not encode the plot");
+    UNPROTECT(1);
+    return status;
+}
+
 #ifdef _WIN32
 __declspec(dllexport)
 #else
@@ -315,6 +333,7 @@ void R_init_r4vsview(DllInfo *dll) {
         {"incomplete", (DL_FUNC)incomplete, 1},
         {"query", (DL_FUNC)query, 5},
         {"share", (DL_FUNC)share, 6},
+        {"image", (DL_FUNC)image, 5},
         {NULL, NULL, 0}
     };
     R_registerRoutines(dll, NULL, methods, NULL, NULL);

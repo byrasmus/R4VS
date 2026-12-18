@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const {spawn} = require('node:child_process');
 const {once} = require('node:events');
 const {createInterface} = require('node:readline');
-const {existsSync, mkdtempSync, readdirSync, rmSync} = require('node:fs');
+const {mkdtempSync, readdirSync, rmSync} = require('node:fs');
 const {tmpdir} = require('node:os');
 const path = require('node:path');
 
@@ -89,10 +89,8 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout:2
     assert.ok(value, 'R callback host disconnected');
     return JSON.parse(value);
   }
-  let directory;
   try {
     const {session, ready, v} = await read();
-    directory = ready.plots;
     let id = 0;
     function send(command, origin='user', target=session) {
       child.stdin.write(JSON.stringify({v, id:++id, session:target, command, origin}) + '\n');
@@ -164,6 +162,5 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout:2
   } finally {
     child.stdin.end();
     await exited;
-    if (directory) assert.equal(existsSync(directory),false);
   }
 });

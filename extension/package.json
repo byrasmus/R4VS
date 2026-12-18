@@ -29,7 +29,7 @@
       "supported": false
     }
   },
-  "activationEvents": ["onLanguage:r", "workspaceContains:**/*.{qmd,Rmd,rmd}"],
+  "activationEvents": ["onStartupFinished"],
   "contributes": {
     "chatInstructions": [
       {

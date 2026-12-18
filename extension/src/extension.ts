@@ -64,19 +64,27 @@ async function openInWorkbench(uri: vscode.Uri, previous: vscode.Tab | undefined
 }
 
 // VS Code opens files from the command line before it knows the workbench editor, so they start as
-// text even though the workbench is the default. Reopen those once on activation, unless the user
-// associated the file type with another editor.
-async function reopenStartupFiles() {
+// text even though the workbench is the default. R4VS activates once at startup and reopens those
+// local project files, unless the user associated the file type with another editor. The extension
+// API cannot tell such a tab from a text tab restored from the previous session.
+export async function reopenStartupFiles() {
   const associations =
     vscode.workspace.getConfiguration('workbench').get<Record<string, string>>('editorAssociations') ?? {};
   for (const tab of vscode.window.tabGroups.all.flatMap(group => group.tabs)) {
-    if (!(tab.input instanceof vscode.TabInputText)) continue;
-    const extension = /\.(r|[qr]md)$/i.exec(tab.input.uri.path)?.[0].toLowerCase();
-    if (!extension || tab.isDirty || tab.isPinned) continue;
-    const chosen = Object.entries(associations).some(
-      ([pattern, editor]) => editor !== 'r4vs.workbench' && pattern.toLowerCase().endsWith(extension)
-    );
-    if (!chosen) await openInWorkbench(tab.input.uri, tab, !tab.isActive);
+    if (!(tab.input instanceof vscode.TabInputText) || tab.isDirty || tab.isPinned) continue;
+    const uri = tab.input.uri;
+    if (!/\.(r|[qr]md)$/i.test(uri.path) || uri.scheme !== 'file') continue;
+    if (vscode.workspace.workspaceFolders && !vscode.workspace.getWorkspaceFolder(uri)) continue;
+    const doc = vscode.workspace.textDocuments.find(d => d.uri.toString() === uri.toString());
+    // Match associations the way VS Code does: a pattern without a slash applies to the file name.
+    const chosen =
+      !doc ||
+      Object.entries(associations).some(
+        ([pattern, editor]) =>
+          editor !== 'r4vs.workbench' &&
+          vscode.languages.match({pattern: pattern.includes('/') ? pattern : '**/' + pattern}, doc) > 0
+      );
+    if (!chosen) await openInWorkbench(uri, tab, !tab.isActive);
   }
 }
 
@@ -181,7 +189,9 @@ export function activate(context: vscode.ExtensionContext) {
       supportsMultipleEditorsPerDocument: false
     })
   );
-  void reopenStartupFiles();
+  reopenStartupFiles().catch(error =>
+    vscode.window.showWarningMessage('R4VS could not open a script in the workbench: ' + String(error))
+  );
 
   function selectedProject() {
     const folders = vscode.workspace.workspaceFolders ?? [];

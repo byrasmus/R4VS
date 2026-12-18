@@ -2,6 +2,7 @@ const vscode = require('vscode');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const {Workbench} = require('../../out/workbench');
+const {reopenStartupFiles} = require('../../out/extension');
 
 exports.run = async () => {
   const fixture = path.resolve(__dirname, '../../../fixtures/muscle.R');
@@ -508,6 +509,33 @@ exports.run = async () => {
     } finally {
       await vscode.workspace.fs.delete(slow);
     }
+  }
+  // A script that VS Code opened as text at startup moves to the workbench, unless the user associated
+  // its type with another editor or pinned the tab.
+  const analysis = vscode.Uri.file(path.join(path.dirname(fixture), 'analysis.R'));
+  const tabsOf = (uri, kind) =>
+    vscode.window.tabGroups.all
+      .flatMap(group => group.tabs)
+      .filter(tab => tab.input instanceof kind && tab.input.uri.toString() === uri.toString());
+  const workbenchConfig = vscode.workspace.getConfiguration('workbench');
+  const associations = workbenchConfig.inspect('editorAssociations').globalValue;
+  try {
+    await vscode.window.showTextDocument(analysis, {preview: false});
+    await workbenchConfig.update('editorAssociations', {'*.[rR]': 'default'}, vscode.ConfigurationTarget.Global);
+    await reopenStartupFiles();
+    assert.equal(tabsOf(analysis, vscode.TabInputText).length, 1, 'a chosen text editor stays');
+    await workbenchConfig.update('editorAssociations', associations, vscode.ConfigurationTarget.Global);
+    await vscode.commands.executeCommand('workbench.action.pinEditor');
+    await reopenStartupFiles();
+    assert.equal(tabsOf(analysis, vscode.TabInputText).length, 1, 'a pinned tab stays');
+    await vscode.commands.executeCommand('workbench.action.unpinEditor');
+    await reopenStartupFiles();
+    assert.equal(tabsOf(analysis, vscode.TabInputText).length, 0);
+    assert.equal(tabsOf(analysis, vscode.TabInputCustom).length, 1, 'the script opens in the workbench');
+  } finally {
+    await workbenchConfig.update('editorAssociations', associations, vscode.ConfigurationTarget.Global);
+    for (const kind of [vscode.TabInputText, vscode.TabInputCustom])
+      await vscode.window.tabGroups.close(tabsOf(analysis, kind), true);
   }
   const foreign = vscode.Uri.file(path.resolve(__dirname, '../../../runtime/src/session.R'));
   await vscode.commands.executeCommand('vscode.open', foreign);

@@ -161,10 +161,10 @@ fn paint_tokens(
             _ => "",
         };
         if let Some((source, base)) = source
-            && (kind == Lexeme::Name
-                || kind == Lexeme::Close && source.issue(base + range.start).is_some())
+            && let wave = source.issue(base + range.start).is_some()
+            && (kind == Lexeme::Name || wave)
         {
-            let style = if kind == Lexeme::Close {
+            let style = if wave {
                 "wave"
             } else if suspect {
                 "suspect"

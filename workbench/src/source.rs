@@ -7,15 +7,99 @@ use std::sync::LazyLock;
 pub struct Issue {
     pub byte: usize,
     pub offset: usize,
-    pub expected: Option<char>,
+    bytes: usize,
+    problem: Problem,
 }
+
+#[derive(Clone, Debug, PartialEq)]
+enum Problem {
+    Delimiter(Option<char>),
+    Syntax(&'static str),
+}
+
+pub type Diagnostic = (usize, String, Option<String>, usize);
 
 impl Issue {
     pub fn message(&self) -> String {
-        match self.expected {
-            Some(c) => format!("Expected '{c}' to close the innermost delimiter."),
-            None => "Unexpected closing delimiter.".into(),
+        match self.problem {
+            Problem::Delimiter(Some(c)) => {
+                format!("Expected '{c}' to close the innermost delimiter.")
+            }
+            Problem::Delimiter(None) => "Unexpected closing delimiter.".into(),
+            Problem::Syntax(reason) => reason.into(),
         }
+    }
+
+    pub fn diagnostic(&self, text: &str) -> Diagnostic {
+        let replacement = match self.problem {
+            Problem::Delimiter(expected) => {
+                Some(expected.map_or_else(String::new, |c| c.to_string()))
+            }
+            Problem::Syntax(_) => None,
+        };
+        let width = text[self.byte..self.byte + self.bytes]
+            .encode_utf16()
+            .count();
+        (self.offset, self.message(), replacement, width)
+    }
+}
+
+// Check only impossible neighbours. A newline may separate statements and
+// an empty argument, a unary operator or a still open call can be legal R.
+#[derive(Default)]
+struct Syntax {
+    value: bool,
+    needs_operand: bool,
+}
+
+impl Syntax {
+    fn check(&mut self, kind: Lexeme, token: &str, enclosing: Option<char>) -> Option<Problem> {
+        if matches!(kind, Lexeme::Space | Lexeme::Comment) {
+            return None;
+        }
+        let value = match kind {
+            Lexeme::Text | Lexeme::Number => true,
+            Lexeme::Name => !matches!(
+                token,
+                "if" | "else" | "for" | "in" | "while" | "repeat" | "function"
+            ),
+            _ => false,
+        };
+        let reason = if self.value && value && !token.contains('\n') {
+            Some("Missing separator. Check for a comma or operator before this value.")
+        } else if kind == Lexeme::Comma && !matches!(enclosing, Some(')' | ']')) {
+            Some("Unexpected comma outside a call or subscript.")
+        } else if self.needs_operand
+            && (matches!(kind, Lexeme::Close | Lexeme::Comma | Lexeme::Semicolon)
+                || kind == Lexeme::Operator
+                    && matches!(
+                        token,
+                        "*" | "**"
+                            | "/"
+                            | "^"
+                            | "|>"
+                            | "=="
+                            | "!="
+                            | "&&"
+                            | "||"
+                            | ">"
+                            | "<"
+                            | ">="
+                            | "<="
+                            | ":"
+                            | "::"
+                            | ":::"
+                            | "$"
+                            | "@"
+                    ))
+        {
+            Some("Expected an expression after the preceding operator.")
+        } else {
+            None
+        };
+        self.value = value;
+        self.needs_operand = kind == Lexeme::Operator && !matches!(token, "=" | "?" | "%");
+        reason.map(Problem::Syntax)
     }
 }
 
@@ -67,10 +151,12 @@ fn closer(open: char) -> char {
 
 impl Source {
     pub fn issue(&self, byte: usize) -> Option<&Issue> {
-        self.issues
-            .binary_search_by_key(&byte, |e| e.byte)
-            .ok()
-            .map(|i| &self.issues[i])
+        let i = self
+            .issues
+            .partition_point(|e| e.byte <= byte)
+            .checked_sub(1)?;
+        let issue = &self.issues[i];
+        (byte - issue.byte < issue.bytes).then_some(issue)
     }
 
     pub fn byte(&self, offset: u32) -> usize {
@@ -165,6 +251,7 @@ impl Source {
         let mut errors = Vec::new();
         let mut functions = Vec::new();
         let mut stack = Vec::new();
+        let mut syntax = Syntax::default();
         let mut offset = self.lines[first].offset;
         let mut resume = self.lines.len();
         let mut end = old_len;
@@ -177,16 +264,13 @@ impl Source {
             if !matches!(kind, Lexeme::Space | Lexeme::Newline) {
                 declaration = false;
             }
+            let mut problem = syntax.check(kind, token, stack.last().copied());
             match kind {
                 Lexeme::Open(c) => stack.push(closer(c)),
                 Lexeme::Close => {
                     let expected = stack.pop();
                     if !expected.is_some_and(|c| token.starts_with(c)) {
-                        errors.push(Issue {
-                            byte: at,
-                            offset,
-                            expected,
-                        });
+                        problem = Some(Problem::Delimiter(expected));
                     }
                 }
                 Lexeme::Name | Lexeme::Operator
@@ -198,6 +282,14 @@ impl Source {
                     }
                 }
                 _ => {}
+            }
+            if let Some(problem) = problem {
+                errors.push(Issue {
+                    byte: at,
+                    offset,
+                    bytes: token.len(),
+                    problem,
+                });
             }
             if token.contains('\n') {
                 let restart = kind == Lexeme::Newline && stack.is_empty() && !declaration;
@@ -391,6 +483,7 @@ impl Function {
 
 #[derive(Default, Debug)]
 pub struct Card {
+    pub fix_offset: Option<usize>,
     pub environment: bool,
     pub reference: Option<String>,
     pub request: Option<(String, String)>,
@@ -522,19 +615,24 @@ impl Source {
     }
 
     fn fix(&self, issue: &Issue) -> Card {
+        let mut card = Card {
+            title: "Syntax error".into(),
+            detail: issue.message(),
+            warning: true,
+            ..Card::default()
+        };
+        let Problem::Delimiter(expected) = issue.problem else {
+            return card;
+        };
         let found = &self.text[issue.byte..issue.byte + 1];
-        let (title, insert) = match issue.expected {
+        let (title, insert) = match expected {
             Some(c) => (format!("Replace {found} with {c}"), c.to_string()),
             None => (format!("Remove {found}"), String::new()),
         };
-        Card {
-            title: "Syntax error".into(),
-            detail: issue.message(),
-            choices: vec![(insert, title)],
-            replace: issue.byte..issue.byte + 1,
-            warning: true,
-            ..Card::default()
-        }
+        card.choices.push((insert, title));
+        card.replace = issue.byte..issue.byte + 1;
+        card.fix_offset = Some(issue.offset);
+        card
     }
 
     pub fn inspect(&self, byte: usize, hover: bool) -> Option<Card> {
@@ -907,6 +1005,50 @@ fn qualified(text: &str, name: Range<usize>) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn syntax_marks_only_the_bad_token_and_keeps_legal_r_gaps() {
+        let mut s = Source::default();
+        for code in [
+            "f(x = )",
+            "f(,x)",
+            "df[,1]",
+            "1 + -2",
+            "1e-3",
+            "for (x in xs) x",
+            "if (x) a else b",
+            "repeat break",
+            "x %abc% y",
+            "x <- a +",
+            "# a b\n'c d'",
+            "x \n y",
+        ] {
+            s.update(code.into());
+            assert!(s.issues.is_empty(), "{code}");
+        }
+        for (code, bad) in [
+            ("sum(1 2)", "2"),
+            ("x <- 1 + * 2", "*"),
+            ("x <- (a+)", ")"),
+            ("x, y", ","),
+            ("f(a +, b)", ","),
+            ("f('🌊' æø)", "æø"),
+        ] {
+            s.update(code.into());
+            let [issue] = &s.issues[..] else {
+                panic!("{code}")
+            };
+            let (start, _, replacement, width) = issue.diagnostic(code);
+            assert_eq!(
+                start,
+                code[..code.find(bad).unwrap()].encode_utf16().count()
+            );
+            assert_eq!(width, bad.encode_utf16().count());
+            assert!(replacement.is_none());
+            assert!(s.inspect(issue.byte, true).unwrap().fix_offset.is_none());
+            assert!(s.paint(0..2).0.contains("class='wave'"));
+        }
+    }
+
     #[test]
     fn edits_keep_the_draft_allocation_and_merge_across_unacknowledged_ranges() {
         let mut s = Source::default();

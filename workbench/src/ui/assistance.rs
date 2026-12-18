@@ -202,18 +202,13 @@ impl Ui {
             snapshot: self.snapshot,
             caret,
             evidence: card.as_ref().map(Card::evidence),
+            fix: card.as_ref().and_then(|c| c.fix_offset),
             environment: card.is_some_and(|c| c.environment),
             errors: changed.then(|| {
                 self.source
                     .issues
                     .iter()
-                    .map(|e| {
-                        (
-                            e.offset,
-                            e.message(),
-                            e.expected.map(|c| c.to_string()).unwrap_or_default(),
-                        )
-                    })
+                    .map(|e| e.diagnostic(&self.source.text))
                     .collect()
             }),
         });

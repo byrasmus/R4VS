@@ -31,6 +31,7 @@ type Feedback = {
   environment: boolean;
   evidence?: string;
   errors: number;
+  syntaxErrors: number;
   fix?: {offset: number; found: string; replacement: string};
 };
 
@@ -188,6 +189,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
         id: target.feedback.evidence ? this.feedbackRevision : undefined,
         version: target.feedback.version,
         delimiterErrors: target.feedback.errors,
+        syntaxErrors: target.feedback.syntaxErrors,
         canFix: !!target.feedback.fix
       };
   }
@@ -927,10 +929,12 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     };
     let applying = false;
     const fixes = new Map<number, NonNullable<Feedback['fix']>>();
+    let syntaxErrors = 0;
     const clearFeedback = () => {
       if (viewer) return;
       this.feedback.delete(panel);
       fixes.clear();
+      syntaxErrors = 0;
       this.diagnostics.delete(doc.uri);
     };
     const changes = viewer
@@ -1190,7 +1194,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             this.broadcast({type: 'clear'});
             break;
           case 'feedback': {
-            const {version, errors, caret, evidence} = message;
+            const {version, errors, caret, evidence, fix} = message;
             if (viewer || applying || version !== doc.version || this.panels.get(panel) !== doc) break;
             this.feedback.delete(panel);
             if (errors != null) {
@@ -1198,22 +1202,30 @@ export class Workbench implements vscode.CustomTextEditorProvider {
               fixes.clear();
               const results = errors.map(entry => {
                 if (!Array.isArray(entry)) throw new Error('Invalid Source finding.');
-                const [offset, description, replacement] = entry;
+                const [offset, description, replacement, width] = entry;
                 if (
                   !Number.isSafeInteger(offset) ||
                   offset < 0 ||
                   typeof description !== 'string' ||
-                  !['', ')', ']', '}'].includes(replacement)
+                  !Number.isSafeInteger(width) ||
+                  width < 1 ||
+                  !Number.isSafeInteger(offset + width) ||
+                  (replacement != null && !['', ')', ']', '}'].includes(replacement))
                 )
                   throw new Error('Invalid Source diagnostic.');
-                const range = new vscode.Range(sourcePosition(doc, offset), sourcePosition(doc, offset + 1));
-                const found = doc.getText(range);
-                if (![')', ']', '}'].includes(found) || found === replacement) throw new Error('Invalid Source range.');
-                fixes.set(offset, {offset, found, replacement});
+                const range = new vscode.Range(sourcePosition(doc, offset), sourcePosition(doc, offset + width));
+                if (!range.isSingleLine || range.end.character - range.start.character !== width)
+                  throw new Error('Invalid Source range.');
+                if (replacement != null) {
+                  const found = doc.getText(range);
+                  if (![')', ']', '}'].includes(found) || found === replacement) throw new Error('Invalid delimiter.');
+                  fixes.set(offset, {offset, found, replacement});
+                }
                 const diagnostic = new vscode.Diagnostic(range, description, vscode.DiagnosticSeverity.Error);
                 diagnostic.source = 'R4VS';
                 return diagnostic;
               });
+              syntaxErrors = results.length;
               this.diagnostics.set(doc.uri, results);
             }
             if (Number.isSafeInteger(caret) && caret >= 0 && (evidence == null || typeof evidence === 'string')) {
@@ -1223,8 +1235,9 @@ export class Workbench implements vscode.CustomTextEditorProvider {
                 version,
                 environment,
                 errors: fixes.size,
+                syntaxErrors,
                 evidence,
-                fix: evidence ? (fixes.get(caret) ?? fixes.get(caret - 1)) : undefined
+                fix: evidence && (fix === caret || fix === caret - 1) ? fixes.get(fix) : undefined
               });
               this.feedbackRevision++;
             }

@@ -25,7 +25,8 @@ enum Action<'a> {
     Feedback {
         snapshot: u32,
         version: u32,
-        errors: Option<Vec<(usize, String, String)>>,
+        errors: Option<Vec<crate::source::Diagnostic>>,
+        fix: Option<usize>,
         caret: Option<usize>,
         evidence: Option<String>,
         environment: bool,

@@ -72,10 +72,11 @@ export async function reopenStartupFiles() {
     vscode.workspace.getConfiguration('workbench').get<Record<string, string>>('editorAssociations') ?? {};
   const failed: string[] = [];
   // Opening a workbench brings it to the front of its group, so each group's active tab goes last.
-  const tabs = vscode.window.tabGroups.all.flatMap(group => [
-    ...group.tabs.filter(tab => !tab.isActive),
-    ...group.tabs.filter(tab => tab.isActive)
-  ]);
+  // Only the tab the user was looking at takes focus, after all others.
+  const groups = vscode.window.tabGroups.all;
+  const tabs = [...groups.filter(group => !group.isActive), ...groups.filter(group => group.isActive)].flatMap(
+    group => [...group.tabs.filter(tab => !tab.isActive), ...group.tabs.filter(tab => tab.isActive)]
+  );
   for (const tab of tabs) {
     if (!(tab.input instanceof vscode.TabInputText) || tab.isDirty || tab.isPinned) continue;
     const uri = tab.input.uri;
@@ -91,14 +92,14 @@ export async function reopenStartupFiles() {
           editor !== 'r4vs.workbench' &&
           vscode.languages.match({pattern: pattern.includes('/') ? pattern : '**/' + pattern}, doc) > 0
       );
-      if (!chosen) await openInWorkbench(uri, tab, !tab.isActive);
+      if (!chosen) await openInWorkbench(uri, tab, !(tab.isActive && tab.group.isActive));
     } catch (error) {
       // VS Code already marks a tab whose file was deleted since the last session.
-      const exists = await vscode.workspace.fs.stat(uri).then(
-        () => true,
-        () => false
+      const deleted = await vscode.workspace.fs.stat(uri).then(
+        () => false,
+        (missing: unknown) => missing instanceof vscode.FileSystemError && missing.code === 'FileNotFound'
       );
-      if (exists) failed.push(`${vscode.workspace.asRelativePath(uri)}: ${String(error)}`);
+      if (!deleted) failed.push(`${vscode.workspace.asRelativePath(uri)}: ${String(error)}`);
     }
   }
   if (failed.length) throw new Error(failed.join('; '));

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod preview;
 mod session;
 mod shiny;
 mod terminal;
@@ -43,6 +44,15 @@ fn launch(
         "r4vsview.so"
     });
     child.env("R4VS_VIEW_LIBRARY", library);
+    r_environment(&mut child, scratch);
+    child
+        .args(["--vanilla", "--slave", "-e", &start])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+}
+
+fn r_environment(child: &mut process::Command, scratch: &Path) {
     // R creates its tempdir before running the helper. Keep it under the
     // session's cleanup boundary even when the child is killed. R disallows spaces here.
     if !scratch.as_os_str().as_encoded_bytes().contains(&b' ') {
@@ -56,11 +66,6 @@ fn launch(
             child.env_remove(key);
         }
     }
-    child
-        .args(["--vanilla", "--slave", "-e", &start])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
 }
 
 // The Windows installer registers R without adding it to PATH.
@@ -120,7 +125,14 @@ fn main() -> io::Result<()> {
     }
     #[cfg(windows)]
     std::fs::create_dir(&scratch)?;
-    let result = run_session(session, marker, &scratch);
+    let result = if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--preview")
+    {
+        preview::run(&scratch, marker)
+    } else {
+        run_session(session, marker, &scratch)
+    };
     std::fs::remove_dir_all(scratch)?;
     result
 }

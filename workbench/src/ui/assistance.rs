@@ -33,7 +33,7 @@ impl Hints {
     }
 }
 
-fn line_height() -> i32 {
+pub(super) fn line_height() -> i32 {
     web_sys::window()
         .unwrap()
         .get_computed_style(&el("script"))

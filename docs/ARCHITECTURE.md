@@ -17,6 +17,12 @@ Microsoft VS Code on workspace host
 
 The workbench is a custom text editor for R scripts. Rust renders the panes with semantic HTML and CSS. TypeScript applies edits to the shared VS Code document and relays messages. The current build uses one interactive R process and supervisor per window, started with the first workbench. A stopped or crashed session is never restarted automatically. R is launched once with --vanilla --slave and a fixed embedded R helper. Code arrives as data over stdin. No project startup files, saved workspaces, socket, public port, cloud or workspace serialization. R evaluates expressions sequentially in .GlobalEnv. The helper has its own environment, plus one attached entry, tools:r4vs, that provides View(). The extension host waits asynchronously. A native agent and a human share all side effects.
 
+## Saved document Viewer
+
+“What failed in my report?” resolves the active workbench panel and its saved .qmd or .Rmd URI, project, session, version and preview generation through native status. An approved Source inspection targets that exact job and its complete output or error. A separately approved refresh or data render uses the same operation as the toolbar. Check the returned generation, saved version and artifact independently in status. A changed document, replaced job, selection, sharing policy or session invalidates approval. Cancel in Viewer. Never forward a draft or cached output to a model on save.
+
+The editor owns its render-on-save switch. Opening and saving request a Pandoc layout preview with execution disabled. A deliberate data run executes knitr in a clean R process with the document directory as its working directory. It can read or write files. Interactive execution stays in the selected session. The Rust worker owns process lifetime and a private in-memory result cache per panel. Reuse requires identical ordered code and YAML. Inline execution requires identical source. External data freshness cannot be inferred. Keep the last usable page with its version during pending work and on errors. Draft output is a reading preview, independent of the final publishing format.
+
 ## Live Source diagnostics and call help
 
 Source checks the draft during the input event. In `data("iris"]` a red wave marks just `]`. Replacing it with `)` removes the wave. Deleting it leaves an open call with argument help. None of these actions waits for save, an idle timer, the extension host, a language server, R or Copilot.

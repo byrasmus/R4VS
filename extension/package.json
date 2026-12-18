@@ -298,6 +298,16 @@
               "minimum": 1,
               "description": "For the current underline or argument, use surface source and feedback.id from idle status with revision. Omit source. Never execute the draft."
             },
+            "preview": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "For my report, Viewer, a failing chunk or .qmd/.Rmd use surface source, session, revision and preview.id from fresh status. Omit source and feedback."
+            },
+            "previewAction": {
+              "type": "string",
+              "enum": ["inspect", "refresh", "data", "cancel", "pause", "resume", "draft", "reuse"],
+              "description": "Inspect the approved preview or error. Data runs all saved code in separate R only on an explicit request. Refresh, draft and reuse never execute code. Pause or resume automatic save previews. Verify new job, version, kind, failed and stale via fresh status."
+            },
             "fixDelimiter": {
               "type": "boolean",
               "description": "Only for a requested correction with feedback.canFix. Show the exact single delimiter edit for approval and check fresh diagnostics afterwards."
@@ -411,6 +421,9 @@
         "selector": [
           {
             "filenamePattern": "*.[rR]"
+          },
+          {
+            "filenamePattern": "*.[qQrR][mM][dD]"
           }
         ],
         "priority": "default"

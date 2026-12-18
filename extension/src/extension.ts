@@ -33,8 +33,11 @@ function activeFile() {
 
 async function setupLayout() {
   let uri = activeFile();
-  if (!uri || !/\.r$/i.test(uri.path)) {
-    const files = await vscode.window.showOpenDialog({canSelectMany: false, filters: {'R script': ['r', 'R']}});
+  if (!uri || !/\.(r|[qr]md)$/i.test(uri.path)) {
+    const files = await vscode.window.showOpenDialog({
+      canSelectMany: false,
+      filters: {'R script or report': ['r', 'R', 'qmd', 'Rmd', 'rmd']}
+    });
     uri = files?.[0];
   }
   if (!uri) return;
@@ -419,7 +422,7 @@ export function activate(context: vscode.ExtensionContext) {
     if (input.source !== undefined) {
       if (input.code !== undefined) throw new Error('Provide either a Source selection or code.');
       checkSharing('source');
-      const target = ui.sourceTarget(input.source);
+      const target = ui.sourceTarget(input.source, true);
       if (!target.code.trim()) throw new Error('Select nonempty R code to run.');
       return target;
     }
@@ -428,6 +431,8 @@ export function activate(context: vscode.ExtensionContext) {
     return {code: input.code};
   }
   type Inspect = {
+    preview?: number;
+    previewAction?: import('./preview').PreviewAction;
     feedback?: number;
     fixDelimiter?: boolean;
     session: string;
@@ -446,6 +451,19 @@ export function activate(context: vscode.ExtensionContext) {
     if (input.session !== toolSession() || (phase === 'start' && busy()) || ui.awaitingInput)
       throw new Error('Busy or stale R session.');
     checkSharing(input.surface);
+    if (input.preview !== undefined || input.previewAction !== undefined) {
+      if (
+        input.surface !== 'source' ||
+        input.source !== undefined ||
+        input.feedback !== undefined ||
+        input.fixDelimiter !== undefined ||
+        !input.previewAction ||
+        !['inspect', 'refresh', 'data', 'cancel', 'pause', 'resume', 'draft', 'reuse'].includes(input.previewAction) ||
+        !input.preview ||
+        ui.report?.status.id !== input.preview
+      )
+        throw new Error('Missing or stale report. Refresh status and select the intended document.');
+    }
     if (input.feedback !== undefined || input.fixDelimiter !== undefined) {
       if (
         input.surface !== 'source' ||
@@ -529,13 +547,18 @@ export function activate(context: vscode.ExtensionContext) {
     checkSharing('shiny');
     return shiny.target(input.action, input.revision);
   }
-  shutdown = stop;
+  shutdown = async () => {
+    ui.closeReports();
+    await stop();
+  };
   context.subscriptions.push(
     vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      ui.resetReports();
       invalidateApprovals();
       void shiny.stop();
     }),
     vscode.workspace.onDidChangeConfiguration(event => {
+      if (event.affectsConfiguration('r4vs.rPath')) ui.resetReports();
       if (['r4vs.agentTools', 'r4vs.sharedSurfaces'].some(key => event.affectsConfiguration(key)))
         invalidateApprovals();
     }),
@@ -583,6 +606,7 @@ export function activate(context: vscode.ExtensionContext) {
           shiny: sharedSurfaces?.includes('shiny') ? shiny.status() : undefined,
           source: sharedSurfaces?.includes('source') ? ui.sourceId : undefined,
           feedback: sharedSurfaces?.includes('source') ? ui.feedbackStatus : undefined,
+          preview: sharedSurfaces?.includes('source') ? ui.report?.status : undefined,
           page: selected?.page,
           total: selected?.total,
           drawingCodeAvailable: !!selected?.code,
@@ -666,6 +690,32 @@ export function activate(context: vscode.ExtensionContext) {
             }
           };
         if (input.surface === 'source') {
+          if (input.previewAction) {
+            const report = ui.report!;
+            const action = input.previewAction;
+            const message = new vscode.MarkdownString().appendText(
+              report.doc.uri.fsPath +
+                ' · version ' +
+                report.doc.version +
+                '\n' +
+                (action === 'data'
+                  ? 'Run the saved document in a clean R process with your permissions, including file and network access. No output is shared by this action.'
+                  : action === 'inspect'
+                    ? (report.status.artifact
+                        ? 'Share the entire preview from version ' +
+                          report.status.artifactVersion +
+                          ' including embedded figures, code, results and any rendering error. '
+                        : 'Share any rendering error. ') + (report.status.stale ? 'This preview is stale.' : '')
+                    : 'Viewer action · ' + action + '. This does not execute document code.')
+            );
+            return {
+              confirmationMessages: {
+                title:
+                  action === 'data' ? 'Execute this report in a separate R process?' : 'Allow report preview action?',
+                message
+              }
+            };
+          }
           if (input.feedback !== undefined) {
             const {doc, feedback} = ui.feedbackTarget(input.feedback, input.fixDelimiter);
             const message = new vscode.MarkdownString().appendText(
@@ -751,6 +801,19 @@ export function activate(context: vscode.ExtensionContext) {
           return toolResult(detail);
         }
         if (input.surface === 'source') {
+          if (input.previewAction) {
+            const report = ui.report!;
+            const approval = approvalRevision;
+            const result = await report.act(input.previewAction, true);
+            if (
+              token.isCancellationRequested ||
+              approval !== approvalRevision ||
+              input.session !== toolSession() ||
+              report !== ui.report
+            )
+              throw new Error('Report changed. Check Viewer before continuing.');
+            return toolResult(result);
+          }
           if (input.feedback !== undefined) {
             const {feedback} = ui.feedbackTarget(input.feedback, input.fixDelimiter);
             if (!input.fixDelimiter) return toolResult({version: feedback.version, evidence: feedback.evidence});

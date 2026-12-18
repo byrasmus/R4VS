@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import type {Reply} from './reply';
 import {EmbeddedTerminal} from './terminal';
+import {DocumentPreview} from './preview';
 import {randomBytes} from 'node:crypto';
 import * as path from 'node:path';
 
@@ -25,7 +26,7 @@ type Filter = {
 };
 export type Selection = {sort?: number; down: boolean; search: string; filters: Filter[]; facet?: number};
 type Window = Selection & {row: number; col: number; full?: boolean};
-type SourceRange = {version: number; start: number; end: number};
+type SourceRange = {version: number; start: number; end: number; chunk?: boolean};
 type Feedback = {
   version: number;
   environment: boolean;
@@ -155,6 +156,21 @@ type Command = {
 type Entry = Command | {type: 'output' | 'error'; text: string};
 
 export class Workbench implements vscode.CustomTextEditorProvider {
+  private reports = new Map<vscode.WebviewPanel, DocumentPreview>();
+  get report() {
+    const tab = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+    if (!(tab instanceof vscode.TabInputCustom) || tab.viewType !== 'r4vs.workbench') return;
+    for (const [panel, report] of this.reports)
+      if (panel.active && panel.visible && this.belongs(report.doc) && report.doc.uri.toString() === tab.uri.toString())
+        return report;
+  }
+  closeReports() {
+    for (const report of this.reports.values()) report.dispose();
+    this.reports.clear();
+  }
+  resetReports() {
+    for (const report of this.reports.values()) report.reset();
+  }
   readonly diagnostics = vscode.languages.createDiagnosticCollection('R4VS');
   private feedback = new Map<vscode.WebviewPanel, Feedback>();
   private feedbackRevision = 0;
@@ -247,7 +263,12 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       range.start >= 0 &&
       range.end > range.start
     ) {
-      this.sourceRanges.set(panel, {version: range.version, start: range.start, end: range.end});
+      this.sourceRanges.set(panel, {
+        version: range.version,
+        start: range.start,
+        end: range.end,
+        chunk: range.chunk === true
+      });
     } else if (!this.sourceRanges.delete(panel)) return;
     if (panel.active) this.sourceRevision++;
   }
@@ -281,10 +302,12 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       return this.sourceRevision;
   }
 
-  sourceTarget(id: number | undefined) {
+  sourceTarget(id: number | undefined, execute = false) {
     const selected = this.selectedSource();
     if (!selected || id === undefined || id !== this.sourceId)
       throw new Error('Missing or changed Source selection. Select the code again and refresh status.');
+    if (/\.[qr]md$/i.test(selected.doc.uri.path) && !selected.range.chunk && execute)
+      throw new Error('Select code inside a single R chunk.');
     return this.sourceText(selected.doc, selected.range);
   }
 
@@ -397,6 +420,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   }
 
   invalidateApprovals() {
+    for (const report of this.reports.values()) report.invalidate();
     this.feedbackRevision++;
     this.revision++;
     this.sourceRevision++;
@@ -881,6 +905,11 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   private connect(doc: vscode.TextDocument, panel: vscode.WebviewPanel, viewer: boolean) {
     // The host assigns the identity. Never accept an owner supplied by the webview.
     const owner = ++this.nextOwner;
+    const report =
+      !viewer && /\.[qr]md$/i.test(doc.uri.path)
+        ? new DocumentPreview(doc, this.root, panel, () => this.connected(panel, doc))
+        : undefined;
+    if (report) this.reports.set(panel, report);
     const releasePrompt = () => {
       this.releaseCallback();
       if (this.prompt?.panel !== panel) return;
@@ -890,6 +919,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     };
     if (panel.active) void vscode.commands.executeCommand('workbench.action.closePanel');
     panel.onDidChangeViewState(() => {
+      report?.invalidate();
       if (!viewer) this.feedbackRevision++;
       if (!viewer) this.sourceRevision++;
     });
@@ -917,7 +947,13 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       if (!opening || bindings.length) send({type: 'shortcuts', bindings});
     };
     const sync = () =>
-      send({type: 'document', text: doc.getText(), version: doc.version, crlf: doc.eol === vscode.EndOfLine.CRLF});
+      send({
+        type: 'document',
+        text: doc.getText(),
+        version: doc.version,
+        crlf: doc.eol === vscode.EndOfLine.CRLF,
+        literate: !!report
+      });
     const preferences = () => {
       const settings = vscode.workspace.getConfiguration('r4vs');
       send({
@@ -941,6 +977,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       ? undefined
       : vscode.workspace.onDidChangeTextDocument(event => {
           if (event.document !== doc || !event.contentChanges.length) return;
+          report?.changed();
           clearFeedback();
           this.selectSource(panel);
           if (!applying) sync();
@@ -989,6 +1026,8 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       send({type: 'state', phase: 'off', session: '', label: '', preserveDraft: true});
     });
     panel.onDidDispose(() => {
+      report?.dispose();
+      this.reports.delete(panel);
       clearFeedback();
       terminal.close(null);
       this.selectSource(panel);
@@ -1021,6 +1060,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             if (!viewer) sync();
             // Start R with the first workbench only. A stopped or crashed session never restarts by itself.
             const start = this.autoStart && this.state.phase === 'off' ? this.start(doc) : undefined;
+            report?.open();
             this.autoStart = false;
             detached = !this.belongs(doc);
             if (!detached) restore();
@@ -1028,6 +1068,15 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             await start;
             break;
           }
+          case 'preview':
+            if (report && panel.active && this.connected(panel, doc)) {
+              try {
+                await report.act(message.action);
+              } catch (error) {
+                void vscode.window.showWarningMessage(String(error));
+              }
+            }
+            break;
           case 'shortcuts':
             if (typeof message.error === 'string') this.reportShortcutError(message.error);
             break;
@@ -1300,7 +1349,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       view === 'workbench' ? `<link rel="stylesheet" href="${asset('node_modules/@xterm/xterm/css/xterm.css')}">` : '';
     return `<!doctype html><html lang="en"><head>
       <meta charset="utf-8">
-      <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}' 'strict-dynamic' 'wasm-unsafe-eval'; connect-src ${web.cspSource}; style-src ${web.cspSource}; style-src-elem ${web.cspSource} 'unsafe-inline'; img-src blob:; form-action 'none'; base-uri 'none'">
+      <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}' 'strict-dynamic' 'wasm-unsafe-eval'; connect-src ${web.cspSource}; style-src ${web.cspSource}; style-src-elem ${web.cspSource} 'unsafe-inline'; img-src blob: data:; form-action 'none'; base-uri 'none'">
       ${terminal}
       <link rel="stylesheet" href="${asset('resources/workbench.css')}">
       </head><body data-view="${view}"><script nonce="${nonce}" type="module" src="${asset('resources/host.js')}"></script></body></html>`;
@@ -1327,6 +1376,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
 
   status(phase: string, label: string, session: string, prompt?: {panel: vscode.WebviewPanel; id: number}) {
     if (this.state.session !== session) {
+      if (this.state.session) this.resetReports();
       this.snapshot++;
       this.feedback.clear();
     }

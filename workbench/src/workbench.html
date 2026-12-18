@@ -25,6 +25,10 @@
 <main id="desk" data-phase="starting">
   <section id="source" aria-label="Source">
     <header id="source-header" role="toolbar" aria-label="Source toolbar">
+      <div id="report-controls" hidden>
+        <button id="preview-refresh" title="Save and update Viewer without executing code"><svg><use href="#i-viewer"/></svg><span id="render-label">Render</span></button>
+        <label title="Automatically update Viewer when this document is saved. Never runs code."><input type="checkbox" role="switch" id="preview-auto" checked>Render on save</label>
+      </div>
       <span class="space"></span>
       <button id="execute" title="Execute line or selection" aria-label="Execute line or selection" disabled><svg><use href="#i-play"/></svg>Run</button>
     </header>
@@ -194,7 +198,24 @@
       <div id="article" tabindex="0"></div>
     </div>
     <div id="viewer" class="panel" role="tabpanel" aria-labelledby="tab-viewer" hidden>
-      <div class="empty"><svg><use href="#i-viewer"/></svg><strong>Viewer</strong><span>Widgets and rendered documents are unavailable in this build.</span></div>
+      <div class="empty" id="viewer-empty"><svg><use href="#i-viewer"/></svg><strong>Viewer</strong><span>Open a .qmd or .Rmd document to preview it here.</span></div>
+      <div id="report-view" hidden>
+        <div class="toolbar" aria-label="Preview controls">
+          <select id="preview-mode" aria-label="Saved document preview" title="Reuse only matching results from this tab. External data may have changed.">
+            <option value="draft">Skip code</option><option value="reuse">Use cache</option>
+          </select>
+          <button id="preview-data" title="Run the saved document in a clean R process with knitr">Run data</button>
+          <button id="preview-cancel" hidden>Cancel</button>
+          <span class="space"></span>
+          <button id="preview-less" aria-label="Zoom out">−</button>
+          <button id="preview-size" title="Reset zoom">100%</button>
+          <button id="preview-more" aria-label="Zoom in">+</button>
+        </div>
+        <div id="preview-state" role="status"></div>
+        <div id="preview-error" role="alert" hidden></div>
+        <button id="preview-jump" hidden>Go to chunk</button>
+        <div id="paper-scroll" tabindex="0" role="region" aria-label="Document preview"><article id="paper" hidden></article></div>
+      </div>
     </div>
   </section>
 </main>

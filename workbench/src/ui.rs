@@ -22,6 +22,9 @@ extern "C" {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Action<'a> {
+    Preview {
+        action: &'a str,
+    },
     Feedback {
         snapshot: u32,
         version: u32,
@@ -43,6 +46,8 @@ enum Action<'a> {
         version: u32,
         start: u32,
         end: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        chunk: Option<bool>,
     },
     Clear {
         session: &'a str,
@@ -305,7 +310,10 @@ enum Message {
         text: String,
         version: u32,
         crlf: bool,
+        #[serde(default)]
+        literate: bool,
     },
+    Preview(report::Preview),
     Ack {
         version: u32,
     },
@@ -420,7 +428,7 @@ struct Ui {
     dirty: Option<crate::source::Edit>,
     selection: Option<(u32, u32, u32)>,
     pending: bool,
-    save: bool,
+    save: Option<Action<'static>>,
     keys: bool,
     shortcuts: Option<Keymap>,
     native_pipe: bool,
@@ -606,6 +614,7 @@ fn set_input(value: &str) {
 }
 
 mod assistance;
+mod report;
 mod viewer;
 use viewer::{column_tools, mode, step, viewer_events};
 
@@ -619,6 +628,11 @@ impl Ui {
                 version: self.version,
                 start,
                 end: if selected { end } else { start },
+                chunk: (selected && self.source.literate).then(|| {
+                    self.source
+                        .code(self.source.byte(start), self.source.byte(end))
+                        .is_some()
+                }),
             });
         }
     }
@@ -639,9 +653,12 @@ impl Ui {
                 text: self.source.inserted(edit),
             });
             self.pending = true;
-        } else if self.save {
-            self.save = false;
-            send(Action::Save);
+            if self.source.literate {
+                disabled("preview-data", true);
+                disabled("preview-mode", true);
+            }
+        } else if let Some(action) = self.save.take() {
+            send(action);
         }
     }
 
@@ -650,22 +667,35 @@ impl Ui {
             return;
         }
         let editor = area(if source { "script" } else { "input" });
-        let value = editor.value();
-        let (code, next) = if source {
-            execution(
-                &value,
-                editor.selection_start().unwrap().unwrap(),
-                editor.selection_end().unwrap().unwrap(),
+        let (code, draft, next) = if source {
+            if self.source.text.is_empty() {
+                return;
+            }
+            let start = editor.selection_start().unwrap().unwrap();
+            let end = editor.selection_end().unwrap().unwrap();
+            let Some(range) = self
+                .source
+                .code(self.source.byte(start), self.source.byte(end))
+            else {
+                el("state").set_inner_text("Place the cursor inside one R chunk");
+                return;
+            };
+            let offset = self.source.offset(range.start) as u32;
+            let (code, next) = execution(
+                &self.source.text[range],
+                start - offset,
+                end - offset,
                 advance,
-            )
+            );
+            (code.to_owned(), String::new(), next.map(|n| n + offset))
         } else {
-            (value.as_str(), None)
+            let value = editor.value();
+            (value.clone(), value, None)
         };
         if code.trim().is_empty() && self.continuation.is_none() {
             return;
         }
-        let draft = if source { String::new() } else { value.clone() };
-        self.submit(code, draft);
+        self.submit(&code, draft);
         if let Some(n) = next {
             editor.set_selection_range(n, n).unwrap();
         }
@@ -1524,11 +1554,17 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 ui.sharing_status();
             }
         }
+        Message::Preview(preview) => preview.show(ui.pending),
         Message::Document {
             text,
             version,
             crlf,
+            literate,
         } => {
+            if literate && !ui.source.literate {
+                ui.source.literate = true;
+                report::open();
+            }
             let text = if crlf || text.contains('\r') {
                 text.replace("\r\n", "\n").replace('\r', "\n")
             } else {
@@ -1873,7 +1909,9 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             ..
         } => {
             ui.plot(id, png, page, total, shared);
-            show("plots");
+            if !ui.source.literate || el("viewer").hidden() {
+                show("plots");
+            }
         }
         Message::PlotStatus { text } => el("plot-status").set_inner_text(&text),
         Message::Detail {
@@ -2149,8 +2187,17 @@ fn keyboard(event: KeyboardEvent) {
             }
         }
         ("topic", "Enter") => ask_help(field("topic").value().trim()),
+        ("script", "K" | "k")
+            if profile
+                && modifiers == (SHIFT | if mac_client() { META } else { CTRL })
+                && UI.with_borrow(|ui| ui.source.literate) =>
+        {
+            report::refresh()
+        }
         ("script", "s") if ctrl => UI.with_borrow_mut(|ui| {
-            ui.save = true;
+            if ui.save.is_none() {
+                ui.save = Some(Action::Save);
+            }
             ui.sync_edit();
         }),
         ("answer", "Enter")
@@ -2500,6 +2547,7 @@ pub fn mount() {
         UI.with_borrow(Ui::environment)
     });
     assistance::mount();
+    report::mount();
     listen(&el("input"), "input", |_: web_sys::Event| {
         let session = el("session");
         session.set_scroll_top(session.scroll_height());

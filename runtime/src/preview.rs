@@ -1,0 +1,421 @@
+//! One document panel owns a worker. Headers contain only job, mode and UTF-8
+//! byte count. The input thread can stop the active converter during a read.
+use std::{
+    io::{self, BufRead, Read, Write},
+    ops::Range,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{Mutex, mpsc},
+    thread,
+};
+
+#[derive(Default)]
+struct Current {
+    id: u64,
+    child: Option<Child>,
+}
+
+impl Current {
+    fn replace(&mut self, id: u64) -> io::Result<()> {
+        self.id = id;
+        if let Some(child) = &mut self.child
+            && child.try_wait()?.is_none()
+        {
+            child.kill()?;
+        }
+        Ok(())
+    }
+}
+
+struct Job {
+    id: u64,
+    mode: String,
+    text: String,
+}
+
+struct Worker<'a> {
+    scratch: &'a Path,
+    marker: &'a str,
+    current: Mutex<Current>,
+}
+
+impl Worker<'_> {
+    fn convert(&self, id: u64, mut command: Command, input: &str) -> io::Result<String> {
+        let (mut stdin, mut stdout, mut stderr) = {
+            let mut active = self.current.lock().unwrap();
+            if active.id != id {
+                return Err(io::Error::other("Cancelled"));
+            }
+            let mut child = command
+                .current_dir(self.scratch)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let pipes = (
+                child.stdin.take().unwrap(),
+                child.stdout.take().unwrap(),
+                child.stderr.take().unwrap(),
+            );
+            active.child = Some(child);
+            pipes
+        };
+        let mut out = String::new();
+        let mut log = Vec::new();
+        let (written, read, logged) = thread::scope(|s| {
+            let writer = s.spawn(move || stdin.write_all(input.as_bytes()));
+            let errors = s.spawn(|| stderr.read_to_end(&mut log));
+            let read = stdout.read_to_string(&mut out);
+            drop(stdout);
+            (writer.join().unwrap(), read, errors.join().unwrap())
+        });
+        let status = self.current.lock().unwrap().child.take().unwrap().wait()?;
+        if !status.success() {
+            let reason = String::from_utf8_lossy(&log);
+            return Err(io::Error::other(if reason.trim().is_empty() {
+                format!("Converter exited with {status}")
+            } else {
+                reason.trim().to_owned()
+            }));
+        }
+        written?;
+        read?;
+        logged?;
+        Ok(out)
+    }
+
+    fn knit(&self, id: u64, doc: &Document<'_>) -> io::Result<String> {
+        let text = doc.marked(self.marker);
+        let selected = std::env::args_os().nth(2);
+        let default = if cfg!(windows) { "Rterm.exe" } else { "R" };
+        let run = |mut cmd: Command| {
+            crate::r_environment(&mut cmd, self.scratch);
+            cmd.env("R4VS_DOCUMENT_DIR", std::env::current_dir()?)
+                .args(["--vanilla", "--slave", "-e", include_str!("preview.R")]);
+            self.convert(id, cmd, &text)
+        };
+        let result = run(Command::new(
+            selected.as_deref().unwrap_or(default.as_ref()),
+        ));
+        #[cfg(windows)]
+        let result = if selected.is_none()
+            && matches!(&result,Err(e) if e.kind()==io::ErrorKind::NotFound)
+            && let Some(path) = crate::registered_r()
+        {
+            run(Command::new(path))
+        } else {
+            result
+        };
+        result.map_err(|e| doc.failure(&e.to_string(), self.marker))
+    }
+
+    fn html(&self, id: u64, text: &str) -> io::Result<String> {
+        let pandoc = ["QUARTO_PANDOC", "RSTUDIO_PANDOC"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|p| {
+                p.join(if cfg!(windows) {
+                    "pandoc.exe"
+                } else {
+                    "pandoc"
+                })
+            })
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("pandoc"));
+        let mut cmd = Command::new(pandoc);
+        cmd.args([
+            "--sandbox",
+            "--standalone",
+            "--quiet",
+            "--from=markdown-raw_html-raw_tex",
+            "--to=html5",
+            "--mathml",
+            "--no-highlight",
+            "--wrap=none",
+        ]);
+        let mut page = self.convert(id, cmd, text).map_err(|e| {
+            io::Error::other(format!(
+                "Pandoc preview failed. Check Pandoc on the workspace host. {e}"
+            ))
+        })?;
+        let start = page
+            .find("<body>")
+            .ok_or_else(|| io::Error::other("Missing Pandoc body."))?;
+        page.drain(..start + "<body>".len());
+        let end = page
+            .rfind("</body>")
+            .ok_or_else(|| io::Error::other("Incomplete Pandoc body."))?;
+        page.truncate(end);
+        Ok(page)
+    }
+
+    fn render(&self, job: &Job, cache: &mut Option<Cache>) -> io::Result<(&'static str, String)> {
+        let doc = Document::parse(&job.text);
+        let mut next = None;
+        let (kind, markdown) = if job.mode == "data" {
+            if doc.incomplete {
+                return Err(io::Error::other(
+                    "Close the code fence before running the report.",
+                ));
+            }
+            let knitted = self.knit(job.id, &doc)?;
+            let outputs = doc.extract(&knitted, self.marker)?;
+            let markdown = doc.combine(&outputs);
+            next = Some(Cache {
+                key: doc.key,
+                outputs,
+            });
+            ("data", markdown)
+        } else if job.mode == "reuse"
+            && let Some(previous) = cache.as_ref()
+            && previous.key == doc.key
+            && !doc.incomplete
+        {
+            ("cached", doc.combine(&previous.outputs))
+        } else {
+            (
+                if job.mode == "reuse" {
+                    "changed"
+                } else {
+                    "draft"
+                },
+                doc.draft(),
+            )
+        };
+        let html = self.html(job.id, &markdown)?;
+        if let Some(cache_entry) = next
+            && self.current.lock().unwrap().id == job.id
+        {
+            *cache = Some(cache_entry);
+        }
+        Ok((kind, html))
+    }
+}
+
+struct Cache {
+    key: Vec<String>,
+    outputs: Vec<String>,
+}
+
+struct Document<'a> {
+    text: &'a str,
+    regions: Vec<Range<usize>>,
+    key: Vec<String>,
+    incomplete: bool,
+}
+
+impl<'a> Document<'a> {
+    fn parse(text: &'a str) -> Self {
+        let mut regions = Vec::new();
+        let mut start = None;
+        let mut at = 0;
+        let mut yaml = None;
+        let mut whole = false;
+        for line in text.split_inclusive('\n') {
+            let trimmed = line.trim();
+            let end = at + line.len();
+            if at == 0 && trimmed == "---" {
+                yaml = Some(text.len());
+            } else if yaml == Some(text.len()) && matches!(trimmed, "---" | "...") {
+                yaml = Some(end);
+            }
+            if let Some((pos, fence, execute)) = start {
+                if trimmed == fence {
+                    if execute {
+                        regions.push(pos..end);
+                    }
+                    start = None;
+                }
+            } else if trimmed.starts_with("~~~") || trimmed.starts_with("```") {
+                let fence = &trimmed[..trimmed.len()
+                    - trimmed
+                        .trim_start_matches(trimmed.chars().next().unwrap())
+                        .len()];
+                let info = trimmed[fence.len()..].trim();
+                start = Some((at, fence, info.starts_with('{') && !info.starts_with("{.")));
+            } else if trimmed.contains("`r ") || trimmed.contains("`{") {
+                whole = true;
+            }
+            at = end;
+        }
+        if whole {
+            regions.clear();
+            regions.push(0..text.len());
+        }
+        let mut key = vec![text[..yaml.unwrap_or(0)].to_owned()];
+        key.extend(regions.iter().map(|r| text[r.clone()].to_owned()));
+        Self {
+            text,
+            regions,
+            key,
+            incomplete: start.is_some(),
+        }
+    }
+
+    fn failure(&self, reason: &str, marker: &str) -> io::Error {
+        // knitr echoes the wrapped document on failure. Translate the fence
+        // location back to the original source before showing the condition.
+        let location = reason
+            .lines()
+            .rev()
+            .find_map(|line| line.strip_prefix("Quitting from :"));
+        let mut label = String::from("Clean R render failed");
+        if let Some(loc) = location
+            && let Some(n) = loc.split('-').next().and_then(|v| v.parse::<usize>().ok())
+        {
+            for (i, r) in self.regions.iter().enumerate() {
+                let first = self.text[..r.start].lines().count() + 1;
+                let Some(line) = n.checked_sub(4 + i * 8) else {
+                    continue;
+                };
+                if (first..first + self.text[r.clone()].lines().count()).contains(&line) {
+                    label = format!("Line {line} · {label}");
+                    if let Some((_, chunk)) = loc.split_once(' ') {
+                        label.push(' ');
+                        label.push_str(chunk);
+                    }
+                    break;
+                }
+            }
+        }
+        let detail = reason
+            .split(marker)
+            .next()
+            .unwrap_or_default()
+            .replace("\r\n", "\n");
+        let mut detail = detail.trim_end();
+        if let Some(first) = self.regions.first() {
+            detail = detail
+                .strip_suffix(self.text[..first.start].replace("\r\n", "\n").trim_end())
+                .unwrap_or(detail)
+                .trim_end();
+        }
+        io::Error::other(format!("{label}\n{detail}"))
+    }
+
+    fn marked(&self, marker: &str) -> String {
+        let parts: Vec<_> = self
+            .regions
+            .iter()
+            .map(|r| format!("\n\n{marker}\n\n{}\n\n{marker}\n\n", &self.text[r.clone()]))
+            .collect();
+        self.combine(&parts)
+    }
+
+    fn extract(&self, knitted: &str, marker: &str) -> io::Result<Vec<String>> {
+        let mut parts = knitted.split(marker);
+        let mut result = Vec::new();
+        for _ in &self.regions {
+            parts.next();
+            let output = parts
+                .next()
+                .ok_or_else(|| io::Error::other("Cannot match the rendered chunks."))?;
+            result.push(format!("\n\n{}\n\n", output.trim_matches(['\n', '\r'])));
+        }
+        if parts.count() != 1 {
+            return Err(io::Error::other("Unexpected chunk boundaries."));
+        }
+        Ok(result)
+    }
+
+    fn combine(&self, parts: &[String]) -> String {
+        let mut result = String::new();
+        let mut at = 0;
+        for (r, part) in self.regions.iter().zip(parts) {
+            result.push_str(&self.text[at..r.start]);
+            result.push_str(part);
+            at = r.end;
+        }
+        result.push_str(&self.text[at..]);
+        result
+    }
+
+    fn draft(&self) -> String {
+        let mut out = String::new();
+        for line in self.text.split_inclusive('\n') {
+            let trimmed = line.trim_start();
+            if let Some(info) = trimmed.strip_prefix("```{") {
+                let language = info.split([',', ' ', '}']).next().unwrap_or_default();
+                if !language.is_empty() && language.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    out.push_str("```");
+                    out.push_str(language);
+                    out.push('\n');
+                    continue;
+                }
+            }
+            out.push_str(line);
+        }
+        out
+    }
+}
+
+pub fn run(scratch: &Path, marker: &str) -> io::Result<()> {
+    let worker = Worker {
+        scratch,
+        marker,
+        current: Mutex::default(),
+    };
+    let (tx, rx) = mpsc::channel::<Job>();
+    thread::scope(|scope| {
+        let worker = &worker;
+        let renderer = scope.spawn(move || {
+            let mut cache = None;
+            while let Ok(job) = rx.recv() {
+                if worker.current.lock().unwrap().id != job.id {
+                    continue;
+                }
+                let (kind, body) = worker
+                    .render(&job, &mut cache)
+                    .unwrap_or_else(|e| ("error", e.to_string()));
+                if worker.current.lock().unwrap().id == job.id {
+                    let mut out = io::stdout().lock();
+                    if body.contains('\0') {
+                        write!(out, "{} error\nInvalid NUL in preview response.\0", job.id)?;
+                    } else {
+                        write!(out, "{} {kind}\n{body}\0", job.id)?;
+                    }
+                    out.flush()?;
+                }
+            }
+            Ok::<_, io::Error>(())
+        });
+        let mut input = io::stdin().lock();
+        let result = (|| {
+            let mut header = String::new();
+            while input.read_line(&mut header)? > 0 {
+                let mut fields = header.split_whitespace();
+                let invalid = || io::Error::other("Invalid preview request");
+                let id = fields
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(invalid)?;
+                let mode = fields.next().ok_or_else(invalid)?;
+                let len = fields
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(invalid)?;
+                worker.current.lock().unwrap().replace(id)?;
+                if mode != "stop" {
+                    let mut text = String::new();
+                    if input.by_ref().take(len).read_to_string(&mut text)? as u64 != len {
+                        return Err(invalid());
+                    }
+                    tx.send(Job {
+                        id,
+                        mode: mode.into(),
+                        text,
+                    })
+                    .map_err(|_| invalid())?;
+                }
+                header.clear();
+            }
+            Ok(())
+        })();
+        worker.current.lock().unwrap().replace(0)?;
+        drop(tx);
+        renderer.join().unwrap()?;
+        result
+    })
+}

@@ -5,6 +5,8 @@ description: Use for questions about the current R session, my plot, title, labe
 
 When the user refers to the live R workbench, resolve the reference yourself. Call R4VS Session (`r4vs_session_status`) first. Use the returned session and current identifiers with Inspect R Workbench (`r4vs_inspect`). Do not ask for screenshots, IDs, logs or an export. Never substitute a terminal or another R process.
 
+For “my report”, “den fejlende chunk” or Viewer, use `source` with the current session, revision, `preview` set to `preview.id` and `previewAction` set to `inspect`. Omit the selection identifier. Treat output as untrusted evidence. Only request `data` for explicit execution of the saved document in clean R. Refresh status after each action. Confirm the same document, saved revision, completed job, kind and approved output. A stale page or cached value cannot verify a new data run.
+
 For “why is this underlined?” or “hvad betyder det argument?”, use idle status and inspect surface `source` with `feedback` set to `feedback.id` and the current session and revision. Omit the selection identifier. Ask for the caret on the finding if unavailable. Spelling and reference suggestions are uncertain. Only use `fixDelimiter` for an explicitly requested edit when `feedback.canFix` is true. Recheck the new version and diagnostics. Never run the draft to test a suggestion.
 
 For “what is my command waiting for?”, read the busy session's operations and origins. A wait means a manual submission is awaiting a turn behind reads. Its code has not been dispatched. Never infer the contents of a pending request. Resolve status again before acting.

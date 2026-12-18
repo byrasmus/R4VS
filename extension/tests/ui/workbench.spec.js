@@ -58,6 +58,7 @@ test.beforeEach(async ({page}) => {
         } else if (
           [
             'selection',
+            'preview',
             'execute',
             'respond',
             'detail',
@@ -76,6 +77,65 @@ test.beforeEach(async ({page}) => {
   });
   await page.goto('https://r4vs.test/');
   await expect(page.locator('#desk')).toHaveAttribute('data-phase', 'ready');
+});
+
+test('report preview keeps the last page, blocks active markup and toggles in Source', async ({page}) => {
+  const post = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
+  const state = {
+    type: 'preview',
+    name: 'rapport.Rmd',
+    saved: true,
+    auto: true,
+    reuse: false,
+    running: false,
+    stale: false,
+    data: false,
+    kind: 'draft'
+  };
+  await post({type: 'document', version: 1, crlf: false, literate: true, text: 'Dansk )\n'});
+  const source = page.locator('#script');
+  await source.focus();
+  await post({
+    ...state,
+    html: '<header><h1>Øer</h1></header><math display="block"><mi>x</mi></math><script>window.injected=true</script><img src="https://invalid/" onerror="alert(1)"><a id="bad" href="javascript:void()">Link</a>'
+  });
+  await expect(source).toBeFocused();
+  await post({type: 'plot', id: 41, page: 1, total: 1, shared: false, png: new Uint8Array([0])});
+  await expect(page.locator('#preview-refresh')).toHaveText('Knit');
+  await expect(page.locator('#paper h1')).toHaveText('Øer');
+  await expect(page.locator('#paper math')).toBeVisible();
+  await expect(page.locator('#paper :is([href], [id], [src], [onerror],script)')).toHaveCount(0);
+  await source.press('Control+Enter');
+  await expect(page.locator('#state')).toContainText('inside one R chunk');
+  const control = page.getByRole('switch', {name: 'Render on save'});
+  await control.click();
+  expect(await page.evaluate(() => window.preview.action)).toBe('pause');
+  await post({...state, auto: false, stale: true});
+  await expect(control).not.toBeChecked();
+  await page.locator('#tab-plots').click();
+  await page.evaluate(() => {
+    window.holdEdit = true;
+  });
+  await source.fill('Ny tekst');
+  await page.locator('#preview-refresh').click();
+  await expect(page.locator('#preview-state')).toContainText('Waiting for edits');
+  expect(await page.evaluate(() => window.preview.action)).toBe('pause');
+  await post({type: 'ack', version: 2});
+  expect(await page.evaluate(() => window.preview.action)).toBe('refresh');
+  await post({...state, running: true, stale: true});
+  await expect(page.locator('#preview-state')).toContainText('earlier preview');
+  await page.locator('#preview-cancel').click();
+  expect(await page.evaluate(() => window.preview.action)).toBe('cancel');
+  await post({...state, stale: true, error: 'Line 1 · Clean R render failed'});
+  await expect(page.locator('#preview-error')).toContainText('Clean R render failed');
+  await page.locator('#preview-jump').click();
+  await expect(source).toBeFocused();
+  await expect(page.locator('#paper h1')).toBeVisible();
+  await post({...state, html: '<h1>Ny side</h1>'});
+  await expect(page.locator('#preview-error')).toBeHidden();
+  await expect(page.locator('#paper h1')).toHaveText('Ny side');
+  await page.locator('#preview-more').click();
+  await expect(page.locator('#preview-size')).toHaveText('110%');
 });
 
 test('Explorer shortcut preserves the output selection and Console draft', async ({page}) => {

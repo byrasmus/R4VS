@@ -1,0 +1,82 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {spawn, spawnSync} = require('node:child_process');
+const {once} = require('node:events');
+const fs = require('node:fs');
+const path = require('node:path');
+const build = process.env.R4VS_TEST_OUT || path.join(__dirname, '../out');
+const binary = path.join(build, process.platform === 'win32' ? 'r4vs-runtime.exe' : 'r4vs-runtime');
+
+test('report preview skips code, reuses only matching results and recovers after failure and stop', async t => {
+  const cwd = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'r4vs-report-'));
+  const child = spawn(binary, ['--preview'], {cwd, stdio: ['pipe', 'pipe', 'inherit']});
+  const exited = once(child, 'close');
+  t.after(async () => {
+    try {
+      child.stdin.end();
+      assert.deepEqual(await exited, [0, null]);
+    } finally {
+      fs.rmSync(cwd, {recursive: true, force: true});
+    }
+  });
+  const stream = child.stdout.setEncoding('utf8')[Symbol.asyncIterator]();
+  let id = 0;
+  function send(mode, text = '') {
+    child.stdin.write(++id + ' ' + mode + ' ' + Buffer.byteLength(text) + '\n' + text);
+  }
+  async function render(mode, text, expected) {
+    send(mode, text);
+    let response = '';
+    while (!response.endsWith('\0')) {
+      const part = await stream.next();
+      assert.equal(part.done, false, 'Preview closed early');
+      response += part.value;
+    }
+    const header = response.slice(0, response.indexOf('\n'));
+    const output = response.slice(header.length + 1, -1);
+    if (header !== id + ' ' + expected) throw Error(header + ' ' + output);
+    return output;
+  }
+  const doc = fs.readFileSync(path.resolve(__dirname, '../../fixtures/report.qmd'), 'utf8');
+  if (
+    spawnSync('pandoc', ['--version']).error?.code === 'ENOENT' &&
+    !process.env.QUARTO_PANDOC &&
+    !process.env.RSTUDIO_PANDOC
+  )
+    return t.skip('Pandoc is required on the workspace host.');
+  const draft = await render('draft', doc.replace('print(6*7)', 'stop("should not run")'), 'draft');
+  assert.match(draft, /Opgørelse/);
+  assert.match(draft, /<mfrac>/);
+  assert.doesNotMatch(draft, /data:image/);
+  const dataProbe = spawnSync('Rscript', [
+    '--vanilla',
+    '-e',
+    'quit(status=as.integer(!requireNamespace("knitr",quietly=TRUE)))'
+  ]);
+  if (dataProbe.status === 1) return t.skip('Install knitr for the clean data run.');
+  const output = await render('data', doc, 'data');
+  assert.match(output, /\[1\] 42/);
+  assert.match(output, /data:image\/png;base64,/);
+  const cached = await render('reuse', doc.replace('Resultater', 'Ny tekst'), 'cached');
+  assert.match(cached, /Ny tekst/);
+  assert.match(cached, /\[1\] 42/);
+  for (const changed of [doc.replace('6*7', '13*8'), doc.replace('Opgørelse', 'Anden titel')])
+    assert.doesNotMatch(await render('reuse', changed, 'changed'), /data:image|\[1\] 42/);
+  const error = await render('data', doc.replace('print(6*7)', 'stop("quiet please")'), 'error');
+  assert.match(error, /Line 9.*sample[^]*quiet please/);
+  assert.doesNotMatch(error, /Opgørelse/);
+  const inline = 'Value `r 6*7`';
+  assert.match(await render('data', inline, 'data'), /Value 42/);
+  assert.doesNotMatch(await render('reuse', 'New ' + inline, 'changed'), /Value 42/);
+  const watcher = fs.watch(cwd);
+  try {
+    const started = once(watcher, 'change', {signal: AbortSignal.timeout(15000)});
+    send('data', doc.replace('print(6*7)', 'file.create("running"); Sys.sleep(30)'));
+    await started;
+    assert.ok(fs.existsSync(path.join(cwd, 'running')));
+    send('stop');
+  } finally {
+    watcher.close();
+  }
+  assert.match(await render('draft', doc, 'draft'), /Opgørelse/);
+});

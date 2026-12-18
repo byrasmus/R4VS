@@ -113,6 +113,8 @@ struct Line {
 #[derive(Default)]
 pub struct Source {
     pub text: String,
+    pub literate: bool,
+    chunks: Vec<Range<usize>>,
     lines: Vec<Line>,
     pub issues: Vec<Issue>,
     functions: Vec<(usize, Function)>,
@@ -202,8 +204,28 @@ impl Source {
         if self.offset(start) != from || self.offset(stop) != to {
             return None;
         }
+        // Most report edits only move the following chunks. Rescan when a
+        // line break or a changed fence could alter the language boundary.
+        let prose = self.literate
+            && !insert.contains('\n')
+            && self.row(start) == self.row(stop)
+            && self.code(start, start).is_none()
+            && !self.fence_line(start)
+            && !(start == old_len && self.chunks.last().is_some_and(|r| r.end == start));
         self.text.replace_range(start..stop, insert);
-        self.rescan(old_len, start, old_len - stop);
+        if prose && !self.fence_line(start) {
+            let bytes = self.text.len() as isize - old_len as isize;
+            let delta = end as isize - to as isize;
+            let resume = self.row(start) + 1;
+            self.shift_suffix(stop, resume, bytes, delta);
+            let next = self.chunks.partition_point(|r| r.start < stop);
+            for r in &mut self.chunks[next..] {
+                r.start = r.start.saturating_add_signed(bytes);
+                r.end = r.end.saturating_add_signed(bytes);
+            }
+        } else {
+            self.rescan(old_len, start, old_len - stop);
+        }
         Some(Edit { from, to, end })
     }
 
@@ -241,11 +263,66 @@ impl Source {
         })
     }
 
+    pub fn code(&self, start: usize, end: usize) -> Option<Range<usize>> {
+        if !self.literate {
+            return Some(0..self.text.len());
+        }
+        self.chunks
+            .get(self.chunks.partition_point(|r| r.end <= start))
+            .filter(|r| r.contains(&start) && end <= r.end)
+            .cloned()
+    }
+
+    fn fence_line(&self, at: usize) -> bool {
+        let rest = &self.text[self.lines[self.row(at)].byte..];
+        let line = rest.split('\n').next().unwrap_or_default().trim_start();
+        line.starts_with("```") || line.starts_with("~~~")
+    }
+
+    fn index_chunks(&mut self) {
+        self.chunks.clear();
+        let mut fence = None;
+        let mut at = 0;
+        for line in self.text.split_inclusive('\n') {
+            let trimmed = line.trim();
+            if let Some((marker, start, r)) = fence {
+                if trimmed == marker {
+                    if r {
+                        self.chunks.push(start..at);
+                    }
+                    fence = None;
+                }
+            } else if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                let info = trimmed.trim_start_matches(trimmed.chars().next().unwrap());
+                let lang = info
+                    .trim_start()
+                    .strip_prefix('{')
+                    .and_then(|s| s.split([',', ' ', '}', '\t']).next());
+                fence = Some((
+                    &trimmed[..trimmed.len() - info.len()],
+                    at + line.len(),
+                    lang.is_some_and(|s| s.eq_ignore_ascii_case("r")),
+                ));
+            }
+            at += line.len();
+        }
+        if let Some((_, start, true)) = fence {
+            self.chunks.push(start..at);
+        }
+    }
+
     // Only resume at a newline outside all strings and delimiters. A quote edit
     // can change the meaning of every subsequent line, even with identical text.
     fn rescan(&mut self, old_len: usize, prefix: usize, suffix: usize) {
+        if self.literate {
+            self.index_chunks();
+        }
         let text = &self.text;
-        let start = self.restart(self.row(prefix));
+        let start = if self.literate {
+            0
+        } else {
+            self.restart(self.row(prefix))
+        };
         let first = self.row(start);
         let mut lines = Vec::new();
         let mut errors = Vec::new();
@@ -258,9 +335,32 @@ impl Source {
         let mut delta = 0;
         let mut line_start = start;
         let mut declaration = false;
-        for (r, kind) in lex(&text[start..]) {
+        // A fence edit can change the language of every following line. Keep
+        // prose as a single gap between independent R lexer runs.
+        let mut previous = 0;
+        let tail = text.len()..text.len();
+        let report = self.chunks.iter().chain([&tail]).flat_map(|chunk| {
+            let gap = previous..chunk.start;
+            previous = chunk.end;
+            std::iter::once((gap, Lexeme::Space)).chain(
+                lex(&text[chunk.clone()])
+                    .map(move |(r, k)| (r.start + chunk.start..r.end + chunk.start, k)),
+            )
+        });
+        let tokens = (!self.literate)
+            .then(|| lex(&text[start..]))
+            .into_iter()
+            .flatten()
+            .chain(self.literate.then_some(report).into_iter().flatten());
+        for (r, kind) in tokens {
             let at = start + r.start;
             let token = &text[at..start + r.end];
+            let prose = kind == Lexeme::Space && token.contains('\n');
+            if prose {
+                syntax = Syntax::default();
+                stack.clear();
+                declaration = false;
+            }
             if !matches!(kind, Lexeme::Space | Lexeme::Newline) {
                 declaration = false;
             }
@@ -292,7 +392,7 @@ impl Source {
                 });
             }
             if token.contains('\n') {
-                let restart = kind == Lexeme::Newline && stack.is_empty() && !declaration;
+                let restart = prose || kind == Lexeme::Newline && stack.is_empty() && !declaration;
                 for (i, c) in token.char_indices() {
                     offset += c.len_utf16();
                     if c == '\n' {
@@ -304,7 +404,7 @@ impl Source {
                         });
                     }
                 }
-                if restart && line_start >= text.len() - suffix {
+                if !self.literate && restart && line_start >= text.len() - suffix {
                     let before = old_len - (text.len() - line_start);
                     if let Ok(index) = self.lines.binary_search_by_key(&before, |l| l.byte)
                         && self.lines[index].restart
@@ -320,26 +420,33 @@ impl Source {
             }
         }
         let bytes = text.len() as isize - old_len as isize;
-        if bytes != 0 || delta != 0 {
-            for l in &mut self.lines[resume..] {
-                l.byte = l.byte.saturating_add_signed(bytes);
-                l.offset = l.offset.saturating_add_signed(delta);
-            }
-        }
-        self.lines.splice(first + 1..resume, lines);
         let from = self.issues.partition_point(|e| e.byte < start);
         let to = self.issues.partition_point(|e| e.byte < end);
-        for e in &mut self.issues[to..] {
+        let funcs = self.functions.partition_point(|(at, _)| *at < start)
+            ..self.functions.partition_point(|(at, _)| *at < end);
+        self.shift_suffix(end, resume, bytes, delta);
+        self.lines.splice(first + 1..resume, lines);
+        self.issues.splice(from..to, errors);
+        self.functions.splice(funcs, functions);
+    }
+
+    fn shift_suffix(&mut self, end: usize, resume: usize, bytes: isize, delta: isize) {
+        if bytes == 0 && delta == 0 {
+            return;
+        }
+        for l in &mut self.lines[resume..] {
+            l.byte = l.byte.saturating_add_signed(bytes);
+            l.offset = l.offset.saturating_add_signed(delta);
+        }
+        let first = self.issues.partition_point(|e| e.byte < end);
+        for e in &mut self.issues[first..] {
             e.byte = e.byte.saturating_add_signed(bytes);
             e.offset = e.offset.saturating_add_signed(delta);
         }
-        self.issues.splice(from..to, errors);
-        let from = self.functions.partition_point(|(at, _)| *at < start);
-        let to = self.functions.partition_point(|(at, _)| *at < end);
-        for (at, _) in &mut self.functions[to..] {
+        let first = self.functions.partition_point(|(at, _)| *at < end);
+        for (at, _) in &mut self.functions[first..] {
             *at = at.saturating_add_signed(bytes);
         }
-        self.functions.splice(from..to, functions);
     }
 
     pub fn paint(&self, rows: Range<usize>) -> (String, String) {
@@ -348,11 +455,37 @@ impl Source {
         }
         let start = self.restart(rows.start);
         let end = self.lines.get(rows.end).map_or(self.text.len(), |l| l.byte);
-        let html = paint_tokens(
-            &self.text[start..end],
-            self.lines[rows.start].byte - start..end - start,
-            Some((self, start)),
-        );
+        let html = if self.literate {
+            let mut cursor = self.lines[rows.start].byte;
+            let mut html = String::new();
+            for chunk in &self.chunks {
+                if chunk.end <= cursor {
+                    continue;
+                }
+                if chunk.start >= end {
+                    break;
+                }
+                if cursor < chunk.start {
+                    html.push_str(&super::escape(&self.text[cursor..chunk.start]));
+                }
+                let a = chunk.start.max(start);
+                let b = chunk.end.min(end);
+                html.push_str(&paint_tokens(
+                    &self.text[a..b],
+                    cursor.saturating_sub(a)..b - a,
+                    Some((self, a)),
+                ));
+                cursor = b;
+            }
+            html.push_str(&super::escape(&self.text[cursor..end]));
+            html
+        } else {
+            paint_tokens(
+                &self.text[start..end],
+                self.lines[rows.start].byte - start..end - start,
+                Some((self, start)),
+            )
+        };
         let numbers = (rows.start + 1..=rows.end.min(self.lines.len()))
             .map(|i| i.to_string())
             .collect::<Vec<_>>()
@@ -636,6 +769,7 @@ impl Source {
     }
 
     pub fn inspect(&self, byte: usize, hover: bool) -> Option<Card> {
+        self.code(byte, byte)?;
         if self.lines.is_empty() || !self.text.is_char_boundary(byte) {
             return None;
         }
@@ -1005,6 +1139,30 @@ fn qualified(text: &str, name: Range<usize>) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn report_prose_and_other_languages_stay_out_of_r() {
+        let mut s = Source {
+            literate: true,
+            ..Default::default()
+        };
+        s.update("Dansk ø )\n```{r test}\nx <- 2)\n```\n```{python}\nwrong(]\n```".into());
+        assert_eq!(s.issues.len(), 1);
+        assert!(s.code(1, 2).is_none());
+        assert!(s.inspect(6, false).is_none());
+        let at = s.text.find("x <-").unwrap();
+        assert_eq!(&s.text[s.code(at, at).unwrap()], "x <- 2)\n");
+        assert!(s.code(at, s.text.len()).is_none());
+        assert!(s.paint(0..7).0.contains("Dansk ø )"));
+        let len = s.text.encode_utf16().count() as u32;
+        s.input(2, len + 2, "🌊").unwrap();
+        assert_eq!(&s.text[s.code(at + 4, at + 4).unwrap()], "x <- 2)\n");
+        assert_eq!(s.offset(s.issues[0].byte), s.issues[0].offset);
+        s.input(0, len, "").unwrap();
+        assert_eq!(s.text.find("x <-"), Some(at));
+        s.update(s.text.replace("{r test}", "{python}"));
+        assert!(s.issues.is_empty());
+    }
+
     #[test]
     fn syntax_marks_only_the_bad_token_and_keeps_legal_r_gaps() {
         let mut s = Source::default();

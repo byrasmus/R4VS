@@ -1,0 +1,12 @@
+---
+title: "Opgørelse"
+---
+
+# Resultater
+
+$\frac{a}{b}$
+
+```{r sample}
+print(6*7)
+plot(1:3)
+```

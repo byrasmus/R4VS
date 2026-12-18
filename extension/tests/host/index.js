@@ -63,6 +63,33 @@ exports.run = async () => {
   await assert.rejects(inspect({surface: 'data', view: 1}), /stale Data Viewer/);
   await assert.rejects(inspect({surface: 'source', source: 1, revision}), /changed Source selection/);
   await assert.rejects(inspect({surface: 'source', feedback: 99999, fixDelimiter: true, revision}), /feedback changed/);
+  const report = vscode.Uri.file(path.join(path.dirname(fixture), 'report.qmd'));
+  await vscode.commands.executeCommand('vscode.open', report, {preview: false});
+  assert.equal(vscode.window.tabGroups.activeTabGroup.activeTab.input.viewType, 'r4vs.workbench');
+  const deadline = Date.now() + 15000;
+  let preview;
+  do {
+    preview = (await status()).preview;
+    assert.ok(Date.now() < deadline, 'Missing completed preview in native status');
+  } while (!preview?.job || preview.running);
+  assert.equal(preview.kind, 'draft');
+  assert.equal(preview.artifact, preview.job);
+  assert.equal(preview.artifactVersion, preview.version);
+  assert.equal(preview.stale, false);
+  try {
+    await settings.update('rPath', fixture + '.missing', vscode.ConfigurationTarget.Global);
+    const reset = (await status()).preview;
+    assert.equal(reset.document, preview.document);
+    assert.equal(reset.stale, true);
+    assert.notEqual(reset.id, preview.id);
+    await assert.rejects(
+      inspect({surface: 'source', revision, preview: preview.id, previewAction: 'data'}),
+      /stale report/
+    );
+  } finally {
+    await settings.update('rPath', undefined, vscode.ConfigurationTarget.Global);
+    await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
+  }
   const runSelection = input =>
     vscode.lm.invokeTool('r4vs_execute', {
       input: {session, revision, ...input},

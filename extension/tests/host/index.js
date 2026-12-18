@@ -513,6 +513,7 @@ exports.run = async () => {
   // A script that VS Code opened as text at startup moves to the workbench, unless the user associated
   // its type with another editor or pinned the tab.
   const analysis = vscode.Uri.file(path.join(path.dirname(fixture), 'analysis.R'));
+  const shinyApp = vscode.Uri.file(path.join(path.dirname(fixture), 'app.R'));
   const tabsOf = (uri, kind) =>
     vscode.window.tabGroups.all
       .flatMap(group => group.tabs)
@@ -532,10 +533,22 @@ exports.run = async () => {
     await reopenStartupFiles();
     assert.equal(tabsOf(analysis, vscode.TabInputText).length, 0);
     assert.equal(tabsOf(analysis, vscode.TabInputCustom).length, 1, 'the script opens in the workbench');
+    await vscode.window.tabGroups.close(tabsOf(analysis, vscode.TabInputCustom), true);
+    // A background tab moves too, and the tab the user was looking at stays in front.
+    await vscode.window.showTextDocument(analysis, {preview: false});
+    await vscode.window.showTextDocument(shinyApp, {preview: false});
+    await reopenStartupFiles();
+    for (const uri of [analysis, shinyApp]) assert.equal(tabsOf(uri, vscode.TabInputCustom).length, 1, uri.path);
+    const front = vscode.window.tabGroups.activeTabGroup.activeTab;
+    assert.ok(
+      front?.input instanceof vscode.TabInputCustom && front.input.uri.toString() === shinyApp.toString(),
+      'app.R stays in front'
+    );
   } finally {
     await workbenchConfig.update('editorAssociations', associations, vscode.ConfigurationTarget.Global);
-    for (const kind of [vscode.TabInputText, vscode.TabInputCustom])
-      await vscode.window.tabGroups.close(tabsOf(analysis, kind), true);
+    for (const uri of [analysis, shinyApp])
+      for (const kind of [vscode.TabInputText, vscode.TabInputCustom])
+        await vscode.window.tabGroups.close(tabsOf(uri, kind), true);
   }
   const foreign = vscode.Uri.file(path.resolve(__dirname, '../../../runtime/src/session.R'));
   await vscode.commands.executeCommand('vscode.open', foreign);

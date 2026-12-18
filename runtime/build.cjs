@@ -6,7 +6,7 @@ const win = process.platform === 'win32';
 const root = path.dirname(__dirname);
 const out = process.argv[2] === '--out' ? process.argv[3] : path.join(root, 'extension', 'out');
 const run = (bin, args, options) => execFileSync(bin, args, {cwd: root, stdio: 'inherit', ...options});
-const read = (bin, args) => execFileSync(bin, args, {encoding:'utf8'}).trim();
+const read = (bin, args) => execFileSync(bin, args, {encoding: 'utf8'}).trim();
 
 const artifact = require('./cargo.cjs')('runtime');
 const binary = artifact('bin').executable;
@@ -25,17 +25,27 @@ try {
     if (!env.VCToolsInstallDir) {
       const vswhere = path.join(env['ProgramFiles(x86)'], 'Microsoft Visual Studio/Installer/vswhere.exe');
       const tools = machine === 'arm64' ? 'ARM64' : 'x86.x64';
-      const vs = read(vswhere, ['-latest','-products','*','-requires','Microsoft.VisualStudio.Component.VC.Tools.'+tools,'-property','installationPath']);
-      if (!vs) throw new Error('Install the MSVC build tools for '+machine);
+      const vs = read(vswhere, [
+        '-latest',
+        '-products',
+        '*',
+        '-requires',
+        'Microsoft.VisualStudio.Component.VC.Tools.' + tools,
+        '-property',
+        'installationPath'
+      ]);
+      if (!vs) throw new Error('Install the MSVC build tools for ' + machine);
       const setup = path.join(vs, 'VC/Auxiliary/Build/vcvarsall.bat');
-      const settings = execFileSync('cmd.exe', ['/d','/c',`call "${setup}" ${machine} >nul && set`],
-        {encoding:'utf8', windowsVerbatimArguments:true});
+      const settings = execFileSync('cmd.exe', ['/d', '/c', `call "${setup}" ${machine} >nul && set`], {
+        encoding: 'utf8',
+        windowsVerbatimArguments: true
+      });
       for (const line of settings.split(/\r?\n/)) {
         const pos = line.indexOf('=');
-        if (pos > 0) env[line.slice(0,pos)] = line.slice(pos+1);
+        if (pos > 0) env[line.slice(0, pos)] = line.slice(pos + 1);
       }
     }
-    const home = env.R_HOME || read('Rscript.exe',['--vanilla','-e','cat(R.home())']);
+    const home = env.R_HOME || read('Rscript.exe', ['--vanilla', '-e', 'cat(R.home())']);
     // R for Windows ships no MSVC import library.
     const callbacks = `getDLLVersion
 R_setStartTime
@@ -56,7 +66,9 @@ R_getEmbeddingDllInfo
 R_ParseEvalString
 R_BaseEnv DATA
 Rf_asLogical`;
-    fs.writeFileSync(path.join(tmp,'R.def'), `LIBRARY R.dll
+    fs.writeFileSync(
+      path.join(tmp, 'R.def'),
+      `LIBRARY R.dll
 EXPORTS
 TYPEOF
 ALTREP
@@ -93,53 +105,115 @@ R_registerRoutines
 R_useDynamicSymbols
 R_forceSymbols
 ${trial ? callbacks : ''}
-`);
-    run('lib.exe',['/nologo','/machine:'+machine,'/def:R.def','/out:R.lib'], {cwd,env});
-    run('cl.exe',['/nologo','/c','/O2','/MD','/std:c11','/DR_LEGACY_RCOMPLEX',
-      '/I'+path.join(home,'include'),path.join(__dirname,'view.c')], {cwd,env});
-    run('link.exe',['/nologo','/dll','/out:'+library,'view.obj',archive,
-      'R.lib','kernel32.lib','ntdll.lib','advapi32.lib','ws2_32.lib','userenv.lib','bcrypt.lib','synchronization.lib'], {cwd,env});
+`
+    );
+    run('lib.exe', ['/nologo', '/machine:' + machine, '/def:R.def', '/out:R.lib'], {cwd, env});
+    run(
+      'cl.exe',
+      [
+        '/nologo',
+        '/c',
+        '/O2',
+        '/MD',
+        '/std:c11',
+        '/DR_LEGACY_RCOMPLEX',
+        '/I' + path.join(home, 'include'),
+        path.join(__dirname, 'view.c')
+      ],
+      {cwd, env}
+    );
+    run(
+      'link.exe',
+      [
+        '/nologo',
+        '/dll',
+        '/out:' + library,
+        'view.obj',
+        archive,
+        'R.lib',
+        'kernel32.lib',
+        'ntdll.lib',
+        'advapi32.lib',
+        'ws2_32.lib',
+        'userenv.lib',
+        'bcrypt.lib',
+        'synchronization.lib'
+      ],
+      {cwd, env}
+    );
     if (trial) {
       process.env.R_HOME = home;
-      const bin = path.join(home,'bin',machine === 'arm64' ? 'aarch64' : 'x64');
+      const bin = path.join(home, 'bin', machine === 'arm64' ? 'aarch64' : 'x64');
       process.env.PATH = bin + path.delimiter + process.env.PATH;
-      fs.writeFileSync(path.join(tmp,'graph.def'), 'LIBRARY Rgraphapp.dll\nEXPORTS\nGA_initapp\n');
-      run('lib.exe',['/nologo','/machine:'+machine,'/def:graph.def','/out:graph.lib'], {cwd,env});
-      fs.writeFileSync(path.join(tmp,'utf8.manifest'), `<assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
+      fs.writeFileSync(path.join(tmp, 'graph.def'), 'LIBRARY Rgraphapp.dll\nEXPORTS\nGA_initapp\n');
+      run('lib.exe', ['/nologo', '/machine:' + machine, '/def:graph.def', '/out:graph.lib'], {cwd, env});
+      fs.writeFileSync(
+        path.join(tmp, 'utf8.manifest'),
+        `<assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
   <application><windowsSettings>
     <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
   </windowsSettings></application>
-</assembly>`);
-      run('cl.exe',['/nologo','/O2','/MD','/std:c11','/DR_LEGACY_RCOMPLEX',
-        '/I'+path.join(home,'include'),source,'R.lib','graph.lib','/link','/manifest:embed','/manifestinput:utf8.manifest'],{cwd,env});
+</assembly>`
+      );
+      run(
+        'cl.exe',
+        [
+          '/nologo',
+          '/O2',
+          '/MD',
+          '/std:c11',
+          '/DR_LEGACY_RCOMPLEX',
+          '/I' + path.join(home, 'include'),
+          source,
+          'R.lib',
+          'graph.lib',
+          '/link',
+          '/manifest:embed',
+          '/manifestinput:utf8.manifest'
+        ],
+        {cwd, env}
+      );
     }
   } else {
-    fs.copyFileSync(path.join(__dirname,'view.c'),path.join(tmp,'view.c'));
-    fs.copyFileSync(archive,path.join(tmp,'runtime.a'));
-    const r = process.env.R_HOME ? path.join(process.env.R_HOME,'bin','R') : 'R';
-    run(r,['CMD','SHLIB','-o',library,'view.c'],{cwd,env:{...process.env,PKG_LIBS:'runtime.a'}});
+    fs.copyFileSync(path.join(__dirname, 'view.c'), path.join(tmp, 'view.c'));
+    fs.copyFileSync(archive, path.join(tmp, 'runtime.a'));
+    const r = process.env.R_HOME ? path.join(process.env.R_HOME, 'bin', 'R') : 'R';
+    run(r, ['CMD', 'SHLIB', '-o', library, 'view.c'], {cwd, env: {...process.env, PKG_LIBS: 'runtime.a'}});
     if (trial) {
-      const home = read(r,['RHOME']);
-      run('cc',[source, '-I'+read(path.join(home,'bin','Rscript'),['--vanilla','-e','cat(R.home("include"))']),
-        '-L'+path.join(home,'lib'),'-Wl,-rpath,'+path.join(home,'lib'),'-lR','-o',probe],{cwd});
+      const home = read(r, ['RHOME']);
+      run(
+        'cc',
+        [
+          source,
+          '-I' + read(path.join(home, 'bin', 'Rscript'), ['--vanilla', '-e', 'cat(R.home("include"))']),
+          '-L' + path.join(home, 'lib'),
+          '-Wl,-rpath,' + path.join(home, 'lib'),
+          '-lR',
+          '-o',
+          probe
+        ],
+        {cwd}
+      );
       process.env.R_HOME = home;
     }
   }
-  fs.copyFileSync(path.join(tmp,library),path.join(release,library));
+  fs.copyFileSync(path.join(tmp, library), path.join(release, library));
   if (trial) {
-    run(process.execPath,['--test','runtime/tests/embedded.cjs'],{env:{...process.env,R4VS_PROBE:probe,R4VS_RUNTIME:binary}});
+    run(process.execPath, ['--test', 'runtime/tests/embedded.cjs'], {
+      env: {...process.env, R4VS_PROBE: probe, R4VS_RUNTIME: binary}
+    });
     // Stage only for an explicitly selected disposable development host.
     if (process.argv[3]) {
       const stage = fs.realpathSync(process.argv[3]);
-      if (!path.relative(root,stage).startsWith('..' + path.sep))
+      if (!path.relative(root, stage).startsWith('..' + path.sep))
         throw new Error('Use a disposable directory outside the repository.');
-      fs.copyFileSync(probe,path.join(stage,path.basename(probe)),fs.constants.COPYFILE_EXCL);
+      fs.copyFileSync(probe, path.join(stage, path.basename(probe)), fs.constants.COPYFILE_EXCL);
     }
   } else {
-    fs.mkdirSync(out,{recursive:true});
-    fs.copyFileSync(binary,path.join(out,path.basename(binary)));
-    fs.copyFileSync(path.join(tmp,library),path.join(out,library));
+    fs.mkdirSync(out, {recursive: true});
+    fs.copyFileSync(binary, path.join(out, path.basename(binary)));
+    fs.copyFileSync(path.join(tmp, library), path.join(out, library));
   }
 } finally {
-  fs.rmSync(tmp,{recursive:true,force:true});
+  fs.rmSync(tmp, {recursive: true, force: true});
 }

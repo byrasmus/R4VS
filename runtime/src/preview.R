@@ -8,6 +8,7 @@ local({
   knitr::opts_chunk$set(error = FALSE, cache = FALSE, dev = "png", fig.path = "figures/")
   sink(stderr())
   out <- tryCatch(knitr::knit(text = doc, quiet = TRUE, envir = new.env(parent = globalenv())),
-                  finally = sink())
+    finally = sink()
+  )
   cat(enc2utf8(out), sep = "\n")
 })

@@ -1,0 +1,13 @@
+{
+  "prettier.prettierPath": "./extension/node_modules/prettier",
+  "prettier.requireConfig": true,
+  "prettier.ignorePath": ".gitignore",
+  "[javascript][javascriptreact][typescript][typescriptreact][html][css][json][jsonc][yaml]": {
+    "editor.defaultFormatter": "esbenp.prettier-vscode",
+    "editor.formatOnSave": true
+  },
+  "[rust]": {
+    "editor.defaultFormatter": "rust-lang.rust-analyzer",
+    "editor.formatOnSave": true
+  }
+}

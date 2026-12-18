@@ -105,8 +105,7 @@ export type Query =
   | {export: {plot: string; format: PlotFormat; path: string} & PlotSize};
 export type ConsoleInput = {owner: number; console: string; continuation?: number} | {owner: number; cancel: number};
 export type ConsoleResponse = {owner: number; execution: number; prompt?: number} & (
-  | {answer: string}
-  | {interrupt: true}
+  {answer: string} | {interrupt: true}
 );
 export type ConsoleOwner = {owner: number; panel: vscode.WebviewPanel; doc: vscode.TextDocument};
 type Callback = ConsoleOwner & {

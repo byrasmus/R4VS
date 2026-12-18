@@ -23,14 +23,6 @@ function cargo(...args) {
   execFileSync('cargo', args, {cwd, stdio: 'inherit'});
 }
 
-function biome() {
-  console.log('biome format');
-  execFileSync(process.execPath, [require.resolve('@biomejs/biome/bin/biome'), 'format'], {
-    cwd: join(cwd, 'extension'),
-    stdio: 'inherit'
-  });
-}
-
 function test(out, ...args) {
   console.log('node', ...args);
   return new Promise((resolve, reject) => {
@@ -73,8 +65,7 @@ async function check() {
         file !== 'extension/tests/shiny.test.cjs' &&
         file !== 'extension/tests/build.test.cjs'
     );
-    cargo('fmt', '--all', '--check');
-    biome();
+    require('./format.cjs')(true);
     cargo('clippy', '--locked', '--workspace', '--all-targets', '--', '-D', 'warnings');
     cargo('clippy', '--locked', '-p', 'r4vs-workbench', '--target', 'wasm32-unknown-unknown', '--', '-D', 'warnings');
     cargo('test', '--locked', '--workspace', '--quiet');

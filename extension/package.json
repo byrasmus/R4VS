@@ -29,7 +29,9 @@
       "supported": false
     }
   },
-  "activationEvents": ["onStartupFinished"],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "contributes": {
     "chatInstructions": [
       {
@@ -112,7 +114,9 @@
           "type": "object",
           "scope": "application",
           "default": {},
-          "additionalProperties": { "type": "string" },
+          "additionalProperties": {
+            "type": "string"
+          },
           "markdownDescription": "Override built-in RStudio shortcuts by command ID. For example, `\"executeCode\": \"F8|Ctrl+Enter\"`. An empty string unbinds a command. Remove a property to restore its default."
         },
         "r4vs.nativePipe": {
@@ -176,11 +180,28 @@
         "inputSchema": {
           "type": "object",
           "properties": {
-            "session": {"type": "string"},
-            "revision": {"type": "integer", "description": "build.revision from r4vs_session_status, or the revision returned by a build."},
-            "action": {"type": "string", "enum": ["test", "check", "document", "log"]}
+            "session": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "integer",
+              "description": "build.revision from r4vs_session_status, or the revision returned by a build."
+            },
+            "action": {
+              "type": "string",
+              "enum": [
+                "test",
+                "check",
+                "document",
+                "log"
+              ]
+            }
           },
-          "required": ["session", "revision", "action"],
+          "required": [
+            "session",
+            "revision",
+            "action"
+          ],
           "additionalProperties": false
         }
       },
@@ -196,11 +217,25 @@
         "inputSchema": {
           "type": "object",
           "properties": {
-            "session": {"type": "string"},
-            "revision": {"type": "integer"},
-            "action": {"type": "string", "enum": ["start", "stop"]}
+            "session": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "integer"
+            },
+            "action": {
+              "type": "string",
+              "enum": [
+                "start",
+                "stop"
+              ]
+            }
           },
-          "required": ["session", "revision", "action"],
+          "required": [
+            "session",
+            "revision",
+            "action"
+          ],
           "additionalProperties": false
         }
       },
@@ -272,14 +307,50 @@
         "inputSchema": {
           "type": "object",
           "properties": {
-            "session": {"type": "string"},
-            "plot": {"type": "integer", "minimum": 1, "description": "Copy plot from idle r4vs_session_status."},
-            "format": {"type": "string", "enum": ["png", "jpeg", "tiff", "svg", "pdf"]},
-            "width": {"type": "integer", "minimum": 1, "maximum": 100000, "description": "Output width in pixels."},
-            "height": {"type": "integer", "minimum": 1, "maximum": 100000, "description": "Output height in pixels."},
-            "path": {"type": "string", "minLength": 1, "description": "File path relative to the project folder, for example figures/mpg.png."}
+            "session": {
+              "type": "string"
+            },
+            "plot": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Copy plot from idle r4vs_session_status."
+            },
+            "format": {
+              "type": "string",
+              "enum": [
+                "png",
+                "jpeg",
+                "tiff",
+                "svg",
+                "pdf"
+              ]
+            },
+            "width": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100000,
+              "description": "Output width in pixels."
+            },
+            "height": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100000,
+              "description": "Output height in pixels."
+            },
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "description": "File path relative to the project folder, for example figures/mpg.png."
+            }
           },
-          "required": ["session", "plot", "format", "width", "height", "path"],
+          "required": [
+            "session",
+            "plot",
+            "format",
+            "width",
+            "height",
+            "path"
+          ],
           "additionalProperties": false
         }
       },
@@ -328,7 +399,16 @@
             },
             "previewAction": {
               "type": "string",
-              "enum": ["inspect", "refresh", "data", "cancel", "pause", "resume", "draft", "reuse"],
+              "enum": [
+                "inspect",
+                "refresh",
+                "data",
+                "cancel",
+                "pause",
+                "resume",
+                "draft",
+                "reuse"
+              ],
               "description": "Inspect the approved preview or error. Data runs all saved code in separate R only on an explicit request. Refresh, draft and reuse never execute code. Pause or resume automatic save previews. Verify new job, version, kind, failed and stale via fresh status."
             },
             "fixDelimiter": {
@@ -458,15 +538,16 @@
     "build": "node build.cjs",
     "check:pr": "node tests/pr.cjs",
     "check": "tsc --noEmit",
-    "format": "biome format --write",
+    "format": "node tests/format.cjs",
+    "format:check": "node tests/format.cjs --check",
     "test": "node --test tests/*.test.cjs",
     "test:ui": "playwright test --config tests/ui/playwright.config.js"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.11",
     "@playwright/test": "1.59.1",
     "@types/node": "22.15.30",
     "@types/vscode": "1.140.0",
+    "prettier": "3.10.3",
     "typescript": "5.9.3"
   },
   "dependencies": {

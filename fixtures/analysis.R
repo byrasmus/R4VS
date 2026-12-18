@@ -10,6 +10,8 @@ results <- summary(model)
 round(coef(model), 2)
 
 # A single graphic should appear beside the editor
-plot(df, pch = 19, col = "#087F77", bty = "l",
-     xlab = "Observation", ylab = "Response")
+plot(df,
+  pch = 19, col = "#087F77", bty = "l",
+  xlab = "Observation", ylab = "Response"
+)
 abline(model, col = "#3858A4", lwd = 2)

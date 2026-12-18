@@ -1,13 +1,18 @@
 // Run from the repository root after npm --prefix extension run build. Synthetic sessions only.
 const assert = require('node:assert/strict');
-const { spawn, execFileSync } = require('node:child_process');
-const { once } = require('node:events');
-const { readReplies } = require('../extension/out/reply');
+const {spawn, execFileSync} = require('node:child_process');
+const {once} = require('node:events');
+const {readReplies} = require('../extension/out/reply');
 
 async function session(run) {
-  const child = spawn(process.platform === 'win32' ? 'target/release/r4vs-runtime.exe' : 'target/release/r4vs-runtime', [], {
-    stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true
-  });
+  const child = spawn(
+    process.platform === 'win32' ? 'target/release/r4vs-runtime.exe' : 'target/release/r4vs-runtime',
+    [],
+    {
+      stdio: ['pipe', 'pipe', 'inherit'],
+      windowsHide: true
+    }
+  );
   const exit = once(child, 'exit');
   const replies = readReplies(child.stdout);
   async function read() {
@@ -52,8 +57,9 @@ async function session(run) {
 
 function peakMiB(runtime, r) {
   const command = `(Get-Process -Id ${runtime},${r} | Measure-Object PeakWorkingSet64 -Sum).Sum`;
-  const bytes = Number(execFileSync('pwsh.exe', ['-NoProfile', '-Command', command],
-    {windowsHide: true, encoding: 'utf8'}));
+  const bytes = Number(
+    execFileSync('pwsh.exe', ['-NoProfile', '-Command', command], {windowsHide: true, encoding: 'utf8'})
+  );
   assert.ok(bytes > 0);
   return bytes / 2 ** 20;
 }
@@ -67,10 +73,18 @@ function stats(times) {
 
 async function measure(n, sort) {
   await session(async (request, pid, runtime) => {
-    const first = [], repeated = [], next = [];
+    const first = [],
+      repeated = [],
+      next = [];
     const query = {
-      table: { row: 0, col: 0, search: '', down: false, sort: sort ? 0 : null,
-        filters: sort ? [] : [{col: 0, name: 'x', min: 0.75, text: '', values: []}] }
+      table: {
+        row: 0,
+        col: 0,
+        search: '',
+        down: false,
+        sort: sort ? 0 : null,
+        filters: sort ? [] : [{col: 0, name: 'x', min: 0.75, text: '', values: []}]
+      }
     };
     let peak;
     await request('set.seed(42)');
@@ -87,7 +101,10 @@ async function measure(n, sort) {
       assert.equal(values.length, 100);
       if (sort) {
         assert.equal(a.table.rows, n);
-        assert.deepEqual(values, values.toSorted((a,b) => a-b));
+        assert.deepEqual(
+          values,
+          values.toSorted((a, b) => a - b)
+        );
       } else {
         assert.ok(values.every(x => x >= 0.75));
       }
@@ -100,17 +117,32 @@ async function measure(n, sort) {
     // Expire the cached answer, then submit a second command in the same write.
     await request('df$x[1] <- 0');
     await request(query, true);
-    console.log({n, action: sort ? 'sort' : 'filter', peakMiB: peak === undefined ? null : +peak.toFixed(1),
-      first: stats(first), repeated: stats(repeated), next: stats(next)});
+    console.log({
+      n,
+      action: sort ? 'sort' : 'filter',
+      peakMiB: peak === undefined ? null : +peak.toFixed(1),
+      first: stats(first),
+      repeated: stats(repeated),
+      next: stats(next)
+    });
   });
 }
 
 async function measureText(action) {
   const sort = action === 'text sort';
-  const first = [], repeated = [], changed = [];
-  const query = {table: {row: 0, col: 0, search: action === 'search' ? 'needle' : '',
-    down: false, sort: sort ? 0 : null, filters: action === 'filter'
-      ? [{col:2, name:'group', text:'needle', values:[]}] : []}};
+  const first = [],
+    repeated = [],
+    changed = [];
+  const query = {
+    table: {
+      row: 0,
+      col: 0,
+      search: action === 'search' ? 'needle' : '',
+      down: false,
+      sort: sort ? 0 : null,
+      filters: action === 'filter' ? [{col: 2, name: 'group', text: 'needle', values: []}] : []
+    }
+  };
   for (let i = 0; i < 10; ++i) {
     await session(async request => {
       await request(`
@@ -121,7 +153,8 @@ async function measureText(action) {
                          score = id / 100)
         View(df)`);
       const expected = Array.from({length: 100}, (_, j) =>
-        sort ? 'k' + String(j + 1).padStart(7, '0') : String((j + 1) * 10000));
+        sort ? 'k' + String(j + 1).padStart(7, '0') : String((j + 1) * 10000)
+      );
       for (let j = 0; j <= 10; ++j) {
         const {ms, table} = await request(query);
         assert.equal(table.rows, sort ? 1e6 : 100);
@@ -142,14 +175,14 @@ async function measureText(action) {
       changed.push(ms);
     });
   }
-  console.log({action, first: stats(first),
-    exactRepeat: stats(repeated), afterEdit: stats(changed)});
+  console.log({action, first: stats(first), exactRepeat: stats(repeated), afterEdit: stats(changed)});
 }
 
 async function measureFacets() {
   await session(async (request, pid, runtime) => {
-    const first = [], repeated = [];
-    const query = {table: {row:0, col:0, down:false, facet:0, search:'', filters:[]}};
+    const first = [],
+      repeated = [];
+    const query = {table: {row: 0, col: 0, down: false, facet: 0, search: '', filters: []}};
     await request('d <- data.frame(x = rep(sprintf("g%04d", 1:1000), 1000)); View(d)');
     const before = process.platform === 'win32' && peakMiB(runtime, pid);
     let peak;
@@ -161,21 +194,25 @@ async function measureFacets() {
       assert.deepEqual(a.table, b.table);
       assert.equal(a.table.facet.distinct, 1000);
       assert.equal(a.table.facet.values.length, 100);
-      assert.deepEqual(a.table.facet.values.at(-1), ['g0100',1000]);
+      assert.deepEqual(a.table.facet.values.at(-1), ['g0100', 1000]);
       if (i >= 3) {
         first.push(a.ms);
         repeated.push(b.ms);
       }
     }
-    console.log({action:'facet', first:stats(first), repeated:stats(repeated),
-      peakMiB:peak === undefined ? null : +peak.toFixed(1)});
+    console.log({
+      action: 'facet',
+      first: stats(first),
+      repeated: stats(repeated),
+      peakMiB: peak === undefined ? null : +peak.toFixed(1)
+    });
   });
 }
 
 async function measureFull() {
   await session(async (request, pid, runtime) => {
     await request('d <- data.frame(x = rep(sprintf("g%04d", 1:1000), 1000)); View(d)');
-    const query = {table: {row:0, col:0, down:false, full:true, search:'', filters:[]}};
+    const query = {table: {row: 0, col: 0, down: false, full: true, search: '', filters: []}};
     const before = process.platform === 'win32' && peakMiB(runtime, pid);
     const times = [];
     let peak;
@@ -187,11 +224,11 @@ async function measureFull() {
       assert.equal(cells.length, 1000000);
       for (let j = 0; j < cells.length; ++j) {
         assert.equal(table.names[j], String(j + 1));
-        assert.equal(cells[j], 'g' + String(j % 1000 + 1).padStart(4, '0'));
+        assert.equal(cells[j], 'g' + String((j % 1000) + 1).padStart(4, '0'));
       }
       if (i) times.push(ms);
     }
-    console.log({action:'full', ms:stats(times), peakMiB:peak === undefined ? null : +peak.toFixed(1)});
+    console.log({action: 'full', ms: stats(times), peakMiB: peak === undefined ? null : +peak.toFixed(1)});
   });
 }
 
@@ -206,4 +243,7 @@ async function main() {
   for (const n of [1e6, 1e7]) for (const sort of [false, true]) await measure(n, sort);
 }
 
-main().catch(error => { console.error(error); process.exitCode = 1; });
+main().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

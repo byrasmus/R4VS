@@ -88,7 +88,7 @@ main:has(#data:not([hidden])) {
   position: relative;
 }
 .split::after {
-  content: "";
+  content: '';
   position: absolute;
   inset: 50% 0 auto;
   height: 1px;
@@ -102,11 +102,11 @@ main:has(#data:not([hidden])) {
 .split:is(:hover, :active, :focus-visible)::after {
   background: var(--vscode-focusBorder);
 }
-main:has(#expand-data[aria-pressed="true"]) #source {
+main:has(#expand-data[aria-pressed='true']) #source {
   grid-area: 1 / 1 / -1 / -1;
   z-index: 2;
 }
-main:has(#expand-data[aria-pressed="true"]) > :not(#source) {
+main:has(#expand-data[aria-pressed='true']) > :not(#source) {
   visibility: hidden;
 }
 section {
@@ -117,7 +117,7 @@ section {
   overflow: hidden;
   background: var(--surface);
 }
-section:focus-within .tabs button[aria-selected="true"] {
+section:focus-within .tabs button[aria-selected='true'] {
   color: var(--vscode-panelTitle-activeForeground, var(--fg));
 }
 header,
@@ -168,11 +168,11 @@ header {
   font-size: 10px;
   letter-spacing: 0.25px;
 }
-.tabs button[aria-selected="true"] {
+.tabs button[aria-selected='true'] {
   color: var(--fg);
 }
 .tabs button::after {
-  content: "";
+  content: '';
   position: absolute;
   inset: auto 6px 0;
   height: 1px;
@@ -180,12 +180,12 @@ header {
   opacity: 0;
   transform: scaleX(0.65);
 }
-.tabs button[aria-selected="true"]::after {
+.tabs button[aria-selected='true']::after {
   opacity: 1;
   transform: none;
 }
 @media (forced-colors: active) {
-  .tabs button[aria-selected="true"]::after {
+  .tabs button[aria-selected='true']::after {
     border-bottom: 2px solid Highlight;
   }
 }
@@ -359,8 +359,8 @@ textarea {
   font: inherit;
 }
 #data .toolbar button:hover:enabled,
-#data button[aria-pressed="true"],
-#data button[aria-expanded="true"],
+#data button[aria-pressed='true'],
+#data button[aria-expanded='true'],
 #data #chips button {
   color: var(--blue);
   background: var(--tint);
@@ -432,7 +432,7 @@ textarea {
   border-color: transparent;
   padding: 0 3px;
 }
-#expand-data[aria-pressed="true"] svg {
+#expand-data[aria-pressed='true'] svg {
   color: var(--blue);
 }
 #chips:empty {
@@ -458,7 +458,7 @@ textarea {
   padding: 0 6px;
   border-radius: 3px;
 }
-#data .modes button[aria-pressed="true"] {
+#data .modes button[aria-pressed='true'] {
   color: var(--fg);
   background: color-mix(in srgb, var(--fg) 12%, var(--bar));
 }
@@ -486,7 +486,7 @@ textarea {
   height: 22px;
   background: var(--bg);
 }
-#column-tools input:is([type="date"], [type="datetime-local"]) {
+#column-tools input:is([type='date'], [type='datetime-local']) {
   flex-basis: 160px;
 }
 #data #apply-filter {
@@ -583,7 +583,7 @@ textarea {
   overflow: auto;
   scrollbar-width: thin;
 }
-#grid[aria-busy="true"] {
+#grid[aria-busy='true'] {
   cursor: progress;
 }
 #sheet {
@@ -680,10 +680,10 @@ textarea {
   font-size: 10px;
   line-height: 12px;
 }
-#cells th[aria-sort]:not([aria-sort="none"]) {
+#cells th[aria-sort]:not([aria-sort='none']) {
   box-shadow: inset 0 2px var(--blue);
 }
-#cells th[aria-sort]:not([aria-sort="none"]) [data-index] {
+#cells th[aria-sort]:not([aria-sort='none']) [data-index] {
   color: var(--blue);
 }
 #cells thead [data-filter-col] {
@@ -706,7 +706,7 @@ textarea {
   order: 1;
   color: inherit;
 }
-#cells thead [data-filter-col][aria-pressed="true"] {
+#cells thead [data-filter-col][aria-pressed='true'] {
   color: var(--blue);
   background: var(--tint);
   border-color: currentColor;
@@ -947,7 +947,7 @@ textarea {
   text-align: left;
   color: var(--fg);
 }
-#hints .choices button[aria-current="true"] {
+#hints .choices button[aria-current='true'] {
   background: var(--tint);
   outline: 1px solid var(--blue);
   outline-offset: -1px;
@@ -1046,13 +1046,13 @@ textarea {
   margin-left: 6px;
 }
 #state:not(:empty)::before {
-  content: "";
+  content: '';
   border-radius: 50%;
   width: 6px;
   height: 6px;
   background: var(--gold);
 }
-[data-phase="ready"] #state::before {
+[data-phase='ready'] #state::before {
   background: var(--mint);
 }
 #session,
@@ -1104,10 +1104,10 @@ textarea {
   font-weight: 600;
 }
 .command::before {
-  content: ">";
+  content: '>';
 }
 .agent::before {
-  content: "AI";
+  content: 'AI';
   font: 600 10px system-ui;
   color: var(--purple);
 }
@@ -1167,10 +1167,10 @@ textarea {
 #commands b {
   color: var(--blue);
 }
-#commands [id^="outcome-"] {
+#commands [id^='outcome-'] {
   margin-left: auto;
 }
-#commands [id^="outcome-"]::first-letter {
+#commands [id^='outcome-']::first-letter {
   text-transform: uppercase;
 }
 #commands code {
@@ -1219,20 +1219,20 @@ textarea {
   background: none;
   text-decoration: underline;
 }
-.package [role="checkbox"] {
+.package [role='checkbox'] {
   width: 16px;
   height: 16px;
   padding: 0;
   border: 1px solid var(--dim);
   border-radius: 4px;
 }
-.package [aria-checked="true"] {
+.package [aria-checked='true'] {
   border-color: var(--mint);
   background: var(--mint);
   color: var(--bg);
 }
-.package [aria-checked="true"]::before {
-  content: "✓";
+.package [aria-checked='true']::before {
+  content: '✓';
   font: 700 11px system-ui;
 }
 #article {
@@ -1315,8 +1315,8 @@ textarea {
 #objects .binding button:hover {
   background: var(--raised);
 }
-.binding:has([aria-expanded="true"]),
-.binding[aria-expanded="true"] {
+.binding:has([aria-expanded='true']),
+.binding[aria-expanded='true'] {
   background: var(--tint);
 }
 #objects [data-detail] > svg {
@@ -1327,7 +1327,7 @@ textarea {
   transform: rotate(180deg);
   stroke-width: 2.5;
 }
-#objects [aria-expanded="true"] > svg {
+#objects [aria-expanded='true'] > svg {
   color: var(--blue);
   transform: rotate(-90deg);
 }
@@ -1366,7 +1366,7 @@ textarea {
   color: var(--fg);
 }
 .row > span:not(:empty)::before {
-  content: "\00b7  ";
+  content: '\00b7  ';
   color: var(--dim);
 }
 .row small {
@@ -1551,7 +1551,7 @@ input {
   gap: 5px;
   font-size: 12px;
 }
-#plot-export input[type="number"] {
+#plot-export input[type='number'] {
   width: 72px;
   flex: none;
 }
@@ -1561,7 +1561,7 @@ input {
 #plot-export .canvas {
   padding: 8px;
 }
-body[data-view="zoom"] {
+body[data-view='zoom'] {
   margin: 0;
   height: 100vh;
   display: flex;
@@ -1656,7 +1656,7 @@ main.literate {
   cursor: pointer;
 }
 #preview-auto::before {
-  content: "";
+  content: '';
   display: block;
   width: 8px;
   height: 8px;
@@ -1737,7 +1737,7 @@ main.literate {
   padding: 8% 9% 12%;
   font:
     15px / 1.6 Georgia,
-    "Times New Roman",
+    'Times New Roman',
     serif;
   box-shadow: 0 2px 10px #0002;
   overflow-wrap: anywhere;
@@ -1808,7 +1808,7 @@ main.literate {
   line-height: 1.4;
   overflow: auto;
 }
-#paper math[display="block"] {
+#paper math[display='block'] {
   display: block math;
   margin: 1.4em auto;
 }

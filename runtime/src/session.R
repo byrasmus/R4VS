@@ -67,8 +67,10 @@ function(input) {
   render_plot <- function(request) {
     plot <- recorded(request$plot)
     size <- list(width = pixels(request$width), height = pixels(request$height), scale = scaling(request$scale))
-    raster <- replay(function() capture_device(size$width, size$height, size$scale), plot,
-                     function(capture) capture(native = TRUE))
+    raster <- replay(
+      function() capture_device(size$width, size$height, size$scale), plot,
+      function(capture) capture(native = TRUE)
+    )
     if (isTRUE(request$pane)) screen <<- size
     list(raster = raster, width = size$width, height = size$height)
   }
@@ -90,7 +92,8 @@ function(input) {
       tiff = ragg::agg_tiff(path, width, height, units = "px", res = res, background = "white"),
       svg = grDevices::svg(path, inches[1], inches[2]),
       pdf = grDevices::pdf(path, inches[1], inches[2], useDingbats = FALSE),
-      stop("Unsupported image format.")), plot)
+      stop("Unsupported image format.")
+    ), plot)
     list(path = normalizePath(path), bytes = file.size(path))
   }
 
@@ -161,7 +164,7 @@ function(input) {
   object_detail <- function(request) {
     key <- request$name
     if (!inspect || !exists(key, .GlobalEnv, inherits = FALSE) ||
-        rlang::env_binding_are_active(.GlobalEnv, key) || rlang::env_binding_are_lazy(.GlobalEnv, key))
+      rlang::env_binding_are_active(.GlobalEnv, key) || rlang::env_binding_are_lazy(.GlobalEnv, key))
       stop("This binding cannot be inspected safely.")
     x <- get(key, .GlobalEnv, inherits = FALSE)
     labels <- attr(x, "names", exact = TRUE)
@@ -174,8 +177,10 @@ function(input) {
       named <- length(labels) >= i && !is.na(labels[i]) && nzchar(labels[i])
       label <- if (named) labels[i] else paste0("[[", i, "]]")
       type <- if (is.object(value)) class(value)[1L] else typeof(value)
-      list(name = clean(label), kind = clean(type),
-           preview = clean(sample_text(value, if (!is.null(request$limit)) min(4L, limit))))
+      list(
+        name = clean(label), kind = clean(type),
+        preview = clean(sample_text(value, if (!is.null(request$limit)) min(4L, limit)))
+      )
     })
     list(total = total, fields = fields)
   }
@@ -183,14 +188,16 @@ function(input) {
   installed <- function() {
     found <- utils::installed.packages(fields = "Title")[, c("Package", "Version", "Title"), drop = FALSE]
     found <- found[!duplicated(found[, "Package"]), , drop = FALSE]
-    data.frame(name = found[, "Package"], version = found[, "Version"],
-               title = gsub("[[:space:]]+", " ", found[, "Title"]), row.names = NULL)
+    data.frame(
+      name = found[, "Package"], version = found[, "Version"],
+      title = gsub("[[:space:]]+", " ", found[, "Title"]), row.names = NULL
+    )
   }
 
   # Installed documentation only. Never resolve bindings or run dynamic help.
   reference <- function(package, topic) {
     if (!grepl("^[A-Za-z][A-Za-z0-9.]*$", package) ||
-        !grepl("^[[:alnum:]_.]*$", topic)) stop("Invalid reference name.")
+      !grepl("^[[:alnum:]_.]*$", topic)) stop("Invalid reference name.")
     home <- if (isNamespaceLoaded(package)) getNamespaceInfo(package, "path") else
       find.package(package, lib.loc = .libPaths())
     meta <- readRDS(file.path(home, "Meta", "Rd.rds"))
@@ -209,18 +216,24 @@ function(input) {
     lazyLoad(file.path(home, "help", package), pages, function(name) name == key)
     page <- pages[[key]]
     docs <- arguments(page)
-    list(version = version, title = meta$Title[id], example = example(page, topic),
-         usage = paste(unlist(section(page, "\\usage"), use.names = FALSE), collapse = ""),
-         docs = lapply(names(docs), function(name) c(name, docs[[name]])))
+    list(
+      version = version, title = meta$Title[id], example = example(page, topic),
+      usage = paste(unlist(section(page, "\\usage"), use.names = FALSE), collapse = ""),
+      docs = lapply(names(docs), function(name) c(name, docs[[name]]))
+    )
   }
 
   help_index <- function(package) {
     topics <- readRDS(system.file("Meta", "Rd.rds", package = package, mustWork = TRUE))
     html <- function(text) gsub("<", "&lt;", gsub("&", "&amp;", text, fixed = TRUE), fixed = TRUE)
-    rows <- sprintf('<tr><td><a href="../../%s/help/%s">%s</a></td><td>%s</td></tr>', package,
-                    vapply(topics$Name, utils::URLencode, "", reserved = TRUE), html(topics$Name), html(topics$Title))
-    list(topic = "", package = package,
-         html = paste(c("<h2>", package, "</h2><table>", rows, "</table>"), collapse = "\n"))
+    rows <- sprintf(
+      '<tr><td><a href="../../%s/help/%s">%s</a></td><td>%s</td></tr>', package,
+      vapply(topics$Name, utils::URLencode, "", reserved = TRUE), html(topics$Name), html(topics$Title)
+    )
+    list(
+      topic = "", package = package,
+      html = paste(c("<h2>", package, "</h2><table>", rows, "</table>"), collapse = "\n")
+    )
   }
 
   help_page <- function(topic, files) {
@@ -234,10 +247,14 @@ function(input) {
     on.exit(unlink(out))
     tools::Rd2HTML(page[[key]], out, package = package, dynamic = TRUE)
     others <- unique(basename(homes[-1L]))
-    also <- sprintf('<p>Also in <a href="../../%s/help/%s">%s</a></p>', others,
-                    utils::URLencode(topic, reserved = TRUE), others)
-    list(topic = topic, package = package,
-         html = paste(c(also, readLines(out, encoding = "UTF-8")), collapse = "\n"))
+    also <- sprintf(
+      '<p>Also in <a href="../../%s/help/%s">%s</a></p>', others,
+      utils::URLencode(topic, reserved = TRUE), others
+    )
+    list(
+      topic = topic, package = package,
+      html = paste(c(also, readLines(out, encoding = "UTF-8")), collapse = "\n")
+    )
   }
 
   find_help <- function(topic, package) {
@@ -257,8 +274,10 @@ function(input) {
     named <- is.symbol(expr) && is.data.frame(x) && identical(parent.frame(), .GlobalEnv)
     label <- if (missing(title)) deparse1(expr) else as.character(title)
     if (length(label) != 1L || is.na(label)) stop("View requires one title")
-    view <<- list(name = if (named) as.character(expr), data = if (!named) as.data.frame(x),
-                  title = label, open = TRUE)
+    view <<- list(
+      name = if (named) as.character(expr), data = if (!named) as.data.frame(x),
+      title = label, open = TRUE
+    )
     invisible()
   }), name = "tools:r4vs", warn.conflicts = FALSE)
 
@@ -269,11 +288,11 @@ function(input) {
     if (is.character(values) && !is.object(values)) return(as.character(values))
     plain <- is.double(values) && !is.object(values)
     text <- if (is.character(values) || is.factor(values)) as.character(values)
-      else if (plain) formatC(values, digits = 15L, width = 1L, format = "g")
-      else if (inherits(values, "POSIXct")) format(values, usetz = TRUE)
-      else if (is.object(values)) format(values)
-      else if (is.list(values)) vapply(values, function(x) sprintf("<%s [%d]>", class(x)[1L], length(x)), "")
-      else as.character(values)
+    else if (plain) formatC(values, digits = 15L, width = 1L, format = "g")
+    else if (inherits(values, "POSIXct")) format(values, usetz = TRUE)
+    else if (is.object(values)) format(values)
+    else if (is.list(values)) vapply(values, function(x) sprintf("<%s [%d]>", class(x)[1L], length(x)), "")
+    else as.character(values)
     missing <- is.na(values)
     if (plain) missing <- missing & !is.nan(values)
     text[missing] <- NA
@@ -327,7 +346,11 @@ function(input) {
     if (set %in% c("C", "POSIX")) return("")
     if (.Platform$OS.type != "windows") return(gsub("_", "-", set, fixed = TRUE))
     if (grepl("^[a-z]{2,3}(-[A-Za-z0-9]+)*$", set)) return(set)
-    switch(set, Danish_Denmark = "da-DK", "English_United States" = "en-US", NULL)
+    switch(set,
+      Danish_Denmark = "da-DK",
+      "English_United States" = "en-US",
+      NULL
+    )
   }
 
   native <- cache <- NULL
@@ -364,9 +387,11 @@ function(input) {
       if (is.integer(result))
         stop(simpleError(paste0("R sent column ", columns[[result]][[3L]], " incomplete.")))
       if (is.character(result)) stop(simpleError(result))
-      facet <- if (slot) list(col = request$facet, missing = result[[3L]], distinct = result[[4L]],
-                              values = result[[5L]], bins = lapply(result[[6L]], function(b)
-                                list(count = b[1L], min = b[2L], max = b[3L])))
+      facet <- if (slot) list(
+        col = request$facet, missing = result[[3L]], distinct = result[[4L]],
+        values = result[[5L]], bins = lapply(result[[6L]], function(b)
+          list(count = b[1L], min = b[2L], max = b[3L]))
+      )
       cache <<- list(request = request, total = total, order = result[[1L]], count = result[[2L]], facet = facet)
     }
     shown <- if (full) cache$order else
@@ -385,20 +410,24 @@ function(input) {
     automatic <- .row_names_info(data) < 0L
     labels <- if (automatic) rows else attr(data, "row.names")
     if (!automatic && !natural) labels <- labels[selected]
-    list(open = open, title = view$title, total = total, rows = count, facet = facet, automatic = automatic,
-         cols = length(data), row = row, col = col,
-         names = if (full && automatic) labels else cell(as.character(labels)),
-         columns = lapply(cols, function(i) {
-           values <- .subset2(data, i)
-           plain <- full && !is.object(values) && is.null(dim(values)) &&
-                    (is.character(values) || is.integer(values))
-           part <- if (natural || plain) values else if (length(dim(values)) == 2L)
-             values[selected, , drop = FALSE] else values[selected]
-           column <- list(name = clean(names(data)[i]), kind = clean(class(values)[1L]), shape = shape(values),
-                          cells = if (plain && is.integer(part)) part else cell(display(part)))
-           if (plain) column$order <- rows
-           column
-         }))
+    list(
+      open = open, title = view$title, total = total, rows = count, facet = facet, automatic = automatic,
+      cols = length(data), row = row, col = col,
+      names = if (full && automatic) labels else cell(as.character(labels)),
+      columns = lapply(cols, function(i) {
+        values <- .subset2(data, i)
+        plain <- full && !is.object(values) && is.null(dim(values)) &&
+          (is.character(values) || is.integer(values))
+        part <- if (natural || plain) values else if (length(dim(values)) == 2L)
+          values[selected, , drop = FALSE] else values[selected]
+        column <- list(
+          name = clean(names(data)[i]), kind = clean(class(values)[1L]), shape = shape(values),
+          cells = if (plain && is.integer(part)) part else cell(display(part))
+        )
+        if (plain) column$order <- rows
+        column
+      })
+    )
   }
 
   encode <- function(result) {
@@ -442,16 +471,19 @@ function(input) {
       if (is.null(owned) || !identical(grDevices::dev.cur(), owned)) return(invisible())
       # This hook runs inside the user's plot call. Losing one page beats failing that call,
       # but the Console says which page was lost.
-      tryCatch({
-        drawing <- grDevices::recordPlot()
-        if (drawn(drawing)) {
-          plot_count <<- plot_count + 1L
-          recordings[[paste0("p", plot_count)]] <<- drawing
-          pages <<- c(pages, paste0("p", plot_count))
+      tryCatch(
+        {
+          drawing <- grDevices::recordPlot()
+          if (drawn(drawing)) {
+            plot_count <<- plot_count + 1L
+            recordings[[paste0("p", plot_count)]] <<- drawing
+            pages <<- c(pages, paste0("p", plot_count))
+          }
+        },
+        error = function(e) {
+          message("R4VS could not keep the previous plot page: ", conditionMessage(e))
         }
-      }, error = function(e) {
-        message("R4VS could not keep the previous plot page: ", conditionMessage(e))
-      })
+      )
       invisible()
     }
     # par(mfrow) and layout() place several figures on one page. Only a full page counts.
@@ -460,48 +492,58 @@ function(input) {
     }
     setHook("before.plot.new", base_page)
     setHook("before.grid.newpage", keep_page)
-    on.exit({
-      for (hook in c("before.plot.new", "before.grid.newpage"))
-        setHook(hook, Filter(function(f) !identical(f, base_page) && !identical(f, keep_page), getHook(hook)),
-                "replace")
-    }, add = TRUE)
+    on.exit(
+      {
+        for (hook in c("before.plot.new", "before.grid.newpage"))
+          setHook(
+            hook, Filter(function(f) !identical(f, base_page) && !identical(f, keep_page), getHook(hook)),
+            "replace"
+          )
+      },
+      add = TRUE
+    )
     callbacks <- interactive() && console
-    failure <- tryCatch({
-      if (is.character(command)) {
-        cache <<- NULL
-        if (!is.null(view$name)) view$data <<- NULL
-        previous <- view
-        if (!is.null(view)) view$open <<- FALSE
-        if (inherits(parsed, "error")) stop(parsed)
-        if (callbacks) .Call("r4vs_console", TRUE)
-        for (expr in parsed) {
-          value <- withVisible(eval(expr, .GlobalEnv))
-          if (!value$visible) next
-          if (inherits(value$value, "help_files_with_topic") && length(value$value))
-            help <- help_page(attr(value$value, "topic"), as.character(value$value))
-          else if (inherits(value$value, "packageInfo")) help <- help_index(value$value$name)
-          else print(value$value)
-        }
-        if (isTRUE(view$open)) {
-          reading_view <<- TRUE
-          table <- tryCatch(cells(open = TRUE), finally = reading_view <<- FALSE)
-        }
-      } else switch(names(command),
-        packages = packages <- installed(),
-        reference = hint <- reference(command$reference$package, command$reference$topic),
-        object = detail <- object_detail(command$object),
-        help = help <- find_help(command$help$topic, command$help$package),
-        render = rendered <- render_plot(command$render),
-        export = exported <- export_plot(command$export),
-        forget = recordings[[command$forget$plot]] <<- NULL,
-        table = {
-          table <- window(command$table, line)
-          if (isTRUE(command$table$full))
-            table <- c(table, command$table[c("full", "sort", "down", "search", "filters")])
-        })
-      NULL
-    }, interrupt = function(e) "Interrupted", error = conditionMessage,
-       finally = if (callbacks) .Call("r4vs_console", FALSE))
+    failure <- tryCatch(
+      {
+        if (is.character(command)) {
+          cache <<- NULL
+          if (!is.null(view$name)) view$data <<- NULL
+          previous <- view
+          if (!is.null(view)) view$open <<- FALSE
+          if (inherits(parsed, "error")) stop(parsed)
+          if (callbacks) .Call("r4vs_console", TRUE)
+          for (expr in parsed) {
+            value <- withVisible(eval(expr, .GlobalEnv))
+            if (!value$visible) next
+            if (inherits(value$value, "help_files_with_topic") && length(value$value))
+              help <- help_page(attr(value$value, "topic"), as.character(value$value))
+            else if (inherits(value$value, "packageInfo")) help <- help_index(value$value$name)
+            else print(value$value)
+          }
+          if (isTRUE(view$open)) {
+            reading_view <<- TRUE
+            table <- tryCatch(cells(open = TRUE), finally = reading_view <<- FALSE)
+          }
+        } else switch(names(command),
+          packages = packages <- installed(),
+          reference = hint <- reference(command$reference$package, command$reference$topic),
+          object = detail <- object_detail(command$object),
+          help = help <- find_help(command$help$topic, command$help$package),
+          render = rendered <- render_plot(command$render),
+          export = exported <- export_plot(command$export),
+          forget = recordings[[command$forget$plot]] <<- NULL,
+          table = {
+            table <- window(command$table, line)
+            if (isTRUE(command$table$full))
+              table <- c(table, command$table[c("full", "sort", "down", "search", "filters")])
+          }
+        )
+        NULL
+      },
+      interrupt = function(e) "Interrupted",
+      error = conditionMessage,
+      finally = if (callbacks) .Call("r4vs_console", FALSE)
+    )
 
     if (is.character(command) && !is.null(failure)) view <<- previous
     if (is.character(command)) {
@@ -509,38 +551,46 @@ function(input) {
       object_count <<- length(objects)
     }
     # Finish any R callbacks before the native writer borrows the display vectors.
-    body <- tryCatch({
-      image <- NULL
-      # Close the capture device even if recording fails, so later plots open a new one.
-      if (!is.null(owned) && identical(owned, grDevices::dev.cur())) tryCatch({
-        drawing <- grDevices::recordPlot()
-        # An opened device with an empty display list shows nothing.
-        if (is.null(failure) && length(drawing[[1L]])) {
-          rendered <- c(list(raster = capture(native = TRUE)), screen[c("width", "height")])
-          plot_count <<- plot_count + 1L
-          image <- paste0("p", plot_count)
-          recordings[[image]] <<- drawing
+    body <- tryCatch(
+      {
+        image <- NULL
+        # Close the capture device even if recording fails, so later plots open a new one.
+        if (!is.null(owned) && identical(owned, grDevices::dev.cur())) tryCatch(
+          {
+            drawing <- grDevices::recordPlot()
+            # An opened device with an empty display list shows nothing.
+            if (is.null(failure) && length(drawing[[1L]])) {
+              rendered <- c(list(raster = capture(native = TRUE)), screen[c("width", "height")])
+              plot_count <<- plot_count + 1L
+              image <- paste0("p", plot_count)
+              recordings[[image]] <<- drawing
+            }
+          },
+          finally = grDevices::dev.off(owned)
+        )
+        if (is.character(command)) {
+          current <- inventory(objects)
+          attached <- I(.packages())
         }
-      }, finally = grDevices::dev.off(owned))
-      if (is.character(command)) {
-        current <- inventory(objects)
-        attached <- I(.packages())
-      }
-      if (isTRUE(table$full)) {
-        header <- encode(table[!names(table) %in% c("names", "columns")])
-        flush(control)
-        status <- .Call(routines()$share, marker, object_count, header, table$rows, table$names, table$columns)
-        # A broken pipe may contain a partial frame. Never send a second marker.
-        return(invisible(status > 0L))
-      }
-      encode(list(error = failure, plot = image, pages = if (length(pages)) I(pages),
-                  objects = if (is.character(command) && !identical(current, last_inventory)) current,
-                  count = object_count,
-                  attached = if (is.character(command) && !identical(attached, last_attached)) attached,
-                  packages = packages, detail = detail, help = help, reference = hint,
-                  table = table, exported = exported,
-                  render = if (!is.null(rendered)) rendered[c("width", "height")]))
-    }, error = identity)
+        if (isTRUE(table$full)) {
+          header <- encode(table[!names(table) %in% c("names", "columns")])
+          flush(control)
+          status <- .Call(routines()$share, marker, object_count, header, table$rows, table$names, table$columns)
+          # A broken pipe may contain a partial frame. Never send a second marker.
+          return(invisible(status > 0L))
+        }
+        encode(list(
+          error = failure, plot = image, pages = if (length(pages)) I(pages),
+          objects = if (is.character(command) && !identical(current, last_inventory)) current,
+          count = object_count,
+          attached = if (is.character(command) && !identical(attached, last_attached)) attached,
+          packages = packages, detail = detail, help = help, reference = hint,
+          table = table, exported = exported,
+          render = if (!is.null(rendered)) rendered[c("width", "height")]
+        ))
+      },
+      error = identity
+    )
     if (inherits(body, "error")) {
       if (is.character(command)) {
         view <<- previous
@@ -551,8 +601,10 @@ function(input) {
       if (is.character(command))
         problem <- paste(problem, "Code may have changed objects. Inspect before rerunning.")
       # Never serialize the offending values again. Keep creation checks fail-closed.
-      body <- encode(list(error = problem, count = object_count, objects = if (is.character(command)) list(),
-                          pages = if (length(pages)) I(pages)))
+      body <- encode(list(
+        error = problem, count = object_count, objects = if (is.character(command)) list(),
+        pages = if (length(pages)) I(pages)
+      ))
       rendered <- NULL
     } else if (is.character(command)) {
       last_inventory <<- current
@@ -563,12 +615,15 @@ function(input) {
       # nothing when encoding fails, so the reply below is still the only frame.
       flush(control)
       status <- tryCatch(.Call(routines()$image, marker, body, rendered$raster, rendered$width, rendered$height),
-                         error = function(e) 0L)
+        error = function(e) 0L
+      )
       if (status != 0L) return(invisible(status > 0L))
       # Resend the Environment next time because this reply cannot carry it.
       if (is.character(command)) last_inventory <<- NULL
-      body <- encode(list(error = "R ran, but the plot could not be encoded.", count = object_count,
-                          pages = if (length(pages)) I(pages)))
+      body <- encode(list(
+        error = "R ran, but the plot could not be encoded.", count = object_count,
+        pages = if (length(pages)) I(pages)
+      ))
     }
     send(body)
   }

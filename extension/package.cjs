@@ -15,7 +15,7 @@ const stage = fs.mkdtempSync(path.join(tmpdir(), 'r4vs-vsix-'));
 try {
   function copy(file, source = path.join(__dirname, file)) {
     const dest = path.join(stage, file);
-    fs.mkdirSync(path.dirname(dest), {recursive:true});
+    fs.mkdirSync(path.dirname(dest), {recursive: true});
     fs.copyFileSync(source, dest, fs.constants.COPYFILE_EXCL);
   }
   // The Marketplace publisher is an owner decision. Keep this identity local.
@@ -26,7 +26,8 @@ try {
   fs.writeFileSync(path.join(stage, 'package.json'), JSON.stringify(manifest, null, 2));
   copy('LICENSE', path.join(__dirname, '../LICENSE'));
   copy('README.md');
-  for (const file of ['host.js', 'workbench.css', 'live-r.instructions.md', 'icon.png', 'activity-icon.svg']) copy('resources/' + file);
+  for (const file of ['host.js', 'workbench.css', 'live-r.instructions.md', 'icon.png', 'activity-icon.svg'])
+    copy('resources/' + file);
   for (const file of fs.readdirSync(path.join(__dirname, 'src'))) {
     if (file.endsWith('.ts')) copy('out/' + file.replace(/\.ts$/, '.js'));
   }
@@ -43,17 +44,33 @@ try {
   const library = 'out/r-library';
   const bin = win ? 'Rscript.exe' : 'Rscript';
   const r = process.env.R_HOME ? path.join(process.env.R_HOME, 'bin', bin) : bin;
-  const arch = execFileSync(r, ['--vanilla', '-e', 'cat(.Platform$r_arch)'], {encoding:'utf8'}).trim();
+  const arch = execFileSync(r, ['--vanilla', '-e', 'cat(.Platform$r_arch)'], {encoding: 'utf8'}).trim();
   const native = path.join('libs', arch, win ? 'jsonlite.dll' : 'jsonlite.so');
-  for (const file of ['DESCRIPTION', 'NAMESPACE', 'LICENSE', 'Meta/package.rds', 'Meta/nsInfo.rds', 'Meta/features.rds',
-    'R/jsonlite', 'R/jsonlite.rdb', 'R/jsonlite.rdx', native])
+  for (const file of [
+    'DESCRIPTION',
+    'NAMESPACE',
+    'LICENSE',
+    'Meta/package.rds',
+    'Meta/nsInfo.rds',
+    'Meta/features.rds',
+    'R/jsonlite',
+    'R/jsonlite.rdb',
+    'R/jsonlite.rdx',
+    native
+  ])
     copy(library + '/jsonlite/' + file, path.join(codec, file));
 
-  execFileSync(r, ['--vanilla', '-e',
-    `loadNamespace('jsonlite', lib.loc=normalizePath('${library}')); stopifnot(jsonlite::fromJSON('[42]') == 42)`],
-    {cwd:stage, stdio:'inherit'});
-  execSync(`vsce package --target ${target} --out preview.vsix`, {cwd:stage, stdio:'inherit'});
+  execFileSync(
+    r,
+    [
+      '--vanilla',
+      '-e',
+      `loadNamespace('jsonlite', lib.loc=normalizePath('${library}')); stopifnot(jsonlite::fromJSON('[42]') == 42)`
+    ],
+    {cwd: stage, stdio: 'inherit'}
+  );
+  execSync(`vsce package --target ${target} --out preview.vsix`, {cwd: stage, stdio: 'inherit'});
   fs.copyFileSync(path.join(stage, 'preview.vsix'), output, fs.constants.COPYFILE_EXCL);
 } finally {
-  fs.rmSync(stage, {recursive:true, force:true});
+  fs.rmSync(stage, {recursive: true, force: true});
 }

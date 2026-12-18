@@ -422,10 +422,12 @@
     "build": "node build.cjs",
     "check:pr": "node tests/pr.cjs",
     "check": "tsc --noEmit",
+    "format": "biome format --write",
     "test": "node --test tests/*.test.cjs",
     "test:ui": "playwright test --config tests/ui/playwright.config.js"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.11",
     "@playwright/test": "1.59.1",
     "@types/node": "22.15.30",
     "@types/vscode": "1.140.0",

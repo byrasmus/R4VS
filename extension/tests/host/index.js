@@ -544,6 +544,18 @@ exports.run = async () => {
       front?.input instanceof vscode.TabInputCustom && front.input.uri.toString() === shinyApp.toString(),
       'app.R stays in front'
     );
+    for (const uri of [analysis, shinyApp])
+      await vscode.window.tabGroups.close(tabsOf(uri, vscode.TabInputCustom), true);
+    // The same with the front tab first and a background tab after it.
+    await vscode.window.showTextDocument(shinyApp, {preview: false});
+    await vscode.window.showTextDocument(analysis, {preview: false});
+    await vscode.window.showTextDocument(shinyApp, {preview: false});
+    await reopenStartupFiles();
+    const first = vscode.window.tabGroups.activeTabGroup.activeTab;
+    assert.ok(
+      first?.input instanceof vscode.TabInputCustom && first.input.uri.toString() === shinyApp.toString(),
+      'the front tab stays in front when it comes first'
+    );
   } finally {
     await workbenchConfig.update('editorAssociations', associations, vscode.ConfigurationTarget.Global);
     for (const uri of [analysis, shinyApp])

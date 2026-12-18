@@ -75,15 +75,15 @@ export async function reopenStartupFiles() {
     const uri = tab.input.uri;
     if (!/\.(r|[qr]md)$/i.test(uri.path) || uri.scheme !== 'file') continue;
     if (vscode.workspace.workspaceFolders && !vscode.workspace.getWorkspaceFolder(uri)) continue;
-    const doc = vscode.workspace.textDocuments.find(d => d.uri.toString() === uri.toString());
-    // Match associations the way VS Code does: a pattern without a slash applies to the file name.
-    const chosen =
-      !doc ||
-      Object.entries(associations).some(
-        ([pattern, editor]) =>
-          editor !== 'r4vs.workbench' &&
-          vscode.languages.match({pattern: pattern.includes('/') ? pattern : '**/' + pattern}, doc) > 0
-      );
+    // VS Code loads only the visible tab of each group. Load the others too, so every file given at
+    // startup moves. Match associations the way VS Code does: a pattern without a slash applies to
+    // the file name.
+    const doc = await vscode.workspace.openTextDocument(uri);
+    const chosen = Object.entries(associations).some(
+      ([pattern, editor]) =>
+        editor !== 'r4vs.workbench' &&
+        vscode.languages.match({pattern: pattern.includes('/') ? pattern : '**/' + pattern}, doc) > 0
+    );
     if (!chosen) await openInWorkbench(uri, tab, !tab.isActive);
   }
 }

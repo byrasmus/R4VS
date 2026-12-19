@@ -797,6 +797,52 @@ test('Source drains a queued save only after the right host acknowledgement', as
   await expect(script).toHaveValue('x');
 });
 
+test('Source suggests live values and navigates and renames local calls in one undo', async ({page}) => {
+  const script = page.locator('#script');
+  const hints = page.locator('#hints');
+  await page.evaluate(() =>
+    window.postMessage({type: 'snapshot', count: 1, objects: [{name: 'vægt', kind: 'double'}]}, location.origin)
+  );
+  await script.fill('væg');
+  await expect(hints).toContainText('vægt');
+  await expect.poll(() => page.evaluate(() => window.feedback.environment)).toBe(true);
+  await page.evaluate(() => window.postMessage({type: 'snapshot', count: 2}, location.origin));
+  await expect(hints).toBeHidden();
+  await expect.poll(() => page.evaluate(() => window.feedback.environment)).toBe(false);
+  await page.evaluate(() => window.postMessage({type: 'snapshot', count: 1}, location.origin));
+  await expect.poll(() => page.evaluate(() => window.feedback.environment)).toBe(true);
+  await script.press('ArrowLeft');
+  await script.press('ArrowRight');
+  await script.press('ArrowDown');
+  await script.press('Tab');
+  await expect(script).toHaveValue('vægt');
+  await script.fill('f <- function(x) x\nf(');
+  await script.press('ArrowDown');
+  await hints.getByText('Find calls').click();
+  await expect(script).not.toHaveAttribute('aria-activedescendant');
+  await script.press('ArrowDown');
+  await expect(script).toHaveValue('f <- function(x) x\nf(');
+  const code = "#' 💰\n#' @param x Pris før moms\npris <- function(x) x * 1.25\n'pris(0)'\npris(10)\npris(20)";
+  await script.fill(code);
+  await script.press('ArrowLeft');
+  await expect(hints).toContainText('Pris før moms');
+  await hints.getByText('Definition · 3').click();
+  expect(await script.evaluate(s => s.selectionStart)).toBe(code.indexOf('pris <-'));
+  await script.press('Control+End');
+  await script.press('ArrowLeft');
+  await hints.getByText('Find calls').click();
+  await expect(hints).toContainText('2 direct calls');
+  const name = page.getByLabel('New function name');
+  await name.fill('x');
+  await page.locator('#rename-calls').click();
+  await expect(hints).toContainText('already in this script');
+  await name.fill('beløb');
+  await page.locator('#rename-calls').click();
+  await expect(script).toHaveValue(code.replaceAll(/^pris/gm, 'beløb'));
+  await script.press('Control+z');
+  await expect(script).toHaveValue(code);
+});
+
 test('Source checks and fixes calls locally, even before the host acknowledges an edit', async ({page}) => {
   const script = page.locator('#script');
   const hints = page.locator('#hints');

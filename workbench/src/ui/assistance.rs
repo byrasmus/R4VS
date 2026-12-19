@@ -108,7 +108,7 @@ impl Ui {
         self.source.live = self
             .objects
             .iter()
-            .filter(|b| b.kind == "closure" && crate::source::identifier(&b.name))
+            .filter(|b| !self.partial && b.kind == "closure" && crate::source::identifier(&b.name))
             .filter_map(|b| {
                 let args = b.preview.as_ref()?.strip_prefix('(')?.strip_suffix(')')?;
                 if args.contains('`') {
@@ -190,13 +190,47 @@ impl Ui {
         gutter.set_text_content(Some(&numbers));
     }
 
+    fn suggestion(&self, byte: usize, hover: bool) -> Option<Card> {
+        self.source.inspect_with(byte, hover, |prefix, card| {
+            if self.partial || !self.ready {
+                return;
+            }
+            // Snapshot rows are already ordered by name. Borrow just the matching
+            // range without inspecting values, forcing promises or querying R.
+            let first = self.objects.partition_point(|b| b.name.as_str() < prefix);
+            for b in self.objects[first..]
+                .iter()
+                .take_while(|b| b.name.starts_with(prefix))
+            {
+                if matches!(
+                    b.kind.as_str(),
+                    "closure" | "active binding" | "promise" | "unavailable"
+                ) || !crate::source::identifier(&b.name)
+                {
+                    continue;
+                }
+                if card.choices.is_empty() {
+                    *card = Card {
+                        title: format!("{} · Environment", b.name),
+                        detail: b.kind.clone(),
+                        environment: true,
+                        replace: card.replace.clone(),
+                        ..Card::default()
+                    };
+                }
+                card.choices
+                    .push((b.name.clone(), format!("Environment · {}", b.kind)));
+            }
+        })
+    }
+
     // Only the acknowledged document can supply host diagnostics or a tool target.
     pub(super) fn feedback(&self, changed: bool, (start, end): (u32, u32)) {
         if self.pending || !el("conflict").hidden() || self.hints.composing {
             return;
         }
         let caret = (start == end).then_some(start as usize);
-        let card = caret.and_then(|_| self.source.inspect(self.source.byte(start), false));
+        let card = caret.and_then(|_| self.suggestion(self.source.byte(start), false));
         send(Action::Feedback {
             version: self.version,
             snapshot: self.snapshot,
@@ -219,12 +253,14 @@ impl Ui {
         if self.hints.composing || !el("conflict").hidden() {
             return;
         }
-        let Some(mut card) = self.source.inspect(byte, hover) else {
+        let Some(mut card) = self.suggestion(byte, hover) else {
             return;
         };
         if card.request.is_none()
             && card.retry.is_none()
             && !card.warning
+            && !card.environment
+            && card.definition.is_none()
             && card
                 .topic
                 .as_deref()
@@ -272,7 +308,17 @@ impl Ui {
         if let Some(version) = &card.reference {
             write!(html, "<span class='subtle'>{}</span>", escape(version)).unwrap();
         }
-        if card.retry.is_some() {
+        if let Some((row, _)) = &card.definition {
+            write!(
+                html,
+                "<button data-source-line='{row}'>Definition · {}</button>",
+                row + 1
+            )
+            .unwrap();
+            if !self.source.literate {
+                html.push_str("<button id='find-calls'>Find calls</button>");
+            }
+        } else if card.retry.is_some() {
             html.push_str("<button id='retry-reference'>Retry</button>");
         } else if card.topic.is_some() {
             html.push_str("<button id='open-topic'>Open Help ↗</button>");
@@ -395,6 +441,88 @@ fn choices(card: &Card, start: usize) -> String {
         .unwrap();
     }
     html
+}
+
+pub(super) fn jump(row: usize, column: u32) {
+    let offset = UI.with_borrow_mut(|ui| {
+        ui.hints.dismiss();
+        ui.source.line_offset(row)?.checked_add(column)
+    });
+    if let Some(at) = offset {
+        let editor = area("script");
+        focus("script");
+        editor.set_selection_range(at, at).unwrap();
+        editor.set_scroll_top(
+            (row as i32)
+                .saturating_mul(line_height())
+                .saturating_sub(editor.client_height() / 3),
+        );
+    }
+}
+
+fn find_calls() {
+    UI.with_borrow_mut(|ui| {
+        let Some(card) = ui.hints.card.as_mut() else { return };
+        let Some((row, name)) = &card.definition else { return };
+        let Ok(sites) = ui.source.direct_calls(*row, name, None) else { return };
+        card.choices.clear();
+        ui.hints.selected = None;
+        el("script").remove_attribute("aria-activedescendant").unwrap();
+        let mut html = format!(
+            "<div><div class='hint-head'><strong>{} · {} direct calls</strong></div><div class='choices'>",
+            escape(name), sites.len() - 1
+        );
+        for (index, r) in sites.into_iter().enumerate() {
+            let line = ui.source.row(r.start);
+            let column = ui.source.offset(r.start) - ui.source.line_offset(line).unwrap_or_default() as usize;
+            let kind = if index == 0 { "Definition" } else { "Call" };
+            write!(html, "<button data-source-line='{line}' data-column='{column}'>{kind} · line {}, column {}</button>",
+                line + 1, column + 1).unwrap();
+        }
+        html.push_str(concat!(
+            "</div><div class='summary'>Only the listed names will change. Check dynamic uses separately.",
+            "<div class='hint-head'><input id='new-name' placeholder='New function name' aria-label='New function name' />",
+            "<button id='rename-calls'>Rename</button></div><div role='status' id='rename-error'></div></div></div>"
+        ));
+        el("hints").set_inner_html(&html);
+    });
+}
+
+fn rename_calls() {
+    let new = field("new-name").value();
+    let edit = UI.with_borrow(|ui| {
+        let (row, name) = ui.hints.card.as_ref().and_then(|c| c.definition.as_ref())?;
+        if ui.pending || !el("conflict").hidden() {
+            el("rename-error").set_inner_text("Wait for Source to synchronize.");
+            return None;
+        }
+        let sites = match ui.source.direct_calls(*row, name, Some(&new)) {
+            Ok(sites) => sites,
+            Err(error) => {
+                el("rename-error").set_inner_text(error);
+                return None;
+            }
+        };
+        let from = sites.first()?.start;
+        let mut cursor = from;
+        let mut text = String::new();
+        for site in sites {
+            text.push_str(&ui.source.text[cursor..site.start]);
+            text.push_str(&new);
+            cursor = site.end;
+        }
+        Some((
+            ui.source.offset(from) as u32,
+            ui.source.offset(cursor) as u32,
+            text,
+        ))
+    });
+    if let Some((from, to, text)) = edit {
+        let script = area("script");
+        focus("script");
+        script.set_selection_range(from, to).unwrap();
+        type_text(&script, &text, "rename this function");
+    }
 }
 
 fn accept(index: usize) {
@@ -590,7 +718,16 @@ pub(super) fn mount() {
         }
     });
     listen(&el("hints"), "click", |e: MouseEvent| {
-        if let Some(i) = row_index(&e, "data-choice") {
+        let id = e.target().unwrap().unchecked_into::<HtmlElement>().id();
+        if id == "find-calls" {
+            return find_calls();
+        }
+        if id == "rename-calls" {
+            return rename_calls();
+        }
+        if let Some(row) = row_index(&e, "data-source-line") {
+            jump(row, row_index(&e, "data-column").unwrap_or_default() as u32);
+        } else if let Some(i) = row_index(&e, "data-choice") {
             accept(i);
         } else if let Some(start) = row_index(&e, "data-page") {
             UI.with_borrow_mut(|ui| {
@@ -603,14 +740,14 @@ pub(super) fn mount() {
                     el("choices").set_scroll_top(0);
                 }
             });
-        } else if e.target().unwrap().unchecked_into::<HtmlElement>().id() == "retry-reference" {
+        } else if id == "retry-reference" {
             UI.with_borrow_mut(|ui| {
                 if let Some(package) = ui.hints.card.as_ref().and_then(|c| c.retry.as_ref()) {
                     ui.source.libraries.retain(|l| l.name != *package);
                     ui.refresh_card();
                 }
             });
-        } else if e.target().unwrap().unchecked_into::<HtmlElement>().id() == "open-topic" {
+        } else if id == "open-topic" {
             let topic = UI.with_borrow_mut(|ui| {
                 let topic = ui.hints.card.as_mut()?.topic.take();
                 ui.hints.dismiss();

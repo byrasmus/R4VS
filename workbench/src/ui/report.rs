@@ -212,28 +212,8 @@ fn error_line() -> Option<usize> {
 pub(super) fn mount() {
     click("preview-jump", || {
         let Some(row) = error_line() else { return };
-        let offset = UI.with_borrow(|ui| {
-            if ui.pending {
-                return None;
-            }
-            let byte = ui
-                .source
-                .text
-                .split_inclusive('\n')
-                .take(row)
-                .map(str::len)
-                .sum();
-            Some(ui.source.offset(byte) as u32)
-        });
-        if let Some(at) = offset {
-            let editor = area("script");
-            focus("script");
-            editor.set_selection_range(at, at).unwrap();
-            editor.set_scroll_top(
-                (row as i32)
-                    .saturating_mul(assistance::line_height())
-                    .saturating_sub(editor.client_height() / 3),
-            );
+        if !UI.with_borrow(|ui| ui.pending) {
+            assistance::jump(row, 0);
         }
     });
     click("preview-auto", || {

@@ -175,6 +175,89 @@ impl Source {
             .saturating_sub(1)
     }
 
+    pub fn line_offset(&self, row: usize) -> Option<u32> {
+        self.lines.get(row)?.offset.try_into().ok()
+    }
+
+    // On demand only. Match direct syntactic calls, never a package export,
+    // member, arbitrary expression or string. Ambiguous bindings block edits.
+    pub fn direct_calls(
+        &self,
+        row: usize,
+        name: &str,
+        replacement: Option<&str>,
+    ) -> Result<Vec<Range<usize>>, &'static str> {
+        let line = self.lines.get(row).ok_or("Definition changed.")?;
+        let start = self.text.len() - self.text[line.byte..].trim_start().len();
+        let mut sites = Vec::new();
+        let mut previous = "";
+        let mut uncertain = false;
+        let mut calls = Vec::new();
+        let mut replacement_target = false;
+        if self.literate {
+            return Err("Find calls in an R script.");
+        }
+        if let Some(new) = replacement
+            && (!identifier(new)
+                || new.chars().any(|c| c.is_numeric() && !c.is_ascii_digit())
+                || matches!(
+                    new,
+                    "..." | "NA_integer_" | "NA_real_" | "NA_complex_" | "NA_character_"
+                ))
+        {
+            return Err("Enter a valid R name.");
+        }
+        for (r, kind) in lex(&self.text) {
+            let token = &self.text[r.clone()];
+            if matches!(kind, Lexeme::Space | Lexeme::Comment | Lexeme::Newline) {
+                continue;
+            }
+            // f(x) <- value dispatches to the distinct replacement function f<-.
+            if matches!(token, "->" | "->>")
+                || replacement_target && matches!(token, "<-" | "<<-" | "=" | "[" | "$" | "@")
+            {
+                uncertain = true;
+            }
+            replacement_target = false;
+            match kind {
+                Lexeme::Open(_) => calls.push(previous == name),
+                Lexeme::Close => {
+                    replacement_target = calls.pop().unwrap_or_default();
+                    if replacement_target && let Some(parent) = calls.last_mut() {
+                        *parent = true;
+                    }
+                }
+                _ => {}
+            }
+            if kind == Lexeme::Name && !matches!(previous, "::" | ":::" | "$" | "@") {
+                if replacement == Some(token.trim_matches('`')) {
+                    return Err("That name is already in this script.");
+                }
+                if token.trim_matches('`') == name {
+                    if token == name
+                        && (r.start == start
+                            || r.start > start
+                                && self.text[r.end..]
+                                    .trim_start_matches([' ', '\t'])
+                                    .starts_with('('))
+                    {
+                        sites.push(r);
+                    } else {
+                        uncertain = true;
+                    }
+                }
+            }
+            previous = token;
+        }
+        if sites.first().is_none_or(|r| r.start != start) {
+            return Err("Definition changed.");
+        }
+        if replacement.is_some() && (uncertain || !self.issues.is_empty()) {
+            return Err("Resolve syntax errors or other uses of this name before renaming.");
+        }
+        Ok(sites)
+    }
+
     pub fn offset(&self, byte: usize) -> usize {
         let line = &self.lines[self.row(byte)];
         line.offset + self.text[line.byte..byte].encode_utf16().count()
@@ -616,6 +699,7 @@ impl Function {
 
 #[derive(Default, Debug)]
 pub struct Card {
+    pub definition: Option<(usize, String)>,
     pub fix_offset: Option<usize>,
     pub environment: bool,
     pub reference: Option<String>,
@@ -657,6 +741,9 @@ impl Card {
 
     pub fn evidence(&self) -> String {
         let mut lines = vec![self.title.clone()];
+        if let Some((line, _)) = self.definition {
+            lines.push(format!("Local definition on line {}", line + 1));
+        }
         if let Some(version) = &self.reference {
             lines.push(format!("{version} reference"));
         }
@@ -768,7 +855,67 @@ impl Source {
         card
     }
 
-    pub fn inspect(&self, byte: usize, hover: bool) -> Option<Card> {
+    fn describe(&self, card: &mut Card, f: &Function, arg: &str, at: usize) {
+        card.describe(f, arg);
+        if f.origin != "Source" || f.version.is_some() {
+            return;
+        }
+        let Some((pos, _)) = self
+            .functions
+            .iter()
+            .rev()
+            .find(|(pos, item)| *pos < at && item.name == f.name)
+        else {
+            return;
+        };
+        let row = self.row(*pos);
+        card.definition = Some((row, f.name.clone()));
+        // Read the adjacent block from the current draft. An edit above the
+        // declaration can reuse the function index without re-lexing its line.
+        let mut first = row;
+        while first > 0
+            && self.text[self.lines[first - 1].byte..self.lines[first].byte]
+                .trim_start()
+                .starts_with("#'")
+        {
+            first -= 1;
+        }
+        let mut parameter = false;
+        for line in self.text[self.lines[first].byte..self.lines[row].byte].lines() {
+            let body = line.trim_start().trim_start_matches("#'").trim();
+            if let Some(param) = body.strip_prefix("@param ") {
+                if let Some((names, description)) = param.trim().split_once(char::is_whitespace)
+                    && names.split(',').any(|name| name == arg)
+                {
+                    card.detail = description.trim().into();
+                    parameter = true;
+                } else {
+                    parameter = false;
+                }
+            } else if body.starts_with('@') {
+                parameter = false;
+            } else if !body.is_empty() {
+                if parameter {
+                    card.detail.push(' ');
+                    card.detail.push_str(body);
+                } else if card.detail == f.summary {
+                    card.detail = body.into();
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn inspect(&self, byte: usize, hover: bool) -> Option<Card> {
+        self.inspect_with(byte, hover, |_, _| {})
+    }
+
+    pub fn inspect_with(
+        &self,
+        byte: usize,
+        hover: bool,
+        values: impl FnOnce(&str, &mut Card),
+    ) -> Option<Card> {
         self.code(byte, byte)?;
         if self.lines.is_empty() || !self.text.is_char_boundary(byte) {
             return None;
@@ -860,7 +1007,7 @@ impl Source {
         if !token.is_empty() && after.starts_with('(') {
             let name = qualified(text, word.clone());
             if let Some(f) = self.lookup(name, byte) {
-                card.describe(f, "");
+                self.describe(&mut card, f, "", byte);
                 return Some(card);
             }
             if hover || byte == word.end {
@@ -906,7 +1053,7 @@ impl Source {
                         card.choices.push((candidate.into(), f.detail(candidate)));
                     }
                     if let Some(candidate) = remaining().find(|n| n.starts_with(arg)) {
-                        card.describe(f, candidate);
+                        self.describe(&mut card, f, candidate, byte);
                         return Some(card);
                     }
                 }
@@ -944,7 +1091,7 @@ impl Source {
                     active = name;
                 }
             }
-            card.describe(f, active);
+            self.describe(&mut card, f, active, byte);
             if prefix.is_empty() || !card.choices.is_empty() || hover || after.starts_with('=') {
                 return Some(card);
             }
@@ -956,13 +1103,26 @@ impl Source {
             let end = text[..call.end].trim_end().len();
             return self.unknown(call.name, end - call.name.len()..end);
         }
-        if (package.is_some() || !prefix.is_empty()) && !text[..word.start].ends_with(['$', '@']) {
+        if (package.is_some() || !prefix.is_empty())
+            && !text[..word.start].trim_end().ends_with(['$', '@'])
+        {
             if let Some(pkg) = package
                 && let Some(hint) = self.package_hint(pkg)
             {
                 return Some(hint);
             }
             let mut seen = std::collections::HashSet::new();
+            if package.is_none()
+                && !prefix.is_empty()
+                && !after.starts_with('(')
+                && !text[..word.start].trim_end().ends_with("::")
+                && !self
+                    .functions
+                    .iter()
+                    .any(|(pos, f)| *pos < byte && f.name.starts_with(prefix))
+            {
+                values(prefix, &mut card);
+            }
             for f in self
                 .candidates(byte, prefix, package)
                 .filter(|f| seen.insert(&f.name))
@@ -973,7 +1133,11 @@ impl Source {
                     format!("{}(", f.name)
                 };
                 if card.choices.is_empty() {
-                    card.describe(f, "");
+                    card = Card {
+                        replace: word.clone(),
+                        ..Card::default()
+                    };
+                    self.describe(&mut card, f, "", byte);
                 }
                 let label = if f.summary.is_empty() {
                     f.origin.clone()
@@ -1123,7 +1287,8 @@ fn reserved(name: &str) -> bool {
 
 fn qualified(text: &str, name: Range<usize>) -> &str {
     let before = &text[..name.start];
-    if before.ends_with(['$', '@']) {
+    let trimmed = before.trim_end();
+    if trimmed.ends_with(['$', '@']) || (trimmed.len() != before.len() && trimmed.ends_with("::")) {
         return "";
     }
     if let Some(ns) = before.strip_suffix("::") {
@@ -1139,6 +1304,42 @@ fn qualified(text: &str, name: Range<usize>) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_calls_use_current_docs_and_refuse_ambiguous_edits() {
+        let mut s = Source::default();
+        s.update("#' Cost\n#' @param x Original\n#'   amount\n  pris <- function(x) x\n# pris(1)\n'pris(2)'\nother::pris(3)\na $ pris(4)\npris(x = ".into());
+        let card = s.inspect(s.text.len(), false).unwrap();
+        assert!(card.evidence().contains("Local definition on line 4"));
+        assert_eq!(card.detail, "Original amount");
+        s.update(s.text.replace("Original", "Nyt"));
+        assert_eq!(s.inspect(s.text.len(), false).unwrap().detail, "Nyt amount");
+        assert_eq!(s.line_offset(1), Some(8));
+        s.update(format!("{}1)", s.text));
+        let sites = s.direct_calls(3, "pris", Some("beløb")).unwrap();
+        assert_eq!(
+            sites.iter().map(|r| s.row(r.start)).collect::<Vec<_>>(),
+            [3, 8]
+        );
+        for invalid in ["x", "if", "a;rm()", "NA_real_", "x²"] {
+            assert!(s.direct_calls(3, "pris", Some(invalid)).is_err());
+        }
+        s.update(format!("{}\ng <- function(pris) pris(2)", s.text));
+        assert!(s.direct_calls(3, "pris", Some("beløb")).is_err());
+        for lhs in ["pris(sum(1,2))", "names(pris(x))", "attr(pris(x), 'k')"] {
+            s.update(format!("pris <- function(x) x\n{lhs} <- 2"));
+            assert!(s.direct_calls(0, "pris", Some("beløb")).is_err());
+        }
+        s.update("pris <- function(x) x\n2 -> names(pris(x))".into());
+        assert!(s.direct_calls(0, "pris", Some("beløb")).is_err());
+        for prefix in ["pkg:: ", "x $ "] {
+            s.update(format!("pris <- function(x) x\n{prefix}pris("));
+            assert!(
+                s.inspect(s.text.len(), false)
+                    .is_none_or(|card| card.definition.is_none())
+            );
+        }
+    }
+
     #[test]
     fn report_prose_and_other_languages_stay_out_of_r() {
         let mut s = Source {

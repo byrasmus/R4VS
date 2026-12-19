@@ -2284,7 +2284,6 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             if let Some(mut rows) = objects {
                 rows.sort_unstable_by(|a, b| a.name.cmp(&b.name));
                 ui.objects = rows;
-                ui.live_functions();
             }
             let partial = count > ui.objects.len();
             el("count").set_inner_text(&if partial {
@@ -2294,6 +2293,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             });
             if listed || partial != ui.partial {
                 ui.partial = partial;
+                ui.live_functions();
                 ui.environment();
             }
         }

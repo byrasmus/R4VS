@@ -196,6 +196,19 @@ test.suite('R sessions', {concurrency}, () => {
     assert.equal((await r.read()).output, before);
   });
 
+  test('View opens a data frame from an attached package', async t => {
+    const r = await start(t);
+    r.send('View(mtcars)');
+    const opened = (await r.read()).result;
+    assert.equal(opened.error, null);
+    assert.equal(opened.table.title, 'mtcars');
+    assert.equal(opened.table.total, 32);
+    r.send({table: {row: 0, col: 0, down: false, search: '', filters: [], full: true}}, 'agent');
+    const full = (await r.read()).result.table;
+    assert.equal(full.columns[0].cells.length, 32);
+    assert.equal(full.names[31], 'Volvo 142E');
+  });
+
   test('full reads reuse the displayed conversion until execution invalidates it', async t => {
     const r = await start(t);
     r.send(`calls <- 0L

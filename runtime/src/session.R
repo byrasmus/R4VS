@@ -316,7 +316,9 @@ function(input) {
     if (reading_view) stop("Cannot replace View during a table read.", call. = FALSE)
     cache <<- NULL
     expr <- substitute(x)
-    named <- is.symbol(expr) && is.data.frame(x) && identical(parent.frame(), .GlobalEnv)
+    # A name found outside Global Environment, such as datasets::mtcars, is viewed as a snapshot.
+    named <- is.symbol(expr) && is.data.frame(x) && identical(parent.frame(), .GlobalEnv) &&
+      exists(as.character(expr), .GlobalEnv, inherits = FALSE)
     label <- if (missing(title)) deparse1(expr) else as.character(title)
     if (length(label) != 1L || is.na(label)) stop("View requires one title")
     view <<- list(

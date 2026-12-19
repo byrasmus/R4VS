@@ -380,6 +380,17 @@ test.suite('R sessions', {concurrency}, () => {
       .inflateSync(pdf.subarray(content, pdf.indexOf('endstream', content)))
       .toString();
     assert.match(page, /^[^\n]*\nq\n1 1 1 rg [^\n]*\n0 0 576 384 re f\n/);
+    // The Source pane shows a PDF or TIFF through the runtime, at the screen's pixel ratio.
+    const draw = file => {
+      const out = require('node:child_process').execFileSync(binary, ['--file', file, '0', '2']);
+      const end = out.indexOf(10);
+      return [JSON.parse(out.subarray(0, end)), size(out.subarray(end + 1))];
+    };
+    assert.deepEqual(draw(path.join(dir, 'p.pdf')), [{pages: 1, width: 768, height: 512}, [1536, 1024]]);
+    r.send({export: {plot: 'p1', format: 'tiff', width: 1200, height: 800, scale: 1, path: path.join(dir, 'p.tif')}});
+    assert.ifError((await r.read()).result.error);
+    assert.deepEqual(draw(path.join(dir, 'p.tif')), [{pages: 1, width: 1200, height: 800}, [1200, 800]]);
+    assert.throws(() => draw(file), /not a readable TIFF/);
     r.send({forget: {plot: 'p1'}});
     assert.ifError((await r.read()).result.error);
     r.send({render: {plot: 'p1', width: 10, height: 10, scale: 1}});

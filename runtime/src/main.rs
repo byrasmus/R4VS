@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod build;
+mod file;
 mod preview;
 mod session;
 mod shiny;
@@ -162,6 +163,17 @@ fn main() -> io::Result<()> {
         .is_some_and(|arg| arg == "--terminal")
     {
         return terminal::run().map_err(|error| io::Error::other(error.to_string()));
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--file")
+    {
+        // The host shows this line to the user as it is.
+        if let Err(error) = file::run() {
+            eprintln!("{error}");
+            process::exit(1);
+        }
+        return Ok(());
     }
     // A build refuses an unknown action before it creates anything.
     let build_call = match std::env::args_os().nth(1) {

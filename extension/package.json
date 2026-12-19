@@ -350,7 +350,7 @@
         "toolReferenceName": "rPlotExport",
         "icon": "$(save)",
         "userDescription": "Save the selected plot as PNG, JPEG, TIFF, SVG or PDF at an exact size in the project, after your approval.",
-        "modelDescription": "For 'gem mit plot', 'export the plot as PDF', 'save that chart at 1200x800' or similar. Use session and plot from idle r4vs_session_status. R redraws the selected plot from memory into the file, the same operation as the Plots Export dialog. width and height are output pixels. dpi (default 96) sets the resolution: raster files keep exactly width × height pixels with text and lines sized for that dpi, and vector files measure width/dpi × height/dpi inches. For 'til rapporten i 300 dpi' pass dpi 300 with the pixel size that gives the wanted inches. path is relative to the project folder. Report the returned path and bytes. To check how it looks, use r4vs_inspect on the plot. Stop on a changed target.",
+        "modelDescription": "For 'gem mit plot', 'export the plot as PDF', 'save that chart at 1200x800' or similar. Use session and plot from idle r4vs_session_status. R redraws the selected plot from memory into the file, the same operation as the Plots Export dialog. width and height are output pixels. dpi (default 96) sets the resolution: raster files keep exactly width × height pixels with text and lines sized for that dpi, and vector files measure width/dpi × height/dpi inches. For 'til rapporten i 300 dpi' pass dpi 300 with the pixel size that gives the wanted inches. path is relative to the project folder. For \"gem og vis det\" or \"open it\" pass open true. Report the returned path and bytes. To check how it looks, use r4vs_inspect on the plot. Stop on a changed target.",
         "when": "config.r4vs.agentTools && r4vs.active",
         "inputSchema": {
           "type": "object",
@@ -395,6 +395,10 @@
               "type": "string",
               "minLength": 1,
               "description": "File path relative to the project folder, for example figures/mpg.png."
+            },
+            "open": {
+              "type": "boolean",
+              "description": "true shows the saved file in its own tab, in the Source pane with Console, Environment and Plots around it, like Open the file after saving in the dialog. Default false."
             }
           },
           "required": [

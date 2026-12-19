@@ -417,6 +417,7 @@ pub(super) fn mount() {
                     height: d.height,
                     dpi: d.dpi,
                     name: name.trim(),
+                    open: field("export-open").checked(),
                 });
             });
         });

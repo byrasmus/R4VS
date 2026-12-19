@@ -17,6 +17,7 @@ window.r4vsCopy = message => {
 let session, terminal, opening;
 // One object URL per plot view. The pane, Zoom and the export preview show different sizes.
 const plotUrls = new Map();
+let fileUrl;
 const info = (message, restart = false) => {
   const bar = document.getElementById('terminal-info');
   bar.hidden = !message;
@@ -124,6 +125,12 @@ function onMessage({data}) {
       data.png = plotUrls.get(view);
     }
   }
+  // A file tab keeps its last image while it loads or fails.
+  if (data.type === 'file' && data.image) {
+    if (fileUrl) URL.revokeObjectURL(fileUrl);
+    fileUrl = URL.createObjectURL(new Blob([data.image], {type: data.mime}));
+  }
+  if (data.type === 'file') data.image = fileUrl;
   if (data.type === 'state') {
     if (terminal && session !== data.session) {
       terminal.send('close');

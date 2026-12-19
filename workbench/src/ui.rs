@@ -85,6 +85,12 @@ enum Action<'a> {
         height: u32,
         dpi: u32,
         name: &'a str,
+        open: bool,
+    },
+    #[serde(rename = "openFile")]
+    OpenFile {
+        page: usize,
+        scale: f64,
     },
     #[serde(rename = "copyPlot")]
     CopyPlot {
@@ -446,6 +452,7 @@ enum Message {
     ExportFolder {
         label: String,
     },
+    File(file::Shown),
     Exported {
         error: Option<String>,
         #[serde(default)]
@@ -712,6 +719,7 @@ fn set_input(value: &str) {
 mod assistance;
 mod build;
 mod export;
+mod file;
 mod report;
 mod viewer;
 use viewer::{column_tools, mode, step, viewer_events};
@@ -2163,6 +2171,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             field("export-folder").set_value(&label);
             el("export-folder").set_title(&label);
         }
+        Message::File(shown) => file::show(shown),
         Message::Exported { error, cancelled } => export::saved(error, cancelled),
         Message::Copied { error } => export::copied(error),
         Message::Detail {
@@ -2840,6 +2849,7 @@ pub fn mount() {
     report::mount();
     build::mount();
     export::mount();
+    file::mount();
     listen(&el("input"), "input", |_: web_sys::Event| {
         let session = el("session");
         session.set_scroll_top(session.scroll_height());

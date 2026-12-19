@@ -660,6 +660,7 @@ export function activate(context: vscode.ExtensionContext) {
     height: number;
     dpi?: number;
     path: string;
+    open?: boolean;
   };
   // Resolve the export inside the open project. The plot must still be the one the user sees.
   function checkPlotExport(input: PlotExport) {
@@ -914,7 +915,8 @@ export function activate(context: vscode.ExtensionContext) {
             message: new vscode.MarkdownString().appendText(
               `${label} · Plot ${target.page} of ${target.total}\n` +
                 `${size.width} × ${size.height} px · ${Math.round(size.scale * 96)} dpi → ${relative}${exists ? '\nReplaces the existing file.' : ''}\n` +
-                'R redraws the plot into this file. No image is shared with Copilot.'
+                'R redraws the plot into this file. No image is shared with Copilot.' +
+                (input.open ? '\nOpens the file in the Source pane.' : '')
             )
           }
         };
@@ -933,7 +935,16 @@ export function activate(context: vscode.ExtensionContext) {
         );
         if (approval !== approvalRevision || session !== input.session)
           throw new Error('The session changed during export. Refresh status before taking any further action.');
-        return toolResult({...result, path: relative});
+        // The file is saved either way, so a tab that cannot open is reported, not thrown.
+        let opened: true | string | undefined;
+        if (input.open === true)
+          try {
+            ui.showFile(file);
+            opened = true;
+          } catch (error) {
+            opened = error instanceof Error ? error.message : String(error);
+          }
+        return toolResult({...result, path: relative, opened});
       }
     }),
     vscode.lm.registerTool<Inspect>('r4vs_inspect', {

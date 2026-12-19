@@ -4,6 +4,7 @@ import {EmbeddedTerminal} from './terminal';
 import {type Build, buildActions} from './build';
 import {DocumentPreview} from './preview';
 import {randomBytes} from 'node:crypto';
+import {spawn, type ChildProcess} from 'node:child_process';
 import * as path from 'node:path';
 
 type Binding = {
@@ -165,6 +166,67 @@ const folderLabel = (folder: vscode.Uri) => {
   if (!root) return folder.fsPath;
   return [root.name, ...path.relative(root.uri.fsPath, folder.fsPath).split(path.sep).filter(Boolean)].join('/');
 };
+// A file shown in the Source pane. The webview draws PNG, JPEG and SVG itself.
+// The runtime draws one page of a PDF or TIFF, so neither waits on R.
+const fileTypes: Record<string, string | undefined> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.svg': 'image/svg+xml',
+  '.pdf': undefined,
+  '.tif': undefined,
+  '.tiff': undefined
+};
+type FileView = {
+  uri: vscode.Uri;
+  generation: number;
+  child?: ChildProcess;
+  loading: boolean;
+  page: number;
+  pages: number;
+  bytes?: number;
+  image?: Uint8Array;
+  mime?: string;
+  width?: number;
+  height?: number;
+  error?: string;
+};
+// A webview receives a Node Buffer as a plain object. A Uint8Array view of the same memory arrives as bytes.
+const bytesView = (bytes: Uint8Array) => new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+const fileSize = (bytes: number) =>
+  bytes < 1024
+    ? `${bytes} B`
+    : bytes < 1048576
+      ? `${(bytes / 1024).toFixed(1)} KB`
+      : `${(bytes / 1048576).toFixed(1)} MB`;
+// One page from the runtime: a JSON header line with the page count and CSS size, then the PNG.
+function drawFile(root: vscode.Uri, file: string, page: number, scale: number, started: (child: ChildProcess) => void) {
+  const binary = vscode.Uri.joinPath(root, 'out', process.platform === 'win32' ? 'r4vs-runtime.exe' : 'r4vs-runtime');
+  return new Promise<{pages: number; width: number; height: number; image: Uint8Array}>((resolve, reject) => {
+    const child = spawn(binary.fsPath, ['--file', file, String(page), String(scale)], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true
+    });
+    started(child);
+    let header = '';
+    const parts: Buffer[] = [];
+    let error = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (header.endsWith('\n')) return parts.push(chunk);
+      const end = chunk.indexOf(10);
+      if (end < 0) return (header += chunk);
+      header += chunk.subarray(0, end + 1);
+      parts.push(chunk.subarray(end + 1));
+    });
+    child.stderr.on('data', chunk => (error += chunk));
+    child.on('error', reject);
+    child.on('close', (code, signal) => {
+      if (signal) return reject(new Error('Cancelled.'));
+      if (code !== 0) return reject(new Error(error.trim() || 'R4VS could not draw this file.'));
+      resolve({...JSON.parse(header), image: bytesView(Buffer.concat(parts))});
+    });
+  });
+}
 // A page without png has not been drawn yet. It is drawn when it is selected or shared.
 type Plot = {id: string; png?: Uint8Array; size?: PlotSize; command: Command; shared: boolean};
 // Each view shows the selected plot at its own size. Pane images stay with their plot for navigation.
@@ -749,6 +811,9 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     if (written.size !== exported.bytes || !written.size)
       throw new Error('The exported file is missing or incomplete.');
     const name = path.basename(file.fsPath);
+    // An open tab of this file shows the new contents.
+    const shown = this.fileView(file);
+    if (shown) this.reloadFile(shown);
     const by = origin === 'agent' ? 'Copilot saved' : 'Saved';
     const dpi = Math.round(size.scale * 96);
     this.broadcast({
@@ -756,6 +821,94 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       text: `${by} ${name} · ${size.width} × ${size.height} ${plotFormats[format]} · ${dpi} dpi`
     });
     return {path: file.fsPath, bytes: written.size, format, width: size.width, height: size.height, dpi, origin};
+  }
+
+  private fileViews = new Map<vscode.WebviewPanel, FileView>();
+
+  private fileView(uri: vscode.Uri) {
+    return [...this.fileViews].find(([, view]) => view.uri.toString() === uri.toString())?.[0];
+  }
+
+  /** Show a file like a script: its own tab, with the file in the Source pane and the workbench around it. */
+  showFile(uri: vscode.Uri, doc = [...this.panels.values()].find(this.belongs)) {
+    if (!(path.extname(uri.path).toLowerCase() in fileTypes))
+      throw new Error('R4VS shows PNG, JPEG, SVG, PDF and TIFF files.');
+    const open = this.fileView(uri);
+    if (open) {
+      open.reveal(open.viewColumn);
+      return this.reloadFile(open);
+    }
+    if (!doc || !this.belongs(doc)) throw new Error('Open an R script of this project to show files beside it.');
+    const source = [...this.panels].find(([panel, owner]) => owner === doc && panel.visible);
+    const panel = vscode.window.createWebviewPanel(
+      'r4vs.file',
+      path.basename(uri.path),
+      source?.[0].viewColumn ?? vscode.ViewColumn.Active,
+      {retainContextWhenHidden: true}
+    );
+    panel.iconPath = new vscode.ThemeIcon(uri.path.toLowerCase().endsWith('.pdf') ? 'file-pdf' : 'file-media');
+    this.fileViews.set(panel, {uri, generation: 0, loading: true, page: 0, pages: 1});
+    this.connect(doc, panel, 'file');
+  }
+
+  // The page asks for the image at its own pixel ratio once it shows the loading state.
+  private reloadFile(panel: vscode.WebviewPanel) {
+    const view = this.fileViews.get(panel);
+    if (!view) return;
+    view.loading = true;
+    void panel.webview.postMessage(this.fileMessage(panel));
+  }
+
+  private fileMessage(panel: vscode.WebviewPanel) {
+    const {uri, loading, page, pages, bytes, image, mime, width, height, error} = this.fileViews.get(panel)!;
+    const format = path.extname(uri.path).slice(1).toUpperCase();
+    return {
+      type: 'file',
+      name: path.basename(uri.path),
+      folder: folderLabel(vscode.Uri.joinPath(uri, '..')),
+      detail: [format, bytes === undefined ? '' : fileSize(bytes)].filter(Boolean).join(' · '),
+      loading,
+      page,
+      pages,
+      // The page keeps the last image while this one loads.
+      image: loading ? undefined : image,
+      mime,
+      width,
+      height,
+      error
+    };
+  }
+
+  private loadFile(panel: vscode.WebviewPanel, page: unknown, scale: unknown) {
+    const view = this.fileViews.get(panel);
+    if (!view) return;
+    const generation = ++view.generation;
+    view.child?.kill();
+    const done = (fields: Partial<FileView>) => {
+      if (view.generation !== generation) return;
+      Object.assign(view, {loading: false, child: undefined, error: undefined}, fields);
+      void panel.webview.postMessage(this.fileMessage(panel));
+    };
+    const read = async () => {
+      if (
+        !Number.isInteger(page) ||
+        (page as number) < 0 ||
+        typeof scale !== 'number' ||
+        !(scale >= 0.25 && scale <= 8)
+      )
+        throw new Error('Invalid page or scale.');
+      const {size} = await vscode.workspace.fs.stat(view.uri);
+      const mime = fileTypes[path.extname(view.uri.path).toLowerCase()];
+      if (mime) {
+        const image = bytesView(await vscode.workspace.fs.readFile(view.uri));
+        return {bytes: size, image, mime, page: 0, pages: 1, width: undefined, height: undefined};
+      }
+      if (view.uri.scheme !== 'file')
+        throw new Error('R4VS draws PDF and TIFF files from a folder on the workspace host only.');
+      const drawn = await drawFile(this.root, view.uri.fsPath, page as number, scale, child => (view.child = child));
+      return {bytes: size, mime: 'image/png', page: page as number, ...drawn};
+    };
+    read().then(done, error => done({error: error instanceof Error ? error.message : String(error)}));
   }
 
   currentPlot(id?: number) {
@@ -829,7 +982,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   // Save Plot as Image. The webview names the file. The folder is the one the user chose with
   // Browse, or the project. R writes the file on the workspace host.
   private async savePlot(
-    message: {id: number; format: PlotFormat; width: number; height: number; dpi: number; name: unknown},
+    message: {id: number; format: PlotFormat; width: number; height: number; dpi: number; name: unknown; open: unknown},
     doc: vscode.TextDocument
   ) {
     const current = this.currentPlot(message.id);
@@ -855,6 +1008,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     if (this.selectionRevision !== message.id || this.plots[this.plotIndex] !== current)
       throw new Error('Plot changed. Nothing was exported.');
     await this.exportPlot(current, format, size, file, 'user', command => this.run(command, doc, this.state.session));
+    if (message.open === true) this.showFile(file, doc);
     return {};
   }
 
@@ -1020,7 +1174,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     );
     this.viewer = panel;
     panel.iconPath = new vscode.ThemeIcon('table');
-    this.connect(doc, panel, true);
+    this.connect(doc, panel, 'data');
   }
 
   constructor(
@@ -1048,7 +1202,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   }
 
   resolveCustomTextEditor(doc: vscode.TextDocument, panel: vscode.WebviewPanel) {
-    this.connect(doc, panel, false);
+    this.connect(doc, panel, 'source');
     if (this.layoutStarted) return;
     this.layoutStarted = true;
     void this.layout(panel).catch(error => vscode.window.showWarningMessage('R4VS layout: ' + error.message));
@@ -1067,7 +1221,9 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     if (panel.visible) await vscode.commands.executeCommand('workbench.action.focusActiveEditorGroup');
   }
 
-  private connect(doc: vscode.TextDocument, panel: vscode.WebviewPanel, viewer: boolean) {
+  private connect(doc: vscode.TextDocument, panel: vscode.WebviewPanel, kind: 'source' | 'data' | 'file') {
+    // Data and file tabs show the workbench around another view and never edit the script.
+    const viewer = kind !== 'source';
     // The host assigns the identity. Never accept an owner supplied by the webview.
     const owner = ++this.nextOwner;
     const report =
@@ -1158,7 +1314,8 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       const older = first ? this.history.slice(0, this.history.indexOf(first)) : this.history;
       if (older.length) send({type: 'history', commands: older});
       for (const entry of this.entries) send(entry);
-      if (viewer) {
+      if (kind === 'file') send(this.fileMessage(panel));
+      if (kind === 'data') {
         if (typeof this.refresh === 'object') {
           send({type: 'table', ...this.refresh.selection, table: this.refresh.table, generation: this.generation});
         } else if (this.window) {
@@ -1208,6 +1365,8 @@ export class Workbench implements vscode.CustomTextEditorProvider {
         this.window = undefined;
         this.refresh = undefined;
       }
+      this.fileViews.get(panel)?.child?.kill();
+      this.fileViews.delete(panel);
       changes?.dispose();
       config.dispose();
       folders.dispose();
@@ -1301,6 +1460,9 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             } catch (error) {
               send({type: 'exported', error: error instanceof Error ? error.message : String(error)});
             }
+            break;
+          case 'openFile':
+            if (kind === 'file') this.loadFile(panel, message.page, message.scale);
             break;
           case 'exportFolder': {
             if (!this.belongs(doc)) return;

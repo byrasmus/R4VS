@@ -263,6 +263,7 @@ button[aria-disabled='true'] {
   outline-offset: -1px;
 }
 #next svg,
+#file-next svg,
 #forward svg,
 #later svg {
   transform: rotate(180deg);
@@ -316,6 +317,63 @@ textarea {
   border: 0;
   padding: 0;
   outline: none;
+}
+/* A file in its own tab, on the checkerboard of the export preview so transparency shows. */
+#file .toolbar {
+  height: 42px;
+  padding: 0 10px;
+  gap: 6px;
+  border: 0;
+}
+#file .toolbar > svg {
+  width: 16px;
+  height: 16px;
+}
+#file-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#file-pages {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+#file-pages[hidden] {
+  display: none;
+}
+#file-stage {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: grid;
+  place-items: safe center;
+  padding: 24px;
+  background: repeating-conic-gradient(var(--raised) 0 25%, var(--bg) 0 50%) 0 0 / 16px 16px;
+}
+#file-stage > * {
+  grid-area: 1 / 1;
+}
+#file-image {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  box-shadow: 0 2px 8px var(--vscode-widget-shadow, transparent);
+}
+#file-stage[aria-busy='true'] #file-image,
+#file-stage.stale #file-image {
+  opacity: 0.5;
+}
+#file-state {
+  margin: 0;
+  padding: 4px 8px;
+  border-radius: 4px;
+  color: var(--fg);
+  background: var(--raised);
+}
+#file-state:empty {
+  display: none;
 }
 #editor {
   position: relative;
@@ -1794,6 +1852,12 @@ select option {
 }
 .export-settings select {
   height: 24px;
+}
+.export-settings .check {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 .segmented {
   display: flex;

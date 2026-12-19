@@ -65,6 +65,7 @@ test.beforeEach(async ({page}) => {
             'clearEnvironment',
             'exportFolder',
             'copyPlot',
+            'openFile',
             'table',
             'stopshiny',
             'shortcuts',
@@ -358,7 +359,8 @@ test('Plots reports its device-pixel size and exports at an exact size like RStu
     width: 1800,
     height: 1200,
     dpi: 300,
-    name: 'Rplot.svg'
+    name: 'Rplot.svg',
+    open: true
   });
   await expect(page.locator('#export-status')).toHaveText('Saving…');
   await expect(page.getByRole('button', {name: 'Save', exact: true})).toHaveAttribute('aria-disabled', 'true');
@@ -1087,6 +1089,51 @@ test('Clear Environment confirms the exact count for the selected session and fo
   await send({type: 'snapshot', count: 0, objects: []});
   await expect(clear).toBeDisabled();
   await expect(page.locator('#objects')).toBeFocused();
+});
+
+test('A saved file shows in the Source pane like a script and pages through a PDF', async ({page}) => {
+  const notify = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
+  const file = {type: 'file', name: 'Rplot.pdf', folder: 'motor-trends/figures', detail: 'PDF · 27.0 KB', pages: 1};
+  await notify({...file, loading: true, page: 0});
+  await expect(page.locator('#file-title')).toHaveText('Rplot.pdf');
+  await expect(page.locator('#file-state')).toHaveText('Opening Rplot.pdf…');
+  await expect(page.locator('#file-stage')).toHaveAttribute('aria-busy', 'true');
+  // The file takes the Source pane only. Console and the other panes stay.
+  await expect(page.locator('#editor')).toBeHidden();
+  await expect(page.locator('#input')).toBeVisible();
+  const scale = await page.evaluate(() => devicePixelRatio);
+  expect(await page.evaluate(() => window.openFile)).toEqual({type: 'openFile', page: 0, scale});
+  const png = await page.evaluate(async () => {
+    const canvas = Object.assign(document.createElement('canvas'), {width: 80, height: 40});
+    const blob = await new Promise(resolve => canvas.toBlob(resolve));
+    return new Uint8Array(await blob.arrayBuffer());
+  });
+  await page.evaluate(
+    ([file, png]) =>
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          data: {...file, loading: false, page: 0, pages: 3, image: new Uint8Array(png), mime: 'image/png', width: 40}
+        })
+      ),
+    [file, [...png]]
+  );
+  const image = page.getByRole('img', {name: 'Rplot.pdf'});
+  await expect(image).toBeVisible();
+  // A page drawn at the pixel ratio keeps its CSS size.
+  expect((await image.boundingBox()).width).toBeCloseTo(40, 0);
+  await expect(page.locator('#file-state')).toBeEmpty();
+  await expect(page.locator('#file-page')).toHaveText('Page 1 of 3');
+  await expect(page.getByRole('button', {name: 'Previous page'})).toBeDisabled();
+  await page.getByRole('button', {name: 'Next page'}).click();
+  expect(await page.evaluate(() => window.openFile)).toEqual({type: 'openFile', page: 1, scale});
+  await expect(page.locator('#file-state')).toHaveText('Opening page 2…');
+  await expect(page.locator('#file-stage')).toHaveAttribute('aria-busy', 'true');
+  await expect(image).toBeVisible();
+  // A failed page keeps the last image, dimmed, under the reason.
+  await notify({...file, loading: false, page: 0, pages: 3, error: 'The PDF has 3 pages.'});
+  await expect(page.locator('#file-state')).toHaveText('The PDF has 3 pages.');
+  await expect(page.locator('#file-stage')).toHaveClass(/stale/);
+  await expect(image).toBeVisible();
 });
 
 test('A small table fills the pane and a dismissed summary cannot reopen it', async ({page}) => {

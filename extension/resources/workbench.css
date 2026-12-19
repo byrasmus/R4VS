@@ -1411,7 +1411,7 @@ button.row:hover code {
 .member {
   display: grid;
   align-items: center;
-  grid-template-columns: minmax(0, 28%) minmax(0, 20%) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 28%) minmax(0, 7ch) minmax(0, 1fr);
   gap: 6px;
   min-height: 21px;
 }
@@ -1422,9 +1422,9 @@ button.row:hover code {
   color: var(--dim);
   font-size: 11px;
 }
+/* One line like str(). The title holds the whole preview. */
 .member span {
   color: var(--fg);
-  white-space: normal;
   user-select: text;
 }
 #debug-frame {

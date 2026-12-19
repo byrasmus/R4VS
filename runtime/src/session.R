@@ -131,6 +131,14 @@ function(input) {
     text[clipped] <- paste0(text[clipped], "\u2026")
     text
   }
+  # An approved full read keeps every double exactly: 15 digits, or 17 where 15 would round.
+  exact <- function(x) {
+    text <- formatC(x, digits = 15L, width = 1L, format = "g")
+    finite <- is.finite(x)
+    off <- finite & as.numeric(ifelse(finite, text, "0")) != x
+    text[off] <- formatC(x[off], digits = 17L, width = 1L, format = "g")
+    trimws(text)
+  }
   sample_text <- function(x, limit = NULL) {
     factor <- is.factor(x) && typeof(x) == "integer" && is.character(attr(x, "levels", exact = TRUE))
     if ((is.object(x) && !factor) || !typeof(x) %in% atomic_types) return("")
@@ -138,6 +146,7 @@ function(input) {
     if (!n) return("")
     values <- if (is.null(limit) && !factor) x else .subset(x, seq_len(min(n, if (is.null(limit)) n else limit)))
     text <- if (is.character(values)) quoted(values, limit)
+    else if (is.double(values) && is.null(limit)) exact(values)
     else if (is.double(values)) trimws(formatC(values, digits = 7L, width = 1L, format = "g"))
     else as.character(values)
     text <- paste0(paste(text, collapse = " "), if (!is.null(limit) && n > limit) " \u2026" else "")
@@ -368,12 +377,13 @@ function(input) {
   }), name = "tools:r4vs", warn.conflicts = FALSE)
 
   # NA stays missing. NaN, Inf and the text "NA" stay text.
-  display <- function(values) {
+  display <- function(values, full = FALSE) {
     if (length(dim(values)) == 2L) return(rep(sprintf("<%s>", class(values)[1L]), nrow(values)))
     if (!length(values)) return(character())
     if (is.character(values) && !is.object(values)) return(as.character(values))
     plain <- is.double(values) && !is.object(values)
     text <- if (is.character(values) || is.factor(values)) as.character(values)
+    else if (plain && full) exact(values)
     else if (plain) formatC(values, digits = 15L, width = 1L, format = "g")
     else if (inherits(values, "POSIXct")) format(values, usetz = TRUE)
     else if (is.object(values)) format(values)
@@ -508,7 +518,7 @@ function(input) {
           values[selected, , drop = FALSE] else values[selected]
         column <- list(
           name = clean(names(data)[i]), kind = clean(class(values)[1L]), shape = shape(values),
-          cells = if (plain && is.integer(part)) part else cell(display(part))
+          cells = if (plain && is.integer(part)) part else cell(display(part, full))
         )
         if (plain) column$order <- rows
         column

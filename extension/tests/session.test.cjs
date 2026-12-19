@@ -209,6 +209,18 @@ test.suite('R sessions', {concurrency}, () => {
     assert.equal(full.names[31], 'Volvo 142E');
   });
 
+  test('a full table read keeps every double exactly while the grid shows 15 digits', async t => {
+    const r = await start(t);
+    r.send('View(data.frame(r = c(0.1 + 0.2, 1/3, 1e-300)))');
+    assert.deepEqual((await r.read()).result.table.columns[0].cells, ['0.3', '0.333333333333333', '1e-300']);
+    r.send({table: {row: 0, col: 0, down: false, search: '', filters: [], full: true}}, 'agent');
+    assert.deepEqual((await r.read()).result.table.columns[0].cells, [
+      '0.30000000000000004',
+      '0.33333333333333331',
+      '1e-300'
+    ]);
+  });
+
   test('full reads reuse the displayed conversion until execution invalidates it', async t => {
     const r = await start(t);
     r.send(`calls <- 0L
@@ -703,7 +715,7 @@ test.suite('R sessions', {concurrency}, () => {
     names(result)[2] <- NA_character_
     ratio <- c(41.98123456789, 1e6, NA, -Inf)
     cyl <- factor(c("6","6","4","8"), c("4","6","8","10","12"))
-    cars <- data.frame(cyl)`);
+    cars <- data.frame(cyl, ratio = c(41.98123456789, 0.1 + 0.2, 1e-300, NA))`);
     const snapshot = (await r.read()).result;
     assert.equal(snapshot.error, null);
     if (snapshot.objects.find(item => item.name === 'df').kind === 'object') return t.skip('rlang unavailable');
@@ -726,6 +738,9 @@ test.suite('R sessions', {concurrency}, () => {
     r.send({object: {name: 'cars'}}, 'agent');
     const levels = (await r.read()).result.detail.fields[0];
     assert.deepEqual(levels, {name: 'cyl', kind: 'factor', preview: 'w/ 5 levels "4","6","8","10","12": 2 2 1 3'});
+    // An approved full read rounds nothing, unlike the local one-line form.
+    const full = (await (r.send({object: {name: 'cars'}}, 'agent'), r.read())).result.detail.fields[1].preview;
+    assert.equal(full, '41.98123456789 0.30000000000000004 1e-300 NA');
   });
 
   test('installed references use static Rd and preserve the original session', async t => {

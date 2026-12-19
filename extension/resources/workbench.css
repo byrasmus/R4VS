@@ -12,6 +12,8 @@
   --line: color-mix(in srgb, var(--fg) 11%, var(--bg));
   --accent: var(--vscode-focusBorder);
   --link: var(--vscode-textLink-foreground, var(--accent));
+  /* Charts and distributions use the theme's chart color, inactive data at reduced opacity. */
+  --chart: var(--vscode-charts-blue, var(--link));
   --warn: var(--vscode-editorWarning-foreground, var(--fg));
   --surface: var(--bg);
   --raised: color-mix(in srgb, var(--fg) 5%, var(--bg));
@@ -285,8 +287,10 @@ button[aria-disabled='true'] {
   background: var(--vscode-button-hoverBackground, var(--vscode-button-background));
 }
 .badge {
-  color: var(--link);
-  background: color-mix(in srgb, var(--link) 12%, transparent);
+  color: var(--vscode-badge-foreground, var(--fg));
+  background: var(--vscode-badge-background, var(--raised));
+  outline: 1px solid var(--vscode-contrastBorder, transparent);
+  outline-offset: -1px;
   padding: 1px 6px;
   border-radius: 8px;
 }
@@ -554,7 +558,7 @@ textarea {
   min-width: 5px;
   max-width: 32px;
   padding: 0;
-  color: var(--link);
+  color: var(--chart);
   opacity: 0.8;
 }
 .bin svg {
@@ -563,8 +567,7 @@ textarea {
   fill: currentColor;
   stroke: none;
 }
-#distribution .bin:hover {
-  color: var(--fg);
+#distribution .bin:is(:hover, :focus-visible) {
   opacity: 1;
 }
 #cards {

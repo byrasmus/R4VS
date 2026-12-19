@@ -602,19 +602,32 @@ test.suite('R sessions', {concurrency}, () => {
     bad <- rawToChar(as.raw(255))
     Encoding(bad) <- "UTF-8"
     result <- list(names=c("Æble", NA_character_, "NA", "<b>", "last"), structure(1, class="trap"))
-    names(result)[2] <- NA_character_`);
+    names(result)[2] <- NA_character_
+    ratio <- c(41.98123456789, 1e6, NA, -Inf)
+    cyl <- factor(c("6","6","4","8"), c("4","6","8","10","12"))
+    cars <- data.frame(cyl)`);
     const snapshot = (await r.read()).result;
     assert.equal(snapshot.error, null);
     if (snapshot.objects.find(item => item.name === 'df').kind === 'object') return t.skip('rlang unavailable');
-    assert.equal(snapshot.objects.find(item => item.name === 'x').sample, '1, 2, 3, 4, …');
+    const sample = name => snapshot.objects.find(item => item.name === name);
+    assert.equal(sample('x').sample, '1 2 3 4 5 6 7 8 9 10 …');
+    assert.equal(sample('ratio').sample, '41.98123 1000000 NA -Inf');
+    assert.deepEqual([sample('cyl').kind, sample('cyl').length], ['factor', 4]);
+    assert.equal(sample('cyl').sample, 'w/ 5 levels "4","6","8","10",..: 2 2 1 3');
     r.send({object: {name: 'df', limit: 1}}, 'agent');
     const read = (await r.read()).result;
     assert.equal(read.objects, undefined);
-    assert.deepEqual(read.detail, {total: 2, fields: [{name: 'id', kind: 'integer', preview: '1, …'}]});
+    assert.deepEqual(read.detail, {
+      total: 2,
+      fields: [{name: 'id', kind: 'integer', preview: '1 2 3 4 5 6 7 8 9 10 …'}]
+    });
     r.send({object: {name: 'result', limit: 24}});
     const list = (await r.read()).result.detail;
-    assert.equal(list.fields[0].preview, '"Æble", NA, "NA", "<b>", …');
+    assert.equal(list.fields[0].preview, '"Æble" NA "NA" "<b>" "last"');
     assert.deepEqual(list.fields[1], {name: '[[2]]', kind: 'trap', preview: ''});
+    r.send({object: {name: 'cars'}}, 'agent');
+    const levels = (await r.read()).result.detail.fields[0];
+    assert.deepEqual(levels, {name: 'cyl', kind: 'factor', preview: 'w/ 5 levels "4","6","8","10","12": 2 2 1 3'});
   });
 
   test('installed references use static Rd and preserve the original session', async t => {
@@ -764,7 +777,7 @@ test.suite('R sessions', {concurrency}, () => {
         result.detail.fields[31].preview,
         Array(200)
           .fill('"' + 'å'.repeat(300) + '"')
-          .join(', ')
+          .join(' ')
       );
     } else assert.match(result.error, /cannot be inspected safely/);
   });

@@ -943,9 +943,11 @@ test('Inspect keeps focus by name and shows a bounded preview without executing 
   await send({
     type: 'snapshot',
     count: 2,
-    objects: [df, {name: 'x', kind: 'integer', length: 4, sample: '1, 2, 3, 4'}]
+    objects: [df, {name: 'x', kind: 'integer', length: 4, sample: '1 2 3 4'}]
   });
-  await expect(page.locator('#objects')).toContainText('1, 2, 3, 4');
+  // RStudio's one-line form: type, length and values, and str() rows for a data frame.
+  await expect(page.locator('#objects')).toContainText('int [1:4]1 2 3 4');
+  await expect(page.locator('#objects')).toContainText('32 obs. of 2 variables');
   await expect(page.getByRole('button', {name: 'Inspect x'})).toHaveCount(0);
   // Copilot may read a vector through the same detail operation, but the row stays a one-line value.
   await send({type: 'detail', name: 'x', detail: {total: 4, fields: [{name: '[1]', kind: 'integer', preview: '1'}]}});
@@ -963,9 +965,9 @@ test('Inspect keeps focus by name and shows a bounded preview without executing 
   await send({
     type: 'detail',
     name: 'df',
-    detail: {total: 2, fields: [{name: 'mpg', kind: 'double', preview: '21, 22.8, …'}]}
+    detail: {total: 2, fields: [{name: 'mpg', kind: 'double', preview: '21 22.8 …'}]}
   });
-  await expect(page.getByText('21, 22.8, …')).toBeVisible();
+  await expect(page.locator('#objects .member')).toHaveText('$ mpgnum21 22.8 …');
   await send({type: 'snapshot', count: 2, objects: [{...df, name: 'aa'}, df]});
   await expect(arrow).toBeFocused();
   expect(await page.evaluate(() => window.execute?.code)).toBeUndefined();

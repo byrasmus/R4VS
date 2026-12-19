@@ -2,7 +2,7 @@ use super::commands::Operation;
 use super::shortcuts::{ALT, CTRL, Keymap, META, SHIFT, Surface};
 use super::{
     HISTORY_LIMIT, byte_at_utf16, escape, execution, help, highlight, history_cursor, next_window,
-    operator_insertion, pipe_operator, split_topic, toggle_comment, topic_at, view_call,
+    operator_insertion, pipe_operator, r_type, split_topic, toggle_comment, topic_at, view_call,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -185,14 +185,20 @@ struct Detail {
 impl Detail {
     fn html(&self) -> String {
         let mut html = String::new();
+        // Rows read like str(): `$ mpg  num  21 21 22.8 …`.
         for field in &self.fields {
             let name = escape(&field.name);
+            let label = if field.name.starts_with("[[") {
+                name.clone()
+            } else {
+                format!("$ {name}")
+            };
             let value = escape(field.preview.as_deref().unwrap_or_default());
             write!(
                 html,
-                "<div class='member'><code title='{name}'>{name}</code>\
+                "<div class='member'><code title='{name}'>{label}</code>\
                 <small>{}</small><span title='{value}'>{value}</span></div>",
-                escape(&field.kind)
+                escape(&r_type(&field.kind, None))
             )
             .unwrap();
         }
@@ -1362,20 +1368,14 @@ impl Ui {
                 "data.frame" => (
                     0,
                     format!(
-                        "{} × {}",
+                        "{} obs. of {} variables",
                         item.rows.unwrap_or_default(),
                         item.cols.unwrap_or_default()
                     ),
                 ),
                 "lm" | "glm" | "summary.lm" => (1, escape(&item.kind)),
                 "closure" => (2, "function".to_owned()),
-                _ => (
-                    3,
-                    match item.length {
-                        Some(n) if n != 1 => format!("{} [{n}]", escape(&item.kind)),
-                        _ => escape(&item.kind),
-                    },
-                ),
+                _ => (3, escape(&r_type(&item.kind, item.length))),
             };
             counts[index] += 1;
             let name = escape(&item.name);
@@ -1393,7 +1393,14 @@ impl Ui {
                 .as_ref()
                 .filter(|(name, _)| expandable && name == &item.name);
             let row = &mut groups[index];
-            let line = format!("<code>{name}</code><small>{kind}</small><span>{preview}</span>");
+            // A value follows its type directly, like RStudio. Other descriptions get a separator.
+            let class = if item.sample.is_some() {
+                " class='values'"
+            } else {
+                ""
+            };
+            let line =
+                format!("<code>{name}</code><small>{kind}</small><span{class}>{preview}</span>");
             if expandable {
                 let arrow = "<svg aria-hidden='true'><use href='#i-arrow'/></svg>";
                 let toggle = format!(

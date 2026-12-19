@@ -337,6 +337,26 @@ fn execution(text: &str, start: u32, end: u32, advance: bool) -> (&str, Option<u
     )
 }
 
+/// The type and length part of RStudio's one-line value: `int [1:100]`, `chr`, `num(0)`.
+/// `length` is `None` where the row already names it, as in a data frame's `str()` rows.
+fn r_type(kind: &str, length: Option<u64>) -> String {
+    let short = match kind {
+        "integer" => "int",
+        "double" => "num",
+        "character" => "chr",
+        "logical" => "logi",
+        "complex" => "cplx",
+        "factor" => "fct",
+        "ordered" => "ord",
+        other => other,
+    };
+    match length {
+        Some(0) => format!("{short}(0)"),
+        Some(n) if n > 1 => format!("{short} [1:{n}]"),
+        _ => short.to_owned(),
+    }
+}
+
 fn view_call(name: &str) -> String {
     let syntactic = name.starts_with(|c: char| c.is_alphabetic() || c == '.')
         && name
@@ -681,6 +701,14 @@ fn toggle_comment(text: &str, start: usize, end: usize) -> (Range<usize>, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn values_use_rstudio_type_abbreviations() {
+        assert_eq!(r_type("integer", Some(100)), "int [1:100]");
+        assert_eq!(r_type("character", Some(1)), "chr");
+        assert_eq!(r_type("double", Some(0)), "num(0)");
+        assert_eq!(r_type("factor", None), "fct");
+        assert_eq!(r_type("Date", None), "Date");
+    }
     #[test]
     fn new_commands_keep_the_recalled_position_until_prompt_submission() {
         assert_eq!(history_cursor(2, 3, false), 2);

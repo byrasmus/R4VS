@@ -1377,9 +1377,15 @@ textarea {
   flex: 1;
   color: var(--fg);
 }
-.row > span:not(:empty)::before {
+.row > span:not(:empty, .values)::before {
   content: '\00b7  ';
   color: var(--dim);
+}
+.row > .values,
+.member span {
+  font:
+    11.5px var(--vscode-editor-font-family),
+    monospace;
 }
 .row small {
   max-width: 34%;
@@ -1413,7 +1419,7 @@ button.row:hover code {
   color: var(--fg);
 }
 .member small {
-  color: var(--link);
+  color: var(--dim);
   font-size: 11px;
 }
 .member span {

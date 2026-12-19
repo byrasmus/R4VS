@@ -99,19 +99,34 @@ function(input) {
 
   # Never dispatch print, format, length or [ methods on user classes.
   atomic_types <- c("integer", "double", "logical", "character", "complex", "raw")
+  # Values separated by spaces like str(). The workbench adds the type and length.
+  # A factor shows its levels and codes. .subset drops the class, so no method runs.
+  quoted <- function(values, limit) {
+    short <- if (is.null(limit)) values else substr(values, 1L, 36L)
+    text <- encodeString(short, quote = '"')
+    text[is.na(values)] <- "NA"
+    clipped <- !is.na(values) & short != values
+    text[clipped] <- paste0(text[clipped], "\u2026")
+    text
+  }
   sample_text <- function(x, limit = NULL) {
-    if (is.object(x) || !typeof(x) %in% atomic_types) return("")
+    factor <- is.factor(x) && typeof(x) == "integer" && is.character(attr(x, "levels", exact = TRUE))
+    if ((is.object(x) && !factor) || !typeof(x) %in% atomic_types) return("")
     n <- length(x)
-    if (!n) return("empty")
-    values <- if (is.null(limit)) x else .subset(x, seq_len(min(n, limit)))
-    if (is.character(values)) {
-      short <- if (is.null(limit)) values else substr(values, 1L, 36L)
-      text <- encodeString(short, quote = '"')
-      text[is.na(values)] <- "NA"
-      clipped <- !is.na(values) & short != values
-      text[clipped] <- paste0(text[clipped], "\u2026")
-    } else text <- as.character(values)
-    paste0(paste(text, collapse = ", "), if (!is.null(limit) && n > limit) ", \u2026" else "")
+    if (!n) return("")
+    values <- if (is.null(limit) && !factor) x else .subset(x, seq_len(min(n, if (is.null(limit)) n else limit)))
+    text <- if (is.character(values)) quoted(values, limit)
+    else if (is.double(values)) trimws(formatC(values, digits = 7L, width = 1L, format = "g"))
+    else as.character(values)
+    text <- paste0(paste(text, collapse = " "), if (!is.null(limit) && n > limit) " \u2026" else "")
+    if (!factor) return(text)
+    levels <- attr(x, "levels", exact = TRUE)
+    # Only the local preview shortens levels. An approved full read gets all of them.
+    few <- if (is.null(limit)) length(levels) else min(length(levels), 4L)
+    sprintf(
+      "w/ %d level%s %s%s: %s", length(levels), if (length(levels) == 1L) "" else "s",
+      paste(quoted(levels[seq_len(few)], limit), collapse = ","), if (length(levels) > few) ",.." else "", text
+    )
   }
 
   inventory <- function(keys, frame = .GlobalEnv, paused = FALSE) {
@@ -152,9 +167,11 @@ function(input) {
           next
         }
         if (typeof(value) != "list") {
-          if (!is.object(value) && typeof(value) %in% atomic_types) {
+          factor <- is.factor(value) && typeof(value) == "integer"
+          if (factor || (!is.object(value) && typeof(value) %in% atomic_types)) {
+            if (factor) kind[i] <- if (is.ordered(value)) "ordered" else "factor"
             sizes[i] <- length(value)
-            sample[i] <- tryCatch(clean(sample_text(value, 4L)), error = function(e) "Preview unavailable")
+            sample[i] <- tryCatch(clean(sample_text(value, 10L)), error = function(e) "Preview unavailable")
           }
           next
         }
@@ -224,7 +241,7 @@ function(input) {
       type <- if (is.object(value)) class(value)[1L] else typeof(value)
       list(
         name = clean(label), kind = clean(type),
-        preview = clean(sample_text(value, if (!is.null(request$limit)) min(4L, limit)))
+        preview = clean(sample_text(value, if (!is.null(request$limit)) 10L))
       )
     })
     list(total = total, fields = fields)

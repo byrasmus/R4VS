@@ -218,14 +218,16 @@ test.suite('R sessions', {concurrency}, () => {
 
   test('a full table read keeps every double exactly while the grid shows 15 digits', async t => {
     const r = await start(t);
-    r.send('View(data.frame(r = c(0.1 + 0.2, 1/3, 1e-300)))');
-    assert.deepEqual((await r.read()).result.table.columns[0].cells, ['0.3', '0.333333333333333', '1e-300']);
-    r.send({table: {row: 0, col: 0, down: false, search: '', filters: [], full: true}}, 'agent');
-    assert.deepEqual((await r.read()).result.table.columns[0].cells, [
-      '0.30000000000000004',
-      '0.33333333333333331',
-      '1e-300'
-    ]);
+    r.send('View(data.frame(r = c(0.1 + 0.2, 1/3, 1e-300), z = complex(real = 0.1 + 0.2, imaginary = -1/3)))');
+    const grid = ['0.3', '0.333333333333333', '1e-300'];
+    assert.deepEqual((await r.read()).result.table.columns[0].cells, grid);
+    const window = {row: 0, col: 0, down: false, search: '', filters: []};
+    r.send({table: {...window, full: true}}, 'agent');
+    const full = (await r.read()).result.table.columns;
+    assert.deepEqual(full[0].cells, ['0.30000000000000004', '0.33333333333333331', '1e-300']);
+    assert.equal(full[1].cells[0], '0.30000000000000004-0.33333333333333331i');
+    r.send({table: window});
+    assert.deepEqual((await r.read()).result.table.columns[0].cells, grid, 'the grid keeps 15 digits after a full read');
   });
 
   test('full reads reuse the displayed conversion until execution invalidates it', async t => {
@@ -411,11 +413,19 @@ test.suite('R sessions', {concurrency}, () => {
     });
     assert.ifError((await r.read()).result.error);
     const pdf = await fs.readFile(path.join(dir, 'p.pdf'));
-    const content = pdf.indexOf('stream\n') + 7;
-    const page = require('node:zlib')
-      .inflateSync(pdf.subarray(content, pdf.indexOf('endstream', content)))
-      .toString();
-    assert.match(page, /^[^\n]*\nq\n1 1 1 rg [^\n]*\n0 0 576 384 re f\n/);
+    // Any compressed stream may hold the page. Look for a white fill of the whole 576 × 384 pt page.
+    const streams = [];
+    for (let at = pdf.indexOf('stream\n'); at >= 0; at = pdf.indexOf('stream\n', at + 7)) {
+      const start = at + 7;
+      if (pdf.subarray(at - 3, at).toString() === 'end') continue;
+      try {
+        streams.push(require('node:zlib').inflateSync(pdf.subarray(start, pdf.indexOf('endstream', start))).toString());
+      } catch {}
+    }
+    assert.ok(
+      streams.some(text => /1 1 1 rg[^]*?\b0 0 576 384 re f\b/.test(text)),
+      'the PDF page is painted white'
+    );
     // The Source pane shows a PDF or TIFF through the runtime, at the screen's pixel ratio.
     const draw = file => {
       const out = require('node:child_process').execFileSync(binary, ['--file', file, '0', '2']);

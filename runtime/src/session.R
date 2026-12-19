@@ -16,8 +16,8 @@ function(input) {
   # Zoom and Export replay them at any size without files.
   recordings <- list()
   plot_count <- 0L
-  # Device pixels and pixel ratio of the last rendered view. New plots draw at this size.
-  screen <- list(width = 672L, height = 504L, scale = 1)
+  # Device pixels, pixel ratio and theme of the last rendered pane. New plots draw like it.
+  screen <- list(width = 672L, height = 504L, scale = 1, colors = NULL)
   recorded <- function(name) {
     plot <- if (is.character(name) && length(name) == 1L) recordings[[name]]
     if (is.null(plot)) stop("This plot is no longer available. Draw it again.")
@@ -48,9 +48,26 @@ function(input) {
     if (!requireNamespace("ragg", quietly = TRUE))
       stop("Install the ragg package to ", action, ": install.packages(\"ragg\")")
   }
-  capture_device <- function(width, height, scale) {
+  # The pane's editor background and foreground as two 0xRRGGBB integers, or NULL for the
+  # plot's own colours. A themed view draws on a transparent device and Rust paints it.
+  # Plots are recorded on a transparent device too. A white page in the recording would
+  # blend into every coloured edge and show as a light fringe on a dark theme.
+  white <- c(16777215L, 0L)
+  theme <- function(value) {
+    if (is.null(value)) return(NULL)
+    # parse_json keeps a JSON array as a list.
+    if (is.list(value) && all(lengths(value) == 1L)) value <- unlist(value, use.names = FALSE)
+    if (!is.numeric(value) || length(value) != 2L || !all(is.finite(value)) ||
+      any(value < 0 | value > 16777215 | value != round(value)))
+      stop("Invalid plot theme.")
+    as.integer(value)
+  }
+  capture_device <- function(width, height, scale, transparent) {
     agg("show plots")
-    ragg::agg_capture(width = width, height = height, units = "px", res = 96 * scale, background = "white")
+    ragg::agg_capture(
+      width = width, height = height, units = "px", res = 96 * scale,
+      background = if (transparent) "transparent" else "white"
+    )
   }
   # Draw on a temporary device, finish it before closing and leave the user's device selected.
   replay <- function(open, plot, finish = function(opened) NULL) {
@@ -66,13 +83,16 @@ function(input) {
   }
   render_plot <- function(request) {
     plot <- recorded(request$plot)
-    size <- list(width = pixels(request$width), height = pixels(request$height), scale = scaling(request$scale))
+    size <- list(
+      width = pixels(request$width), height = pixels(request$height), scale = scaling(request$scale),
+      colors = theme(request$colors)
+    )
     raster <- replay(
-      function() capture_device(size$width, size$height, size$scale), plot,
+      function() capture_device(size$width, size$height, size$scale, !is.null(size$colors)), plot,
       function(capture) capture(native = TRUE)
     )
     if (isTRUE(request$pane)) screen <<- size
-    list(raster = raster, width = size$width, height = size$height)
+    list(raster = raster, width = size$width, height = size$height, colors = size$colors)
   }
   export_plot <- function(request) {
     plot <- recorded(request$plot)
@@ -531,7 +551,7 @@ function(input) {
     pages <- character()
     old <- options(device = function(...) {
       # Draw in memory at the size of the visible Plots pane.
-      capture <<- capture_device(screen$width, screen$height, screen$scale)
+      capture <<- capture_device(screen$width, screen$height, screen$scale, TRUE)
       grDevices::dev.control(displaylist = "enable")
       owned <<- grDevices::dev.cur()
     })
@@ -645,7 +665,10 @@ function(input) {
             drawing <- grDevices::recordPlot()
             # An opened device with an empty display list shows nothing.
             if (is.null(failure) && length(drawing[[1L]])) {
-              rendered <- c(list(raster = capture(native = TRUE)), screen[c("width", "height")])
+              rendered <- c(
+                list(raster = capture(native = TRUE), colors = if (is.null(screen$colors)) white else screen$colors),
+                screen[c("width", "height")]
+              )
               plot_count <<- plot_count + 1L
               image <- paste0("p", plot_count)
               recordings[[image]] <<- drawing
@@ -699,7 +722,7 @@ function(input) {
       # Rust encodes the raster in place and writes it after this JSON body. It writes
       # nothing when encoding fails, so the reply below is still the only frame.
       flush(control)
-      status <- tryCatch(.Call(routines()$image, marker, body, rendered$raster, rendered$width, rendered$height),
+      status <- tryCatch(.Call(routines()$image, marker, body, rendered$raster, rendered$width, rendered$height, rendered$colors),
         error = function(e) 0L
       )
       if (status != 0L) {

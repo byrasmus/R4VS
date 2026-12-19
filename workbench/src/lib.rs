@@ -337,6 +337,25 @@ fn execution(text: &str, start: u32, end: u32, advance: bool) -> (&str, Option<u
     )
 }
 
+/// An opaque computed CSS colour, `rgb(30, 30, 30)`, as 0xRRGGBB.
+fn css_rgb(text: &str) -> Option<u32> {
+    let inner = text
+        .trim()
+        .strip_prefix("rgb(")
+        .or_else(|| text.trim().strip_prefix("rgba("))?
+        .strip_suffix(')')?;
+    let mut parts = inner.split([',', ' ', '/']).filter(|p| !p.is_empty());
+    let mut rgb = 0;
+    for _ in 0..3 {
+        rgb = rgb << 8 | u32::from(parts.next()?.parse::<u8>().ok()?);
+    }
+    match parts.next() {
+        None => Some(rgb),
+        Some(alpha) if alpha.parse::<f64>().ok()? >= 1.0 => Some(rgb),
+        Some(_) => None,
+    }
+}
+
 /// The type and length part of RStudio's one-line value: `int [1:100]`, `chr`, `num(0)`.
 /// `length` is `None` where the row already names it, as in a data frame's `str()` rows.
 fn r_type(kind: &str, length: Option<u64>) -> String {
@@ -701,6 +720,13 @@ fn toggle_comment(text: &str, start: usize, end: usize) -> (Range<usize>, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn plot_theme_reads_only_opaque_computed_colours() {
+        assert_eq!(css_rgb("rgb(30, 30, 30)"), Some(0x1e1e1e));
+        assert_eq!(css_rgb("rgba(255, 0, 16, 1)"), Some(0xff0010));
+        assert_eq!(css_rgb("rgba(0, 0, 0, 0)"), None);
+        assert_eq!(css_rgb("color(srgb 0.1 0.1 0.1)"), None);
+    }
     #[test]
     fn values_use_rstudio_type_abbreviations() {
         assert_eq!(r_type("integer", Some(100)), "int [1:100]");

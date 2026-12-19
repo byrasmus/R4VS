@@ -314,19 +314,23 @@ static SEXP share(SEXP marker, SEXP count, SEXP header, SEXP rows, SEXP names, S
     return status;
 }
 
-extern int r4vs_image(const char *, const char *, const unsigned char *, unsigned, unsigned);
+extern int r4vs_image(const char *, const char *, const unsigned char *, unsigned, unsigned, int, int);
 
 // A ragg capture returns a native raster: one packed RGBA int per pixel, row major.
-// Rust reads this rooted storage in place while the call runs.
-static SEXP image(SEXP marker, SEXP header, SEXP raster, SEXP width, SEXP height) {
+// Rust reads this rooted storage in place while the call runs. Theme is NULL for the
+// plot's own colours or the background and foreground as two 0xRRGGBB integers.
+static SEXP image(SEXP marker, SEXP header, SEXP raster, SEXP width, SEXP height, SEXP theme) {
     int w = number(width), h = number(height);
+    int themed = TYPEOF(theme) == INTSXP && Rf_xlength(theme) == 2;
+    if (!themed && theme != R_NilValue) Rf_error("Invalid plot theme");
     // The size check comes first so w * h cannot overflow on 32-bit R.
     if (TYPEOF(raster) != INTSXP || ALTREP(raster) || w < 1 || h < 1 || h > R_XLEN_T_MAX / w ||
         Rf_xlength(raster) != (R_xlen_t)w * h) Rf_error("Invalid plot raster");
     SEXP status = PROTECT(Rf_allocVector(INTSXP, 1));
     int *code = INTEGER(status);
     *code = r4vs_image(text(marker), text(header), (const unsigned char *)INTEGER_RO(raster),
-                       (unsigned)w, (unsigned)h);
+                       (unsigned)w, (unsigned)h, themed ? INTEGER_RO(theme)[0] : -1,
+                       themed ? INTEGER_RO(theme)[1] : -1);
     if (!*code) Rf_error("Could not encode the plot");
     UNPROTECT(1);
     return status;
@@ -458,7 +462,7 @@ void R_init_r4vsview(DllInfo *dll) {
         {"incomplete", (DL_FUNC)incomplete, 1},
         {"query", (DL_FUNC)query, 5},
         {"share", (DL_FUNC)share, 6},
-        {"image", (DL_FUNC)image, 5},
+        {"image", (DL_FUNC)image, 6},
         {"interrupts", (DL_FUNC)interrupts, 0},
         {"arm", (DL_FUNC)arm, 0},
         {"disarm", (DL_FUNC)disarm, 0},

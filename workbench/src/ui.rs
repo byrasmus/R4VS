@@ -1,8 +1,9 @@
 use super::commands::Operation;
 use super::shortcuts::{ALT, CTRL, Keymap, META, SHIFT, Surface};
 use super::{
-    HISTORY_LIMIT, byte_at_utf16, escape, execution, help, highlight, history_cursor, next_window,
-    operator_insertion, pipe_operator, r_type, split_topic, toggle_comment, topic_at, view_call,
+    HISTORY_LIMIT, byte_at_utf16, css_rgb, escape, execution, help, highlight, history_cursor,
+    next_window, operator_insertion, pipe_operator, r_type, split_topic, toggle_comment, topic_at,
+    view_call,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -79,6 +80,8 @@ enum Action<'a> {
         height: u32,
         scale: f64,
         closed: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        colors: Option<[u32; 2]>,
     },
     Detail {
         session: &'a str,
@@ -1568,6 +1571,7 @@ fn preview_export() {
             height: (f64::from(height) * fit).round().max(1.0) as u32,
             scale: fit,
             closed: false,
+            colors: None,
         });
     }
 }
@@ -1596,6 +1600,7 @@ fn close_export() {
         height: 0,
         scale: 1.0,
         closed: true,
+        colors: None,
     });
 }
 
@@ -1625,17 +1630,33 @@ pub fn plot_resized(view: &str) {
     } else {
         "plot-canvas"
     });
-    let ratio = web_sys::window().unwrap().device_pixel_ratio();
+    let window = web_sys::window().unwrap();
+    let ratio = window.device_pixel_ratio();
     let (width, height) = (canvas.client_width(), canvas.client_height());
     if width < 1 || height < 1 {
         return; // Hidden. Keep the last image.
     }
+    // The image sits on the editor background in the editor foreground. R draws in them.
+    let colors = window
+        .get_computed_style(&el("image"))
+        .ok()
+        .flatten()
+        .and_then(|style| {
+            let color = |name| {
+                style
+                    .get_property_value(name)
+                    .ok()
+                    .and_then(|v| css_rgb(&v))
+            };
+            Some([color("background-color")?, color("color")?])
+        });
     send(Action::PlotSize {
         view,
         width: (f64::from(width) * ratio).round() as u32,
         height: (f64::from(height) * ratio).round() as u32,
         scale: ratio,
         closed: false,
+        colors,
     });
 }
 

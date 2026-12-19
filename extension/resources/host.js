@@ -129,6 +129,12 @@ try {
     new ResizeObserver(() => plot_resized('pane')).observe(document.getElementById('plot-canvas'));
     document.getElementById('restart-terminal').onclick = window.r4vsTerminal;
   }
+  // VS Code changes body classes and theme variables when the color theme changes.
+  // Plots draw in the editor colours, so a theme change redraws them.
+  const view = document.body.dataset.view === 'zoom' ? 'zoom' : 'pane';
+  const recolor = new MutationObserver(() => plot_resized(view));
+  for (const node of [document.documentElement, document.body])
+    recolor.observe(node, {attributes: true, attributeFilter: ['class', 'style']});
   window.addEventListener('message', onMessage);
   host.postMessage({type: 'ready'});
 } catch (error) {

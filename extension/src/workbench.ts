@@ -139,7 +139,9 @@ export type Result = {
   exported?: {path: string; bytes: number};
 };
 // Device pixels and pixel ratio. Raster exports use scale 1, so pixels equal 96 dpi layout pixels.
-export type PlotSize = {width: number; height: number; scale: number};
+// Colors are the view's editor background and foreground as 0xRRGGBB. Without them the
+// plot keeps its own colours, as in an export.
+export type PlotSize = {width: number; height: number; scale: number; colors?: [number, number]};
 export const plotFormats = {png: 'PNG', jpeg: 'JPEG', tiff: 'TIFF', svg: 'SVG', pdf: 'PDF'} as const;
 export type PlotFormat = keyof typeof plotFormats;
 // A page without png has not been drawn yet. It is drawn when it is selected or shared.
@@ -147,14 +149,25 @@ type Plot = {id: string; png?: Uint8Array; size?: PlotSize; command: Command; sh
 // Each view shows the selected plot at its own size. Pane images stay with their plot for navigation.
 type PlotView = 'pane' | 'zoom' | 'preview';
 const sameSize = (a: PlotSize | undefined, b: PlotSize) =>
-  a?.width === b.width && a.height === b.height && a.scale === b.scale;
+  a?.width === b.width && a.height === b.height && a.scale === b.scale && a.colors?.join() === b.colors?.join();
 export function checkPlotSize(size: PlotSize) {
   if (
     ![size.width, size.height].every(n => Number.isInteger(n) && n >= 1 && n <= 100000) ||
     !(typeof size.scale === 'number' && size.scale > 0 && size.scale <= 16)
   )
     throw new Error('Invalid plot size.');
-  return {width: size.width, height: size.height, scale: size.scale};
+  const {colors} = size;
+  if (
+    colors !== undefined &&
+    !(Array.isArray(colors) && colors.length === 2 && colors.every(c => Number.isInteger(c) && c >= 0 && c <= 0xffffff))
+  )
+    throw new Error('Invalid plot colors.');
+  return {
+    width: size.width,
+    height: size.height,
+    scale: size.scale,
+    ...(colors && {colors: [colors[0], colors[1]] as [number, number]})
+  };
 }
 type Command = {
   type: 'command';
@@ -1610,7 +1623,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       this.plots.push({
         id: plot,
         png: image,
-        size: {...render, scale: this.plotSizes.get('pane')?.scale ?? 1},
+        size: {...render, scale: this.plotSizes.get('pane')?.scale ?? 1, colors: this.plotSizes.get('pane')?.colors},
         command,
         shared: false
       });

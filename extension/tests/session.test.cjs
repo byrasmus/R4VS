@@ -367,6 +367,72 @@ test.suite('R sessions', {concurrency}, () => {
     assert.equal((await r.read()).output, '1 0', 'no open devices or files remain');
   });
 
+  test('the pane draws grey in the editor theme and exports keep the plot colours', async t => {
+    const r = await start(t);
+    const fs = require('node:fs/promises');
+    const dir = await fs.mkdtemp(path.join(require('node:os').tmpdir(), 'r4vs-theme-'));
+    t.after(() => fs.rm(dir, {recursive: true, force: true}));
+    // Decode the 8-bit RGB or RGBA PNG the runtime encodes into one hex string per pixel.
+    const pixels = png => {
+      const zlib = require('node:zlib');
+      const [width, height, channels] = [png.readUInt32BE(16), png.readUInt32BE(20), png[25] === 6 ? 4 : 3];
+      const chunks = [];
+      for (let at = 8; at < png.length; at += png.readUInt32BE(at) + 12)
+        if (png.toString('latin1', at + 4, at + 8) === 'IDAT')
+          chunks.push(png.subarray(at + 8, at + 8 + png.readUInt32BE(at)));
+      const data = zlib.inflateSync(Buffer.concat(chunks));
+      const stride = width * channels;
+      const out = Buffer.alloc(stride * height);
+      for (let y = 0; y < height; y++) {
+        const filter = data[y * (stride + 1)];
+        for (let x = 0; x < stride; x++) {
+          const raw = data[y * (stride + 1) + 1 + x];
+          const left = x >= channels ? out[y * stride + x - channels] : 0;
+          const up = y ? out[(y - 1) * stride + x] : 0;
+          const corner = x >= channels && y ? out[(y - 1) * stride + x - channels] : 0;
+          const p = left + up - corner;
+          const paeth = [left, up, corner].sort((a, b) => Math.abs(p - a) - Math.abs(p - b))[0];
+          const predict = [0, left, up, (left + up) >> 1, paeth][filter];
+          out[y * stride + x] = (raw + predict) & 255;
+        }
+      }
+      return Array.from({length: width * height}, (_, i) => out.toString('hex', i * channels, i * channels + 3));
+    };
+    r.send('plot(1:10, col = "red", pch = 19, main = "Ærø"); abline(h = 5, col = "red", lwd = 2)');
+    const first = await r.read();
+    assert.equal(first.result.plot, 'p1');
+    assert.equal(
+      pixels(Buffer.from(first.image))[0],
+      'ffffff',
+      'before the pane reports a theme, a plot shows on white'
+    );
+    const colors = [0x1e1e1e, 0xcccccc];
+    r.send({render: {plot: 'p1', width: 300, height: 200, scale: 1, pane: true, colors}});
+    const reply = await r.read();
+    assert.ifError(reply.result.error);
+    const themed = pixels(Buffer.from(reply.image));
+    assert.equal(themed[0], '1e1e1e', 'white background becomes the editor background');
+    assert.ok(themed.includes('cccccc'), 'black axes become the editor foreground');
+    assert.ok(themed.includes('ff0000'), 'red points keep their colour');
+    assert.ok(!themed.includes('ffffff'));
+    // A plot recorded before the theme was known must not keep a white page that tints red edges pink.
+    assert.ok(!themed.some(pixel => /^ff([1-9a-f][0-9a-f])\1$/.test(pixel)), 'no red edge blended with white');
+    r.send('plot(2:1)');
+    const next = await r.read();
+    assert.equal(pixels(Buffer.from(next.image))[0], '1e1e1e', 'the next plot draws in the pane theme');
+    r.send({render: {plot: 'p2', width: 300, height: 200, scale: 1, pane: false}});
+    assert.equal(pixels(Buffer.from((await r.read()).image))[0], 'ffffff', 'without a theme the plot keeps white');
+    const file = path.join(dir, 'p.png');
+    r.send({export: {plot: 'p2', format: 'png', width: 300, height: 200, scale: 1, path: file}});
+    assert.ifError((await r.read()).result.error);
+    const exported = pixels(await fs.readFile(file));
+    assert.equal(exported[0], 'ffffff', 'an export keeps the plot colours');
+    r.send({render: {plot: 'p2', width: 30, height: 20, scale: 1, colors: [1, 2, 3]}});
+    assert.ok((await r.read()).rejected, 'the supervisor refuses a malformed theme');
+    r.send({render: {plot: 'p2', width: 30, height: 20, scale: 1, colors: [0, 16777216]}});
+    assert.match((await r.read()).result.error, /Invalid plot theme/);
+  });
+
   test('every page of a run stays in Plots and earlier pages draw on demand', {timeout: 60000}, async t => {
     const r = await start(t);
     const run = async code => {

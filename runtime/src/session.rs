@@ -77,6 +77,9 @@ enum Query {
         scale: f64,
         #[serde(default)]
         pane: bool,
+        // The view's editor background and foreground as 0xRRGGBB. Absent keeps the plot's colours.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        colors: Option<[u32; 2]>,
     },
     // Write a recorded plot directly to a user-selected file.
     Export {

@@ -57,6 +57,13 @@ enum Action<'a> {
     Clear {
         session: &'a str,
     },
+    #[serde(rename = "clearEnvironment")]
+    ClearEnvironment {
+        session: &'a str,
+        command: Option<u32>,
+        count: usize,
+        hidden: bool,
+    },
     Save,
     Explorer,
     Plot {
@@ -489,6 +496,8 @@ struct Ui {
     shortcuts: Option<Keymap>,
     native_pipe: bool,
     session: String,
+    // R version and PID of the selected session, as the Console bar shows them.
+    label: String,
     shiny: Option<u32>,
     ready: bool,
     continuation: Option<u32>,
@@ -1468,11 +1477,59 @@ impl Ui {
             .active_element()
             .and_then(|e| e.get_attribute("data-name"));
         objects.set_inner_html(&html);
+        self.clear_prompt();
         if let Some(name) = focus
             && let Some(i) = self.objects.iter().position(|o| o.name == name)
             && let Some(button) = doc.get_element_by_id(&format!("binding-{i}"))
         {
             let _ = button.unchecked_into::<HtmlElement>().focus();
+        }
+    }
+
+    // The confirmation names the session and the exact count. It follows every snapshot, so a
+    // count changed by Copilot or a script while it is open is never stale.
+    fn clear_count(&self, hidden: bool) -> usize {
+        self.objects
+            .iter()
+            .filter(|o| hidden || !o.name.starts_with('.'))
+            .count()
+    }
+
+    fn clear_prompt(&self) {
+        let hidden = self.objects.len() - self.clear_count(false);
+        let count = self.clear_count(field("clear-hidden").checked());
+        let blocked = !self.ready || self.debug_scope.is_some();
+        // A cleared Environment disables the button, so keyboard focus moves to the list.
+        let button = el("clear-env");
+        let had_focus =
+            button.owner_document().unwrap().active_element().as_deref() == Some(&*button);
+        disabled("clear-env", blocked || self.objects.is_empty());
+        if had_focus && self.objects.is_empty() {
+            focus("objects");
+        }
+        disabled("clear-remove", blocked || count == 0);
+        el("clear-env").set_title(if self.debug_scope.is_some() {
+            "Clear Environment is unavailable while R is paused"
+        } else if !self.ready {
+            "Clear Environment · waiting for R"
+        } else {
+            "Clear Environment"
+        });
+        let noun = if count == 1 { "object" } else { "objects" };
+        let all = if count == self.objects.len() {
+            "all "
+        } else {
+            ""
+        };
+        el("clear-text").set_inner_text(&format!(
+            "Removes {all}{count} {noun} from the selected R session ({}). This can't be undone.",
+            self.label
+        ));
+        el("clear-hidden-row").set_hidden(hidden == 0);
+        el("clear-hidden-label").set_inner_text(&format!("Include hidden objects ({hidden})"));
+        el("clear-remove-label").set_inner_text(&format!("Remove {count} {noun}"));
+        if self.objects.is_empty() && !el("clear-confirm").hidden() {
+            close_clear(false);
         }
     }
 
@@ -1602,6 +1659,16 @@ fn close_export() {
         closed: true,
         colors: None,
     });
+}
+
+fn close_clear(restore: bool) {
+    el("clear-confirm").set_hidden(true);
+    el("clear-env")
+        .set_attribute("aria-expanded", "false")
+        .unwrap();
+    if restore {
+        focus("clear-env");
+    }
 }
 
 fn keep_aspect(changed: &str) {
@@ -1895,6 +1962,8 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 ui.load_table();
             }
             el("desk").set_attribute("data-phase", &phase).unwrap();
+            ui.label = label.split("  ·").collect::<Vec<_>>().join(" ·");
+            ui.clear_prompt();
             let status = el("state");
             status.set_title(&label);
             status.set_inner_text(match phase.as_str() {
@@ -2389,6 +2458,7 @@ fn keyboard(event: KeyboardEvent) {
                 .unwrap();
             focus("expand-data");
         }
+        (_, "Escape") if !el("clear-confirm").hidden() => close_clear(true),
         (_, "Escape") if !el("plot-export").hidden() => {
             close_export();
             focus("export");
@@ -2650,6 +2720,40 @@ pub fn mount() {
             })
         });
     }
+    click("clear-env", || {
+        if !el("clear-confirm").hidden() {
+            return close_clear(true);
+        }
+        field("clear-hidden").set_checked(false);
+        UI.with_borrow(Ui::clear_prompt);
+        el("clear-confirm").set_hidden(false);
+        el("clear-env")
+            .set_attribute("aria-expanded", "true")
+            .unwrap();
+        // The safe choice has focus. Remove needs a deliberate move.
+        focus("clear-cancel");
+    });
+    click("clear-cancel", || close_clear(true));
+    listen(&el("clear-hidden"), "change", |_: web_sys::Event| {
+        UI.with_borrow(Ui::clear_prompt)
+    });
+    click("clear-remove", || {
+        UI.with_borrow(|ui| {
+            let hidden = field("clear-hidden").checked();
+            let count = ui.clear_count(hidden);
+            if !ui.ready || ui.debug_scope.is_some() || count == 0 {
+                return;
+            }
+            el("state").set_inner_text("Waiting for R…");
+            send(Action::ClearEnvironment {
+                session: &ui.session,
+                command: ui.history.last().map(|c| c.id),
+                count,
+                hidden,
+            });
+        });
+        close_clear(true);
+    });
     click("export", open_export);
     click("plot-cancel", || {
         close_export();
@@ -2839,5 +2943,20 @@ pub fn mount() {
         .add_event_listener_with_callback_and_bool("keydown", keys.as_ref().unchecked_ref(), true)
         .unwrap();
     keys.forget();
+    // Like other anchored popovers, the confirmation closes when the pointer or focus leaves it.
+    for name in ["pointerdown", "focusin"] {
+        listen(&document, name, |event: web_sys::Event| {
+            let inside = event
+                .target()
+                .and_then(|t| t.dyn_into::<web_sys::Node>().ok())
+                .is_some_and(|node| {
+                    el("clear-confirm").contains(Some(&node))
+                        || el("clear-env").contains(Some(&node))
+                });
+            if !inside && !el("clear-confirm").hidden() {
+                close_clear(false);
+            }
+        });
+    }
     splitters();
 }

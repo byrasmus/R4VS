@@ -62,6 +62,7 @@ test.beforeEach(async ({page}) => {
             'execute',
             'respond',
             'detail',
+            'clearEnvironment',
             'table',
             'stopshiny',
             'shortcuts',
@@ -971,6 +972,54 @@ test('Inspect keeps focus by name and shows a bounded preview without executing 
   await send({type: 'snapshot', count: 2, objects: [{...df, name: 'aa'}, df]});
   await expect(arrow).toBeFocused();
   expect(await page.evaluate(() => window.execute?.code)).toBeUndefined();
+});
+
+test('Clear Environment confirms the exact count for the selected session and follows changes', async ({page}) => {
+  const send = data => page.evaluate(data => window.postMessage(data, location.origin), data);
+  const clear = page.getByRole('button', {name: 'Clear Environment'});
+  await expect(clear).toBeDisabled();
+  await send({type: 'state', phase: 'ready', session: 'fixture', label: 'R 4.4.2  ·  PID 42'});
+  await send({type: 'command', id: 7, origin: 'user', text: 'x <- 1', started: '12:00', status: 'completed'});
+  const objects = [
+    {name: '.seed', kind: 'integer', length: 1, sample: '1'},
+    {name: 'x', kind: 'double', length: 1, sample: '1'},
+    {name: 'y', kind: 'double', length: 1, sample: '2'}
+  ];
+  await send({type: 'snapshot', count: 3, objects});
+  await clear.click();
+  const dialog = page.getByRole('dialog', {name: 'Clear Global Environment?'});
+  await expect(dialog).toContainText('Removes 2 objects from the selected R session (R 4.4.2 · PID 42).');
+  await expect(page.getByRole('button', {name: 'Cancel'})).toBeFocused();
+  // A change while the confirmation is open updates the count instead of removing a stale set.
+  await send({type: 'snapshot', count: 4, objects: [...objects, {name: 'z', kind: 'double', length: 1, sample: '3'}]});
+  await page.getByLabel('Include hidden objects (1)').check();
+  await page.getByRole('button', {name: 'Remove 4 objects'}).click();
+  expect(await page.evaluate(() => window.clearEnvironment)).toEqual({
+    type: 'clearEnvironment',
+    session: 'fixture',
+    command: 7,
+    count: 4,
+    hidden: true
+  });
+  await expect(dialog).toBeHidden();
+  await expect(clear).toBeFocused();
+  // A click elsewhere or Escape closes it without sending, and a busy session cannot be cleared.
+  await page.evaluate(() => delete window.clearEnvironment);
+  await clear.click();
+  await page.locator('#objects').click({position: {x: 8, y: 8}});
+  await expect(dialog).toBeHidden();
+  await clear.click();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await send({type: 'state', phase: 'busy', session: 'fixture', label: 'R 4.4.2  ·  PID 42'});
+  await expect(clear).toBeDisabled();
+  expect(await page.evaluate(() => window.clearEnvironment)).toBeUndefined();
+  // Once R reports an empty Environment, keyboard focus moves from the disabled button to the list.
+  await send({type: 'state', phase: 'ready', session: 'fixture', label: 'R 4.4.2  ·  PID 42'});
+  await clear.focus();
+  await send({type: 'snapshot', count: 0, objects: []});
+  await expect(clear).toBeDisabled();
+  await expect(page.locator('#objects')).toBeFocused();
 });
 
 test('A small table fills the pane and a dismissed summary cannot reopen it', async ({page}) => {

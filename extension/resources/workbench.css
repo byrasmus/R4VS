@@ -1434,6 +1434,50 @@ button.row:hover code {
 #frame-status {
   color: var(--warn);
 }
+#environment {
+  position: relative;
+}
+/* Anchored to its control. One primary action, Cancel beside it. */
+.popover {
+  position: absolute;
+  z-index: 5;
+  top: 30px;
+  right: 8px;
+  width: min(340px, calc(100% - 16px));
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: var(--fg);
+  background: var(--vscode-editorWidget-background, var(--bg));
+  border: 1px solid var(--vscode-editorWidget-border, var(--vscode-widget-border, var(--line)));
+  border-radius: 6px;
+  box-shadow: 0 5px 16px var(--vscode-widget-shadow, #0003);
+}
+.popover p {
+  margin: 0;
+  color: var(--dim);
+  line-height: 1.45;
+}
+.popover label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.popover .actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.popover .actions button {
+  height: 24px;
+  margin: 0;
+  padding: 0 10px;
+}
+.popover .primary svg {
+  width: 14px;
+  height: 14px;
+}
 #environment .search {
   max-width: 150px;
   flex: 2;

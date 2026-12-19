@@ -22,6 +22,7 @@
       <rect x="14" y="4" width="7" height="16" rx="1" />
     </symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6" /></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3" /></symbol>
     <symbol id="i-clock" viewBox="0 0 24 24">
       <circle cx="12" cy="12" r="9" />
       <path d="M12 7v5l3 2" />
@@ -198,6 +199,9 @@
         ><span id="count" class="badge">0</span>
         <select id="debug-frame" aria-label="Inspect call stack frame" hidden></select>
         <span id="frame-status" role="status" hidden></span>
+        <button id="clear-env" title="Clear Environment" aria-label="Clear Environment" aria-haspopup="dialog" disabled
+          ><svg><use href="#i-trash" /></svg
+        ></button>
         <span class="space"></span>
         <div class="search"
           ><svg><use href="#i-search" /></svg>
@@ -205,6 +209,26 @@
         /></div>
       </div>
       <div id="objects" tabindex="0"></div>
+      <div
+        id="clear-confirm"
+        class="popover"
+        role="dialog"
+        aria-labelledby="clear-title"
+        aria-describedby="clear-text"
+        hidden
+      >
+        <strong id="clear-title">Clear Global Environment?</strong>
+        <p id="clear-text"></p>
+        <label id="clear-hidden-row"
+          ><input id="clear-hidden" type="checkbox" /> <span id="clear-hidden-label"></span
+        ></label>
+        <div class="actions">
+          <button id="clear-cancel">Cancel</button>
+          <button id="clear-remove" class="primary"
+            ><svg><use href="#i-trash" /></svg><span id="clear-remove-label"></span
+          ></button>
+        </div>
+      </div>
     </div>
     <div id="history" class="panel" role="tabpanel" aria-labelledby="tab-history" hidden>
       <div id="commands"></div>

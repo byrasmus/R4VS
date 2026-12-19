@@ -1375,6 +1375,22 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             }
             break;
           }
+          // Like RStudio, Clear runs rm() in the Console, so History, Copilot and the user see the
+          // same command. The confirmed count must still describe this session's objects.
+          case 'clearEnvironment': {
+            const hidden = message.hidden === true;
+            const count = this.objects.filter(o => hidden || !o.name.startsWith('.')).length;
+            if (
+              this.state.phase !== 'ready' ||
+              message.session !== this.state.session ||
+              !this.connected(panel, doc) ||
+              (message.command ?? undefined) !== this.history.at(-1)?.id ||
+              message.count !== count
+            )
+              throw new Error('Environment changed. Nothing was removed. Review it and clear again.');
+            await this.run(hidden ? 'rm(list = ls(all.names = TRUE))' : 'rm(list = ls())', doc, message.session, panel);
+            break;
+          }
           case 'reference': {
             const {package: name, topic, session, snapshot} = message;
             if (viewer || session !== this.state.session || snapshot !== this.snapshot) return;

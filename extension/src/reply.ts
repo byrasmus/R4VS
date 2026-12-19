@@ -14,7 +14,7 @@ export type Reply = {
   session: string;
   origin?: 'user' | 'agent';
   // interrupt is empty when R can be interrupted, otherwise the reason it cannot.
-  ready?: {pid: number; version: string; interrupt?: string};
+  ready?: {pid: number; version: string; interrupt?: string; wd?: string | null; home?: string};
   readCapacity?: number;
   rejected?: string;
   continuation?: boolean;

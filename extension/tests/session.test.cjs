@@ -31,7 +31,7 @@ async function start(t, env = process.env, executable = binary) {
     child.stdin.write(JSON.stringify({v, session: target, command, id: requestId, origin}) + '\n');
     return requestId;
   }
-  return {send, read, session, pid: ready.pid, interrupt: ready.interrupt, stdout: child.stdout, exited};
+  return {send, read, session, ready, pid: ready.pid, interrupt: ready.interrupt, stdout: child.stdout, exited};
 }
 
 // Each case owns its R processes. Leave cores for Shiny, Chromium and the user's editor.
@@ -180,6 +180,29 @@ test.suite('R sessions', {concurrency}, () => {
     r.send('f <- function(x, `a, b` = stop("never"), ...) NULL');
     const result = (await r.read()).result;
     assert.equal(result.objects.find(o => o.name === 'f').preview, '(x, `a, b`, ...)');
+  });
+
+  test('R reports its working directory at start and after every reply to code', async t => {
+    const {mkdtemp, rm, realpath} = require('node:fs/promises');
+    // Windows forbids quotes and backslashes in names, which R must still read elsewhere.
+    const name = process.platform === 'win32' ? "r4vs-wd it's æøå 🌊 " : 'r4vs-wd it\'s "q" \\ æøå 🌊 ';
+    const r = await start(t);
+    // Registered after start, so R has left the folder before it is removed.
+    const dir = await realpath(await mkdtemp(path.join(require('node:os').tmpdir(), name)));
+    t.after(() => rm(dir, {recursive: true, force: true, maxRetries: 10}));
+    assert.equal(typeof r.ready.wd, 'string');
+    assert.equal(typeof r.ready.home, 'string');
+    // The Console bar sends the folder as a JSON string, which R reads as the same text.
+    const target = process.platform === 'win32' ? dir.replaceAll('\\', '/') : dir;
+    r.send(`setwd(${JSON.stringify(target)})`);
+    const moved = await r.read();
+    assert.equal(moved.result.error, null);
+    assert.equal(path.resolve(moved.result.wd), dir);
+    // An error reply still says where R is.
+    r.send('stop("kept")');
+    const failed = await r.read();
+    assert.match(failed.result.error, /kept/);
+    assert.equal(path.resolve(failed.result.wd), dir);
   });
 
   test('a list reports its length so Environment shows List of n', async t => {

@@ -51,6 +51,10 @@
       <rect x="3" y="4" width="18" height="16" rx="2" />
       <path d="M3 9h18M6 6.5h.1m2.9 0h.1" />
     </symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24">
+      <path d="M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z" />
+    </symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
     <symbol id="i-export" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5" /></symbol>
     <symbol id="i-chat" viewBox="0 0 24 24">
       <path d="M15 5H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h2v4l5-4h7a2 2 0 0 0 2-2v-5M19 2v6m-3-3h6" />
@@ -289,12 +293,24 @@
         <button id="tab-jobs" role="tab" aria-controls="jobs" aria-selected="false" tabindex="-1">Jobs</button>
       </div>
       <span class="space"></span>
+      <button id="wd" aria-haspopup="menu" aria-expanded="false" aria-controls="wd-menu" hidden
+        ><svg><use href="#i-folder" /></svg><span id="wd-label"></span
+        ><svg class="chevron"><use href="#i-chevron" /></svg
+      ></button>
       <span id="state" role="status"></span>
       <button id="cancel-input" title="Cancel the unfinished Console expression" hidden>Cancel</button>
       <button id="interrupt" title="Request an interrupt in this R execution" hidden>Interrupt</button>
       <button id="erase" title="Clear Console" aria-label="Clear Console"
         ><svg><use href="#i-clear" /></svg
       ></button>
+    </div>
+    <div id="wd-menu" class="popover menu" role="menu" aria-labelledby="wd-title" hidden>
+      <strong id="wd-title">Set Working Directory</strong>
+      <code id="wd-path"></code>
+      <button id="wd-project" role="menuitem">To Project Directory</button>
+      <button id="wd-source" role="menuitem">To Source File Location</button>
+      <button id="wd-choose" role="menuitem">Choose Directory…</button>
+      <p>Runs setwd() in the Console. Relative paths in your code then start there.</p>
     </div>
     <div id="console" class="panel" role="tabpanel" aria-labelledby="tab-console">
       <div id="session">

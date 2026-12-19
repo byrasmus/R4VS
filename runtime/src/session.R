@@ -538,6 +538,10 @@ function(input) {
     )
   }
 
+  # Any code can change the working directory, so every reply to code reports it.
+  # getwd() fails when the folder was removed. The bar then keeps the last folder.
+  here <- function() tryCatch(getwd(), error = function(e) NULL)
+
   encode <- function(result) {
     # Bin endpoints must round-trip exactly when the user clicks a histogram bar.
     jsonlite::toJSON(result, auto_unbox = TRUE, null = "null", na = "null", digits = 17)
@@ -711,7 +715,7 @@ function(input) {
         encode(list(
           error = failure, cpuMs = cpu, plot = image, pages = if (length(pages)) I(pages),
           objects = if (is.character(command) && !identical(current, last_inventory)) current,
-          count = object_count,
+          count = object_count, wd = here(),
           attached = if (is.character(command) && !identical(attached, last_attached)) attached,
           packages = packages, detail = detail, help = help, reference = hint,
           table = table, exported = exported,
@@ -732,7 +736,7 @@ function(input) {
         problem <- paste(problem, "Code may have changed objects. Inspect before rerunning.")
       # Never serialize the offending values again. Keep creation checks fail-closed.
       body <- encode(list(
-        error = problem, cpuMs = cpu, count = object_count, objects = if (is.character(command)) list(),
+        error = problem, cpuMs = cpu, count = object_count, wd = here(), objects = if (is.character(command)) list(),
         pages = if (length(pages)) I(pages)
       ))
       rendered <- NULL
@@ -758,7 +762,7 @@ function(input) {
       # Resend the Environment next time because this reply cannot carry it.
       if (is.character(command)) last_inventory <<- NULL
       body <- encode(list(
-        error = "R ran, but the plot could not be encoded.", cpuMs = cpu, count = object_count,
+        error = "R ran, but the plot could not be encoded.", cpuMs = cpu, count = object_count, wd = here(),
         pages = if (length(pages)) I(pages)
       ))
     }
@@ -768,7 +772,10 @@ function(input) {
   interrupt <- tryCatch(.Call(routines()$interrupts), error = conditionMessage)
   interruptible <- identical(interrupt, "")
   Sys.unsetenv("R4VS_INTERRUPT")
-  send(encode(list(pid = Sys.getpid(), version = R.version.string, interrupt = interrupt)))
+  send(encode(list(
+    pid = Sys.getpid(), version = R.version.string, interrupt = interrupt,
+    wd = here(), home = normalizePath("~", "/", mustWork = FALSE)
+  )))
   repeat {
     line <- readLines(input, n = 1L)
     if (!length(line)) break
@@ -783,7 +790,7 @@ function(input) {
         disarm()
         if (!replied) send(encode(list(
           error = "Interrupted. Code may have changed objects. Inspect before rerunning.",
-          count = object_count
+          count = object_count, wd = here()
         )))
         NULL
       }

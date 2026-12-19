@@ -51,8 +51,10 @@ exports.run = async () => {
     const result = await vscode.lm.invokeTool('r4vs_session_status', {input: {}, toolInvocationToken: undefined});
     return JSON.parse(result.content[0].value);
   };
-  const {session, busy, revision} = await status();
+  const {session, busy, revision, workingDirectory} = await status();
   assert.match(session, /^[0-9a-f]{32}$/);
+  // Copilot sees where R stands while the Console is shared.
+  assert.ok(path.isAbsolute(workingDirectory));
   assert.equal(busy, false);
   // VS Code enumerates contributed tools even when their Chat condition is false.
   await assert.rejects(
@@ -299,6 +301,37 @@ exports.run = async () => {
     );
     clear.status('busy', 'R', session);
     assert.throws(() => clear.clearCode(confirmed, panel, source), /Nothing was removed/);
+    // The Console bar sets the working directory with a visible setwd() for the selected session only.
+    const folders = new Workbench(ui.root, () => true);
+    folders.panels.set(panel, source);
+    folders.status('ready', '', session);
+    folders.setDirectory('C:/R', 'C:/Users/Ana');
+    folders.update({count: 0, wd: 'D:/data'}, undefined, listed);
+    assert.equal(folders.workingDirectory, 'D:/data');
+    folders.update({count: 0, wd: null}, undefined, listed);
+    assert.equal(folders.workingDirectory, 'D:/data', 'an unreadable folder keeps the last one');
+    const named = vscode.Uri.file(path.join(require('node:os').tmpdir(), `r4vs-host-${process.pid} it's æøå.R`));
+    await vscode.workspace.fs.writeFile(named, Buffer.from('1\n'));
+    try {
+      const saved = await vscode.workspace.openTextDocument(named);
+      folders.panels.set(panel, saved);
+      // R reads the folder as a JSON string. On Windows it gets forward slashes and an upper-case drive.
+      const code = await folders.directoryCode('source', session, panel, saved);
+      const folder = JSON.parse(code.slice('setwd('.length, -1));
+      assert.equal(path.relative(folder, path.dirname(saved.uri.fsPath)), '');
+      if (process.platform === 'win32') assert.match(folder, /^[A-Z]:\/[^\\]*$/);
+      await assert.rejects(folders.directoryCode('source', 'other', panel, saved), /not changed/);
+      await assert.rejects(folders.directoryCode('elsewhere', session, panel, saved), /Unknown/);
+      folders.panels.set(panel, source);
+      await assert.rejects(folders.directoryCode('source', session, panel, source), /Save the script first/);
+      await assert.rejects(folders.directoryCode('project', session, panel, source), /workspace host/);
+      folders.status('busy', 'R', session);
+      await assert.rejects(folders.directoryCode('project', session, panel, source), /not changed/);
+      folders.status('ready', '', 'next');
+      assert.equal(folders.workingDirectory, undefined, 'a new session reports its own folder');
+    } finally {
+      await vscode.workspace.fs.delete(named);
+    }
     // A saved file opens as its own tab in the script's column, keeps one tab and lets go on close.
     const shower = new Workbench(ui.root, () => true);
     const script = vscode.window.createWebviewPanel('r4vs.data', 'script', vscode.ViewColumn.One);
@@ -581,6 +614,7 @@ exports.run = async () => {
     await settings.update('sharedSurfaces', [], vscode.ConfigurationTarget.Global);
     const current = await status();
     assert.equal(current.session, session);
+    assert.equal(current.workingDirectory, undefined, 'an unshared Console keeps the folder private');
     assert.notEqual(current.revision, revision);
     await assert.rejects(
       vscode.lm.invokeTool('r4vs_execute', {

@@ -292,6 +292,7 @@ export function activate(context: vscode.ExtensionContext) {
         session = reply.session;
         label = `${reply.ready.version.split(' (')[0]?.replace('R version', 'R')}  ·  PID ${reply.ready.pid}`;
         ui.status('ready', label, session);
+        ui.setDirectory(reply.ready.wd, reply.ready.home);
         startup.resolve();
         // Build follows the session's project and R. The callback trial binary cannot build.
         const root = project ? vscode.Uri.parse(project) : looseFolder ? vscode.Uri.file(looseFolder) : undefined;
@@ -770,6 +771,7 @@ export function activate(context: vscode.ExtensionContext) {
           revision: ui.executionRevision,
           busy: false,
           view: ui.viewId,
+          workingDirectory: sharedSurfaces?.includes('console') ? ui.workingDirectory : undefined,
           plot: ui.plotId,
           shiny: sharedSurfaces?.includes('shiny') ? shiny.status() : undefined,
           build: packageBuild,

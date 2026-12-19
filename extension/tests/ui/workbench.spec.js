@@ -63,6 +63,7 @@ test.beforeEach(async ({page}) => {
             'respond',
             'detail',
             'clearEnvironment',
+            'setDirectory',
             'exportFolder',
             'copyPlot',
             'openFile',
@@ -1051,6 +1052,54 @@ test('Inspect keeps focus by name and shows a bounded preview without executing 
   await send({type: 'snapshot', count: 2, objects: [{...df, name: 'aa'}, df]});
   await expect(arrow).toBeFocused();
   expect(await page.evaluate(() => window.execute?.code)).toBeUndefined();
+});
+
+test('The Console bar shows the working directory and sets it through a visible setwd', async ({page}) => {
+  const send = data => page.evaluate(data => window.postMessage(data, location.origin), data);
+  const button = page.locator('#wd');
+  await send({type: 'state', phase: 'ready', session: 'fixture', label: 'R 4.4.2  ·  PID 42'});
+  await expect(button).toBeHidden();
+  const wd = 'C:/Users/Ana/Documents/motor trends æøå';
+  await send({type: 'directory', wd, home: 'C:/Users/Ana/Documents'});
+  await expect(page.locator('#wd-label')).toHaveText('~/motor trends æøå');
+  await expect(button).toHaveAttribute('title', `Working directory · ${wd}`);
+  await button.click();
+  const menu = page.getByRole('menu', {name: 'Set Working Directory'});
+  await expect(menu).toBeVisible();
+  await expect(menu.locator('#wd-path')).toHaveText(wd);
+  await expect(button).toHaveAttribute('aria-expanded', 'true');
+  const item = name => page.getByRole('menuitem', {name});
+  await expect(item('To Project Directory')).toBeFocused();
+  await page.keyboard.press('ArrowUp');
+  await expect(item('Choose Directory…')).toBeFocused();
+  await page.keyboard.press('ArrowDown');
+  await expect(item('To Project Directory')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeHidden();
+  await expect(button).toBeFocused();
+  await button.click();
+  await item('To Source File Location').click();
+  await expect(menu).toBeHidden();
+  expect(await page.evaluate(() => window.setDirectory)).toEqual({
+    type: 'setDirectory',
+    session: 'fixture',
+    target: 'source'
+  });
+  await expect(page.locator('#state')).toHaveText('Waiting for R…');
+  // A busy R keeps its folder and says so on the bar.
+  await page.evaluate(() => delete window.setDirectory);
+  await send({type: 'state', phase: 'busy', session: 'fixture', label: 'R 4.4.2  ·  PID 42'});
+  await button.click();
+  await item('Choose Directory…').click();
+  await expect(page.locator('#state')).toHaveText('Working directory unchanged · R is busy');
+  expect(await page.evaluate(() => window.setDirectory)).toBeUndefined();
+  // A long path truncates inside the bar without moving its other controls.
+  const erase = await page.locator('#erase').boundingBox();
+  await send({type: 'directory', wd: '/srv/' + 'a long project folder/'.repeat(30), home: '/home/ana'});
+  expect((await page.locator('#erase').boundingBox()).x).toBeCloseTo(erase.x, 0);
+  // A new session shows no folder until R reports its own.
+  await send({type: 'directory'});
+  await expect(button).toBeHidden();
 });
 
 test('Clear Environment confirms the exact count for the selected session and follows changes', async ({page}) => {

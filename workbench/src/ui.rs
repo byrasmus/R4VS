@@ -2,8 +2,8 @@ use super::commands::Operation;
 use super::shortcuts::{ALT, CTRL, Keymap, META, SHIFT, Surface};
 use super::{
     HISTORY_LIMIT, byte_at_utf16, css_rgb, escape, execution, help, highlight, history_cursor,
-    next_window, operator_insertion, pipe_operator, r_type, split_topic, toggle_comment, topic_at,
-    view_call,
+    next_window, operator_insertion, pipe_operator, r_type, short_path, split_topic,
+    toggle_comment, topic_at, view_call,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -60,6 +60,11 @@ enum Action<'a> {
     },
     Clear {
         session: &'a str,
+    },
+    #[serde(rename = "setDirectory")]
+    SetDirectory {
+        session: &'a str,
+        target: &'static str,
     },
     #[serde(rename = "clearEnvironment")]
     ClearEnvironment {
@@ -411,6 +416,10 @@ enum Message {
         request: Option<InputRequest>,
         #[serde(default, rename = "preserveDraft")]
         preserve_draft: bool,
+    },
+    Directory {
+        wd: Option<String>,
+        home: Option<String>,
     },
     Snapshot {
         #[serde(default)]
@@ -1645,6 +1654,33 @@ impl Ui {
     }
 }
 
+fn close_directory(restore: bool) {
+    el("wd-menu").set_hidden(true);
+    el("wd").set_attribute("aria-expanded", "false").unwrap();
+    if restore {
+        focus("wd");
+    }
+}
+
+/// Runs a visible setwd() in the Console. A busy or paused R keeps its folder and says so.
+fn set_directory(target: &'static str) {
+    close_directory(true);
+    UI.with_borrow(|ui| {
+        if !ui.ready || ui.debug_scope.is_some() {
+            el("state").set_inner_text("Working directory unchanged · R is busy");
+            return;
+        }
+        // Choose opens VS Code's folder dialog first. R waits only after a folder is chosen.
+        if target != "choose" {
+            el("state").set_inner_text("Waiting for R…");
+        }
+        send(Action::SetDirectory {
+            session: &ui.session,
+            target,
+        });
+    });
+}
+
 fn close_clear(restore: bool) {
     el("clear-confirm").set_hidden(true);
     el("clear-env")
@@ -1728,6 +1764,17 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             ui.load_table();
         }
         Message::Shiny { id } => ui.shiny = id,
+        Message::Directory { wd, home } => {
+            let wd = wd.unwrap_or_default();
+            let button = el("wd");
+            button.set_hidden(wd.is_empty());
+            button.set_title(&format!("Working directory · {wd}"));
+            el("wd-label").set_inner_text(&short_path(&wd, home.as_deref()));
+            el("wd-path").set_inner_text(&wd);
+            if wd.is_empty() && !el("wd-menu").hidden() {
+                close_directory(false);
+            }
+        }
         Message::Build(state) => build::update(state),
         Message::BuildOutput { revision, text } => build::append(revision, &text),
         Message::Shortcuts { bindings } => match Keymap::resolve(&bindings, mac_client()) {
@@ -2440,6 +2487,20 @@ fn keyboard(event: KeyboardEvent) {
             focus("expand-data");
         }
         (_, "Escape") if !el("clear-confirm").hidden() => close_clear(true),
+        (_, "Escape") if !el("wd-menu").hidden() => close_directory(true),
+        ("wd-project" | "wd-source" | "wd-choose", "ArrowDown" | "ArrowUp") => {
+            let items = ["wd-project", "wd-source", "wd-choose"];
+            let at = items
+                .iter()
+                .position(|item| *item == id)
+                .unwrap_or_default();
+            let step = if key == "ArrowDown" {
+                1
+            } else {
+                items.len() - 1
+            };
+            focus(items[(at + step) % items.len()]);
+        }
         ("filter", "Escape") => {
             field("filter").set_value("");
             UI.with_borrow(Ui::environment);
@@ -2711,6 +2772,21 @@ pub fn mount() {
         focus("clear-cancel");
     });
     click("clear-cancel", || close_clear(true));
+    click("wd", || {
+        if !el("wd-menu").hidden() {
+            return close_directory(true);
+        }
+        el("wd-menu").set_hidden(false);
+        el("wd").set_attribute("aria-expanded", "true").unwrap();
+        focus("wd-project");
+    });
+    for (id, target) in [
+        ("wd-project", "project"),
+        ("wd-source", "source"),
+        ("wd-choose", "choose"),
+    ] {
+        click(id, move || set_directory(target));
+    }
     listen(&el("clear-hidden"), "change", |_: web_sys::Event| {
         UI.with_borrow(Ui::clear_prompt)
     });
@@ -2900,6 +2976,17 @@ pub fn mount() {
                 });
             if !inside && !el("clear-confirm").hidden() {
                 close_clear(false);
+            }
+            let node = event
+                .target()
+                .and_then(|t| t.dyn_into::<web_sys::Node>().ok());
+            let menu = el("wd-menu");
+            if !menu.hidden()
+                && !node.is_some_and(|node| {
+                    menu.contains(Some(&node)) || el("wd").contains(Some(&node))
+                })
+            {
+                close_directory(false);
             }
         });
     }

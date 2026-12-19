@@ -432,6 +432,16 @@ pub(crate) fn rename(name: &str, format: &str) -> String {
     format!("{stem}.{}", extension(format))
 }
 
+/// R's `~` shorthand, as RStudio shows the working directory.
+fn short_path(wd: &str, home: Option<&str>) -> String {
+    let home = home.unwrap_or_default().trim_end_matches('/');
+    match wd.strip_prefix(home).filter(|_| !home.is_empty()) {
+        Some("") => "~".to_owned(),
+        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+        _ => wd.to_owned(),
+    }
+}
+
 /// The type and length part of RStudio's one-line value: `int [1:100]`, `chr`, `num(0)`, `List of 5`.
 /// `length` is `None` where the row already names it, as in a data frame's `str()` rows.
 fn r_type(kind: &str, length: Option<u64>) -> String {
@@ -826,6 +836,23 @@ mod tests {
         assert_eq!(css_rgb("rgba(255, 0, 16, 1)"), Some(0xff0010));
         assert_eq!(css_rgb("rgba(0, 0, 0, 0)"), None);
         assert_eq!(css_rgb("color(srgb 0.1 0.1 0.1)"), None);
+    }
+    #[test]
+    fn working_directory_uses_r_home_shorthand() {
+        let home = Some("C:/Users/Ana/Documents");
+        assert_eq!(short_path("C:/Users/Ana/Documents", home), "~");
+        assert_eq!(
+            short_path("C:/Users/Ana/Documents/motor trends", home),
+            "~/motor trends"
+        );
+        assert_eq!(
+            short_path("C:/Users/Ana/Documents2", home),
+            "C:/Users/Ana/Documents2"
+        );
+        assert_eq!(short_path("/home/ana", Some("/home/ana/")), "~");
+        assert_eq!(short_path("/home/ana/æøå", Some("/home/ana/")), "~/æøå");
+        assert_eq!(short_path("/srv", None), "/srv");
+        assert_eq!(short_path("/", Some("/")), "/");
     }
     #[test]
     fn values_use_rstudio_type_abbreviations() {

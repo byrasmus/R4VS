@@ -139,6 +139,8 @@ export type Result = {
   detail?: Detail;
   render?: {width: number; height: number; scale: number; colors: [number, number] | null};
   exported?: {path: string; bytes: number};
+  // R's working directory after code ran. Missing or null when R could not read it.
+  wd?: string | null;
 };
 // Device pixels and pixel ratio. Raster exports use scale 1, so pixels equal 96 dpi layout pixels.
 // Colors are the view's editor background and foreground as 0xRRGGBB. Without them the
@@ -162,6 +164,10 @@ export function checkPlotResolution(width: number, height: number, dpi: unknown 
   if (!Number.isInteger(dpi)) throw new Error('Give the resolution as whole dots per inch.');
   return checkPlotSize({width, height, scale: (dpi as number) / 96});
 }
+// A script's project: its workspace folder, or else the script's own folder.
+const projectFolder = (doc: vscode.TextDocument) =>
+  vscode.workspace.getWorkspaceFolder(doc.uri)?.uri ?? vscode.Uri.joinPath(doc.uri, '..');
+
 const folderLabel = (folder: vscode.Uri) => {
   const root = vscode.workspace.getWorkspaceFolder(folder);
   if (!root) return folder.fsPath;
@@ -459,6 +465,55 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   private expansion?: {name: string; detail?: Detail; error?: string};
   private count = 0;
   private attached: string[] = [];
+  // R's working directory, and R's home folder for the ~ shorthand.
+  private directory: {wd?: string; home?: string} = {};
+
+  get workingDirectory() {
+    return this.directory.wd;
+  }
+
+  setDirectory(wd: unknown, home?: unknown) {
+    const homeChanged = typeof home === 'string' && home !== this.directory.home;
+    if (homeChanged) this.directory.home = home;
+    if (typeof wd === 'string' && wd !== this.directory.wd) this.directory.wd = wd;
+    else if (!homeChanged) return;
+    this.broadcast({type: 'directory', ...this.directory});
+  }
+
+  /** The setwd() call for a Console bar choice. It runs visibly in the Console, like RStudio's. */
+  async directoryCode(target: unknown, session: unknown, panel: vscode.WebviewPanel, doc: vscode.TextDocument) {
+    const check = () => {
+      if (this.state.phase !== 'ready' || session !== this.state.session || !this.connected(panel, doc))
+        throw new Error('R is busy or the session changed. The working directory was not changed.');
+    };
+    check();
+    let folder: vscode.Uri | undefined;
+    if (target === 'project') folder = projectFolder(doc);
+    else if (target === 'source') {
+      if (doc.isUntitled) throw new Error('Save the script first. It has no folder yet.');
+      folder = vscode.Uri.joinPath(doc.uri, '..');
+    } else if (target === 'choose') {
+      [folder] =
+        (await vscode.window.showOpenDialog({
+          canSelectFolders: true,
+          canSelectFiles: false,
+          defaultUri: this.directory.wd ? vscode.Uri.file(this.directory.wd) : projectFolder(doc),
+          openLabel: 'Set Working Directory',
+          title: 'Choose Working Directory'
+        })) ?? [];
+      if (!folder) return;
+      check();
+    } else throw new Error('Unknown working directory choice.');
+    // R runs on the workspace host and reads only its local paths.
+    if (folder.scheme !== 'file') throw new Error('Choose a folder on the workspace host, where R runs.');
+    // VS Code lowers the drive letter. R reports it in upper case, which ~ and the bar compare with.
+    const fsPath =
+      process.platform === 'win32'
+        ? folder.fsPath.replaceAll('\\', '/').replace(/^[a-z]:/, drive => drive.toUpperCase())
+        : folder.fsPath;
+    // JSON escapes quotes, backslashes and control characters the same way an R string does.
+    return `setwd(${JSON.stringify(fsPath)})`;
+  }
   // One session history across source editors, the viewer and native tool approvals.
   private plots: Plot[] = [];
   private plotIndex = -1;
@@ -1040,7 +1095,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   // The folder chosen with Browse, for each project. Another project starts in its own folder.
   private chosenFolders = new Map<string, vscode.Uri>();
   private plotFolder(doc: vscode.TextDocument) {
-    const project = vscode.workspace.getWorkspaceFolder(doc.uri)?.uri ?? vscode.Uri.joinPath(doc.uri, '..');
+    const project = projectFolder(doc);
     return this.chosenFolders.get(project.toString()) ?? project;
   }
 
@@ -1342,6 +1397,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       if (older.length) send({type: 'history', commands: older});
       for (const entry of this.entries) send(entry);
       if (kind === 'file') send(this.fileMessage(panel));
+      send({type: 'directory', ...this.directory});
       if (kind === 'data') {
         if (typeof this.refresh === 'object') {
           send({type: 'table', ...this.refresh.selection, table: this.refresh.table, generation: this.generation});
@@ -1506,8 +1562,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
               // R writes on the workspace host. A folder on another file system would be elsewhere.
               if (picked && picked.scheme !== home.scheme)
                 return send({type: 'exported', error: 'Choose a folder in the workspace file system.'});
-              const project = vscode.workspace.getWorkspaceFolder(doc.uri)?.uri ?? vscode.Uri.joinPath(doc.uri, '..');
-              if (picked) this.chosenFolders.set(project.toString(), picked);
+              if (picked) this.chosenFolders.set(projectFolder(doc).toString(), picked);
             }
             send({type: 'exportFolder', label: folderLabel(this.plotFolder(doc))});
             break;
@@ -1653,6 +1708,12 @@ export class Workbench implements vscode.CustomTextEditorProvider {
           }
           // Like RStudio, Clear runs rm() in the Console, so History, Copilot and the user see the
           // same command. The confirmed count must still describe this session's objects.
+          case 'setDirectory': {
+            const code = await this.directoryCode(message.target, message.session, panel, doc);
+            if (code) await this.run(code, doc, message.session, panel);
+            else send(this.panelState(panel));
+            break;
+          }
           case 'clearEnvironment':
             await this.run(this.clearCode(message, panel, doc), doc, message.session, panel);
             break;
@@ -1779,7 +1840,8 @@ export class Workbench implements vscode.CustomTextEditorProvider {
         }
       } catch (error) {
         if (message?.type === 'execute' && !this.panels.has(panel)) return;
-        if (message?.type === 'clearEnvironment' && this.panels.has(panel)) send(this.panelState(panel));
+        if (['clearEnvironment', 'setDirectory'].includes(message?.type) && this.panels.has(panel))
+          send(this.panelState(panel));
         if (message?.type === 'execute' && this.belongs(doc)) {
           send({type: 'rejected', session: message.session});
           send(this.panelState(panel));
@@ -1838,6 +1900,9 @@ export class Workbench implements vscode.CustomTextEditorProvider {
 
   status(phase: string, label: string, session: string, prompt?: {panel: vscode.WebviewPanel; id: number}) {
     if (this.state.session !== session) {
+      // A new session reports its own folder when it is ready.
+      this.directory = {};
+      this.broadcast({type: 'directory'});
       if (this.state.session) this.resetReports();
       this.snapshot++;
       this.feedback.clear();
@@ -1895,12 +1960,13 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   }
 
   update(
-    {objects, count, attached, plot, pages, help, table, render}: Result,
+    {objects, count, attached, plot, pages, help, table, render, wd}: Result,
     image: Uint8Array | undefined,
     command: Command,
     source?: vscode.TextDocument
   ) {
     if (objects) this.objects = objects;
+    this.setDirectory(wd);
     if (attached) this.attached = attached;
     for (const id of pages ?? []) this.plots.push({id, command, shared: false});
     if (plot && image && render)

@@ -186,6 +186,9 @@ struct Snapshot<'a> {
     render: Option<&'a RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     exported: Option<&'a RawValue>,
+    // R's working directory after code ran. Missing when R could not read it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wd: Option<EncodedText<'a>>,
 }
 
 #[derive(Serialize)]

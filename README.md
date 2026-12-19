@@ -96,6 +96,17 @@ Coming from RStudio? The panes, layout and [keyboard shortcuts](extension/README
 | 🔄 | macOS, Linux, remote hosts and browser clients |
 | 🗓️ | Quarto, R Markdown and the Marketplace release |
 
+### Interrupt long SQLite computations
+
+In the standard R4VS Console, opt in once on a trusted RSQLite connection named `con` that already allows extension loading. This replaces any existing SQLite progress handler on that connection until disconnect. Skip this if another tool needs that handler.
+
+```r
+DBI::dbGetQuery(con, "SELECT load_extension(?, 'sqlite3_r4vs_init')",
+                params = list(getLoadedDLLs()[["r4vsview"]][["path"]]))
+```
+
+Use Console Interrupt or cancel the running Copilot tool. Wait for R to respond and check the transaction state before continuing. SQLite can roll back a transaction. The handler covers SQLite VM work. It cannot stop a blocked driver, an external operation or the separate debugger trial's prompt channel.
+
 ## Get involved
 
 Bug reports with a synthetic reproduction, AI workflows you wish worked and runs on platforms we haven't tested yet are the most useful contributions right now. Start with [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).

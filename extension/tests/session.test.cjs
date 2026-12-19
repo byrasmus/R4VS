@@ -391,6 +391,56 @@ test.suite('R sessions', {concurrency}, () => {
     }
   });
 
+  test('SQLite stops inside a statement and keeps the selected connection', {timeout: 30000}, async t => {
+    const r = await start(t);
+    r.send('cat(requireNamespace("RSQLite", quietly = TRUE))');
+    if ((await r.read()).output !== 'TRUE') return t.skip('Requires RSQLite');
+    const fs = require('node:fs/promises');
+    const dir = await fs.mkdtemp(path.join(require('node:os').tmpdir(), 'r4vs-sqlite-'));
+    t.after(() => fs.rm(dir, {recursive: true, force: true}));
+    const file = JSON.stringify(path.join(dir, 'test.sqlite'));
+    r.send(`library(RSQLite)
+      enable <- function(con) dbGetQuery(con, "SELECT load_extension(?, 'sqlite3_r4vs_init')",
+        params = list(getLoadedDLLs()[["r4vsview"]][["path"]]))
+      locked <- dbConnect(SQLite(), ":memory:", loadable.extensions = FALSE)
+      stopifnot(inherits(try(enable(locked), silent = TRUE), "try-error"))
+      dbDisconnect(locked)
+      con <- dbConnect(SQLite(), ${file})
+      dbExecute(con, "CREATE TABLE sums(n INTEGER)")
+      dbExecute(con, "CREATE TEMP TABLE sentinel AS SELECT 42 AS x")
+      enable(con)`);
+    assert.equal((await r.read()).result.error, null);
+    try {
+      // The rollback journal proves the first insert reached the SQLite VM.
+      const watcher = fs.watch(dir, {signal: AbortSignal.timeout(15000)});
+      const started = (async () => {
+        for await (const event of watcher) if (event.filename === 'test.sqlite-journal') return;
+      })();
+      const id = r.send(
+        `dbExecute(con, "INSERT INTO sums SELECT 0 UNION ALL
+        SELECT (WITH RECURSIVE seq(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM seq WHERE x<10000000)
+        SELECT SUM(x) FROM seq)")`,
+        'agent'
+      );
+      await started;
+      const start = performance.now();
+      r.send({interrupt: id}, 'agent');
+      assert.equal((await r.read()).interrupting, id);
+      const reply = await r.read();
+      assert.equal(reply.id, id);
+      assert.match(reply.result.error, /interrupted/i);
+      t.diagnostic('SQLite statement interrupted in ' + (performance.now() - start).toFixed(1) + ' ms');
+      // Cross the polling interval again to detect a sticky cancellation.
+      r.send(`cat(Sys.getpid(), unlist(dbGetQuery(con, "WITH RECURSIVE seq(x) AS
+        (VALUES(1) UNION ALL SELECT x+1 FROM seq WHERE x<10000)
+        SELECT x, (SELECT SUM(x) FROM seq), (SELECT count(*) FROM sums) FROM sentinel")))`);
+      assert.equal((await r.read()).output, r.pid + ' 42 50005000 0');
+    } finally {
+      r.send('dbDisconnect(con)');
+      await r.read();
+    }
+  });
+
   test('plots stay in R memory and redraw or export at any size without files', async t => {
     const r = await start(t);
     const fs = require('node:fs/promises');

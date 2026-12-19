@@ -17,7 +17,7 @@ You need stable Rust with Cargo, the platform linker and the `wasm32-unknown-unk
 
 1. Install R. The runtime searches PATH, then the location registered by the R installer on Windows. To use another version, set an absolute executable path in the machine setting `r4vs.rPath`.
 2. Check that `Rscript --vanilla -e "library(jsonlite)"` succeeds. Install missing packages yourself in the intended R library. The extension never changes it.
-3. Build from the repository root. The data viewer library is compiled against the matching 64-bit R headers and R shared library. Use the matching MSVC Build Tools on Windows or `R CMD SHLIB` on Unix (untested so far). Put `Rscript` and `R` on PATH or set `R_HOME`. The build places the runtime and viewer library together in `extension/out`.
+3. Build from the repository root. The data viewer library is compiled against the matching 64-bit R headers and R shared library. Use MSVC Build Tools with Windows SDK (winsqlite3ext.h) on Windows or `R CMD SHLIB` with SQLite development headers (sqlite3ext.h) on Unix (untested so far). Put `Rscript` and `R` on PATH or set `R_HOME`. The build places the runtime and viewer library together in `extension/out`.
 
 ```sh
 npm --prefix extension ci --ignore-scripts

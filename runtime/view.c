@@ -2,9 +2,11 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <winsqlite/winsqlite3ext.h>
 #else
 #include <fcntl.h>
 #include <pthread.h>
+#include <sqlite3ext.h>
 #include <unistd.h>
 #endif
 #include <Rinternals.h>
@@ -356,6 +358,33 @@ static pthread_mutex_t interrupt_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif
 static uint32_t generation, armed, pending;
 static const char *interrupt_problem = "R4VS did not open an interrupt channel";
+
+// SQLite invokes this synchronously on the evaluating thread. Let SQLite unwind
+// its own statement before R handles the interrupt. Never jump across the driver.
+static int sqlite_stop(void *unused) {
+    (void)unused;
+    LOCK_INTERRUPTS();
+    int stop = armed && INTERRUPT_FLAG;
+    UNLOCK_INTERRUPTS();
+    return stop;
+}
+
+// Explicit opt-in per connection. The driver owns db and the function table.
+// Neither pointer escapes initialization. R keeps this library loaded.
+#ifdef _WIN32
+__declspec(dllexport)
+#else
+attribute_visible
+#endif
+int sqlite3_r4vs_init(sqlite3 *db, char **error, const sqlite3_api_routines *api) {
+    if (interrupt_problem || !api->progress_handler) {
+        *error = api->mprintf("%s", interrupt_problem ? interrupt_problem : "SQLite progress callbacks unavailable");
+        return SQLITE_ERROR;
+    }
+    // Poll once per block of VM instructions, avoiding a lock on every row.
+    api->progress_handler(db, 10000, sqlite_stop, NULL);
+    return SQLITE_OK;
+}
 
 static int receive_interrupt(void *endpoint, unsigned char *frame) {
     for (uint32_t got = 0; got < 8;) {

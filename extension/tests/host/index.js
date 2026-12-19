@@ -317,6 +317,7 @@ exports.run = async () => {
     assert.equal(folders.workingDirectory, 'D:/data');
     folders.update({count: 0, wd: ''}, undefined, listed);
     assert.equal(folders.workingDirectory, undefined, 'Copilot is not told a folder R cannot read');
+    assert.equal(folders.workingDirectoryStale, true);
     folders.update({count: 0}, undefined, listed);
     assert.equal(folders.workingDirectory, undefined, 'a reply without a folder changes nothing');
     folders.update({count: 0, wd: 'D:/data'}, undefined, listed);

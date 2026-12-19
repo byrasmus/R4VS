@@ -773,6 +773,8 @@ export function activate(context: vscode.ExtensionContext) {
           busy: false,
           view: ui.viewId,
           workingDirectory: sharedSurfaces?.includes('console') ? ui.workingDirectory : undefined,
+          // R can no longer read its folder, for example after it was removed.
+          workingDirectoryStale: sharedSurfaces?.includes('console') ? ui.workingDirectoryStale : undefined,
           directoryChoices: sharedSurfaces?.includes('console')
             ? ui.directoryChoices(sharedSurfaces.includes('source'))
             : undefined,

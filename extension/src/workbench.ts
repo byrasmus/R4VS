@@ -139,8 +139,8 @@ export type Result = {
   detail?: Detail;
   render?: {width: number; height: number; scale: number; colors: [number, number] | null};
   exported?: {path: string; bytes: number};
-  // R's working directory after code ran. Missing or null when R could not read it.
-  wd?: string | null;
+  // R's working directory after code ran. Empty when R could not read it.
+  wd?: string;
 };
 // Device pixels and pixel ratio. Raster exports use scale 1, so pixels equal 96 dpi layout pixels.
 // Colors are the view's editor background and foreground as 0xRRGGBB. Without them the
@@ -479,6 +479,10 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     return this.directory.stale ? undefined : this.directory.wd;
   }
 
+  get workingDirectoryStale() {
+    return this.directory.stale || undefined;
+  }
+
   /** The folders the Console bar offers, spelled exactly as its setwd() call passes them. */
   directoryChoices(shareSource: boolean) {
     const doc = [...this.panels].find(
@@ -508,6 +512,8 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     const check = () => {
       if (session !== this.state.session || !this.connected(panel, doc))
         throw new Error('The R session changed. The working directory was not changed.');
+      if (this.active?.request?.kind === 'debug')
+        throw new Error('R is paused in the debugger. The working directory was not changed.');
       if (this.state.phase !== 'ready') throw new Error('R is busy. The working directory was not changed.');
     };
     check();

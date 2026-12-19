@@ -261,10 +261,6 @@ exports.run = async () => {
       await settings.update('sharedSurfaces', surfaces, vscode.ConfigurationTarget.Global);
       trial.endCallback(7);
     }
-    const range = {version: source.version, start: prefix.length, end: prefix.length + code.length};
-    viewer.selectSource(panel, range);
-    assert.equal(viewer.sourceId, undefined, 'a non-Source tab cannot supply a Source selection');
-    assert.throws(() => viewer.sourceTarget(viewer.sourceRevision), /changed Source selection/);
     // Clear Environment runs only on the exact, complete Environment the user confirmed.
     const clear = new Workbench(ui.root, () => true);
     clear.panels.set(panel, source);
@@ -290,6 +286,10 @@ exports.run = async () => {
     );
     clear.status('busy', 'R', session);
     assert.throws(() => clear.clearCode(confirmed, panel, source), /Nothing was removed/);
+    const range = {version: source.version, start: prefix.length, end: prefix.length + code.length};
+    viewer.selectSource(panel, range);
+    assert.equal(viewer.sourceId, undefined, 'a non-Source tab cannot supply a Source selection');
+    assert.throws(() => viewer.sourceTarget(viewer.sourceRevision), /changed Source selection/);
     assert.equal(viewer.sourceText(source, range).code, code);
     viewer.selectSource(panel);
     const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(fixture));

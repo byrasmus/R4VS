@@ -1045,6 +1045,7 @@ test('Inspect keeps focus by name and shows a bounded preview without executing 
     detail: {total: 2, fields: [{name: 'mpg', kind: 'double', preview: '21 22.8 …'}]}
   });
   await expect(page.locator('#objects .member')).toHaveText('$ mpgnum21 22.8 …');
+  await expect(page.locator('#objects .member small')).toHaveAttribute('title', 'double');
   await send({type: 'snapshot', count: 2, objects: [{...df, name: 'aa'}, df]});
   await expect(arrow).toBeFocused();
   expect(await page.evaluate(() => window.execute?.code)).toBeUndefined();
@@ -1054,7 +1055,6 @@ test('Clear Environment confirms the exact count for the selected session and fo
   const send = data => page.evaluate(data => window.postMessage(data, location.origin), data);
   const clear = page.getByRole('button', {name: 'Clear Environment'});
   await expect(clear).toBeDisabled();
-  await expect(page.locator('#objects .member small')).toHaveAttribute('title', 'double');
   await send({type: 'state', phase: 'ready', session: 'fixture', label: 'R 4.4.2  ·  PID 42'});
   await send({type: 'command', id: 7, origin: 'user', text: 'x <- 1', started: '12:00', status: 'completed'});
   const objects = [

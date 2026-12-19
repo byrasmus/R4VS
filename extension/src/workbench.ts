@@ -1777,6 +1777,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
         }
       } catch (error) {
         if (message?.type === 'execute' && !this.panels.has(panel)) return;
+        if (message?.type === 'clearEnvironment' && this.panels.has(panel)) send(this.panelState(panel));
         if (message?.type === 'execute' && this.belongs(doc)) {
           send({type: 'rejected', session: message.session});
           send(this.panelState(panel));
@@ -1797,7 +1798,6 @@ export class Workbench implements vscode.CustomTextEditorProvider {
 
   private page(web: vscode.Webview, view: 'workbench' | 'zoom') {
     const asset = (file: string) => web.asWebviewUri(vscode.Uri.joinPath(this.root, file));
-        if (message?.type === 'clearEnvironment' && this.panels.has(panel)) send(this.panelState(panel));
     const nonce = randomBytes(16).toString('hex');
     const terminal =
       view === 'workbench' ? `<link rel="stylesheet" href="${asset('node_modules/@xterm/xterm/css/xterm.css')}">` : '';

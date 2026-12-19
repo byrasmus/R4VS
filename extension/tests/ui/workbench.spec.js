@@ -1099,6 +1099,12 @@ test('Clear Environment confirms the exact count for the selected session and fo
   await send({type: 'snapshot', count: 0, objects: []});
   await expect(clear).toBeDisabled();
   await expect(page.locator('#objects')).toBeFocused();
+  // A count above the listed objects cannot be confirmed, so Clear waits for the complete list.
+  await send({type: 'snapshot', count: 5, objects});
+  await expect(clear).toBeDisabled();
+  await expect(clear).toHaveAttribute('title', 'Clear Environment · waiting for R to list every object');
+  await send({type: 'snapshot', count: 3, objects});
+  await expect(clear).toBeEnabled();
 });
 
 test('A saved file shows in the Source pane like a script and pages through a PDF', async ({page}) => {

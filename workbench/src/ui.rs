@@ -552,6 +552,8 @@ struct Ui {
     cursor: usize,
     draft: String,
     objects: Vec<Binding>,
+    // R counted more objects than it listed, so a Clear count cannot be confirmed.
+    partial: bool,
     expanded: Option<(String, String)>,
     plot_id: Option<usize>,
     sharing: bool,
@@ -1544,13 +1546,15 @@ impl Ui {
         let button = el("clear-env");
         let had_focus =
             button.owner_document().unwrap().active_element().as_deref() == Some(&*button);
-        disabled("clear-env", blocked || self.objects.is_empty());
+        disabled("clear-env", blocked || self.partial || self.objects.is_empty());
         if had_focus && self.objects.is_empty() {
             focus("objects");
         }
         disabled("clear-remove", blocked || count == 0);
         el("clear-env").set_title(if self.debug_scope.is_some() {
             "Clear Environment is unavailable while R is paused"
+        } else if self.partial {
+            "Clear Environment · waiting for R to list every object"
         } else if !self.ready {
             "Clear Environment · waiting for R"
         } else {
@@ -2230,6 +2234,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             if let Some(mut rows) = objects {
                 rows.sort_unstable_by(|a, b| a.name.cmp(&b.name));
                 ui.objects = rows;
+                ui.partial = count > ui.objects.len();
                 ui.live_functions();
                 el("count").set_inner_text(&if count > ui.objects.len() {
                     format!("{} / {count}", ui.objects.len())
@@ -2707,7 +2712,7 @@ pub fn mount() {
         UI.with_borrow(|ui| {
             let hidden = field("clear-hidden").checked();
             let count = ui.clear_count(hidden);
-            if !ui.ready || ui.debug_scope.is_some() || count == 0 {
+            if !ui.ready || ui.debug_scope.is_some() || ui.partial || count == 0 {
                 return;
             }
             el("state").set_inner_text("Waiting for R…");

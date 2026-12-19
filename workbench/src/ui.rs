@@ -231,8 +231,9 @@ impl Detail {
             write!(
                 html,
                 "<div class='member'><code title='{name}'>{label}</code>\
-                <small>{}</small><span title='{value}'>{value}</span></div>",
-                escape(&r_type(&field.kind, None))
+                <small title='{kind}'>{}</small><span title='{value}'>{value}</span></div>",
+                escape(&r_type(&field.kind, None)),
+                kind = escape(&field.kind),
             )
             .unwrap();
         }

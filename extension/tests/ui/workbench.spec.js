@@ -1054,6 +1054,7 @@ test('Clear Environment confirms the exact count for the selected session and fo
   const send = data => page.evaluate(data => window.postMessage(data, location.origin), data);
   const clear = page.getByRole('button', {name: 'Clear Environment'});
   await expect(clear).toBeDisabled();
+  await expect(page.locator('#objects .member small')).toHaveAttribute('title', 'double');
   await send({type: 'state', phase: 'ready', session: 'fixture', label: 'R 4.4.2  ·  PID 42'});
   await send({type: 'command', id: 7, origin: 'user', text: 'x <- 1', started: '12:00', status: 'completed'});
   const objects = [

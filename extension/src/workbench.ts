@@ -1654,7 +1654,6 @@ export class Workbench implements vscode.CustomTextEditorProvider {
           case 'clearEnvironment':
             await this.run(this.clearCode(message, panel, doc), doc, message.session, panel);
             break;
-          }
           case 'reference': {
             const {package: name, topic, session, snapshot} = message;
             if (viewer || session !== this.state.session || snapshot !== this.snapshot) return;

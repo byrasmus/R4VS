@@ -406,6 +406,8 @@ enum Message {
         session: String,
         continuation: Option<u32>,
         execution: Option<u32>,
+        #[serde(rename = "interruptPrompt")]
+        interrupt_prompt: Option<u32>,
         request: Option<InputRequest>,
         #[serde(default, rename = "preserveDraft")]
         preserve_draft: bool,
@@ -1796,6 +1798,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             session,
             continuation,
             execution,
+            interrupt_prompt,
             mut request,
             preserve_draft,
         } => {
@@ -1851,7 +1854,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             }
             el("send-answer").set_inner_text(if debugging { "Evaluate" } else { "Send" });
             ui.execution = execution;
-            ui.prompt = prompt;
+            ui.prompt = prompt.or(interrupt_prompt);
             el("interrupt").set_hidden(execution.is_none());
             disabled("interrupt", false);
             el("response").set_hidden(request.is_none());
@@ -1932,6 +1935,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 "waiting" => "Waiting for input in another tab",
                 "responding" => "Sending input…",
                 "interrupting" => "Interrupt requested · waiting for R…",
+                "detached" => "Original tab unavailable · Interrupt to stop R code",
                 "continuation" if continuation.is_some() => "Continue expression",
                 "continuation" => "Waiting for input in another tab",
                 "busy" => "Running…",

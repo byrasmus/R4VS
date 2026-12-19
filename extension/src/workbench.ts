@@ -113,6 +113,7 @@ export type ConsoleOwner = {owner: number; panel: vscode.WebviewPanel; doc: vsco
 type Callback = ConsoleOwner & {
   id: number;
   last: number;
+  detached?: boolean;
   request?: {
     prompt: number;
     kind: NonNullable<Reply['kind']>;
@@ -486,6 +487,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     const active = this.active;
     if (
       !active ||
+      active.detached ||
       this.applying.has(active.panel) ||
       (active.source &&
         !vscode.workspace.getConfiguration('r4vs').get<string[]>('sharedSurfaces')?.includes('source')) ||
@@ -511,8 +513,12 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   callback(target: ConsoleOwner, {id, running, prompt, kind, question, segment, scope}: Reply) {
     const sameOutput = this.active?.sending === 'frame' && segment === '';
     if (running) {
-      if (this.active) return false;
-      this.active = {...target, id, last: 0};
+      if (this.active) {
+        if (this.active.id !== id || this.active.sending !== 'interrupt') return false;
+        // After the owner leaves, only a human can request another Stop.
+        const detached = this.active.detached || !this.connected(target.panel, target.doc);
+        this.active = {...target, id, last: this.active.last, detached};
+      } else this.active = {...target, id, last: 0};
     } else {
       if (
         this.active?.id !== id ||
@@ -527,7 +533,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
         segment = (this.active.request?.segment ?? '') + (segment ?? '');
       }
       const request = {prompt, kind, question, ...(kind === 'debug' && {segment, scope})};
-      this.active = {...target, id, last: prompt, request};
+      this.active = {...target, id, last: prompt, request, detached: this.active.detached};
     }
     this.notifyPanels(sameOutput);
     this.releaseCallback();
@@ -542,7 +548,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
 
   private releaseCallback() {
     const active = this.active;
-    if (!active || active.sending || this.connected(active.panel, active.doc)) return;
+    if (!active || active.sending || active.detached || this.connected(active.panel, active.doc)) return;
     void this.respond(active).catch(error =>
       vscode.window.showErrorMessage('Could not interrupt the detached Console. ' + error.message)
     );
@@ -570,6 +576,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
           throw error;
         return;
       }
+      if (answer === undefined && !this.connected(active.panel, active.doc)) active.detached = true;
       this.active = active;
       this.notifyPanels();
       if (answer !== undefined) this.releaseCallback();
@@ -1232,7 +1239,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
         : undefined;
     if (report) this.reports.set(panel, report);
     const releasePrompt = () => {
-      this.releaseCallback();
+      if (this.active?.panel === panel) this.releaseCallback();
       if (this.prompt?.panel !== panel) return;
       void this.run({owner, cancel: this.prompt.id}, doc, this.state.session, panel).catch(error =>
         vscode.window.showErrorMessage('Could not release the Console prompt. ' + error.message)
@@ -1552,8 +1559,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             if (
               !active ||
               active.sending ||
-              active.panel !== panel ||
-              active.owner !== owner ||
+              (active.detached ? !interrupt : active.panel !== panel || active.owner !== owner) ||
               !panel.active ||
               !panel.visible ||
               !this.connected(panel, doc) ||
@@ -1806,6 +1812,8 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             : active.request
               ? 'waiting'
               : 'busy';
+      if (active.detached && !active.sending)
+        return {...state, phase: 'detached', execution: active.id, interruptPrompt: active.request?.prompt};
       if (panel === active.panel && active.sending === 'frame') return {...state, phase: 'switching'};
       if (panel === active.panel && !active.sending)
         return {...state, phase, execution: active.id, request: active.request};

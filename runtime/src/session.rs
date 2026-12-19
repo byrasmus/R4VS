@@ -613,18 +613,25 @@ impl<W: Write> Session<'_, W> {
                     let Some((id, owner)) = target else {
                         return Err(io::Error::other("Unexpected R callback"));
                     };
-                    if event.capacity == 0 && active.is_none() {
-                        active = Some(Execution {
-                            id,
-                            owner,
-                            epoch: event.epoch,
-                            last_prompt: 0,
-                            capacity: None,
-                            debugging: false,
-                            frames: 0,
-                            caller: false,
-                            stopping: false,
-                        });
+                    if event.capacity == 0 {
+                        if let Some(exec) = &mut active {
+                            if !exec.stopping || exec.epoch != event.epoch {
+                                return Err(io::Error::other("Unexpected R execution resume"));
+                            }
+                            exec.stopping = false;
+                        } else {
+                            active = Some(Execution {
+                                id,
+                                owner,
+                                epoch: event.epoch,
+                                last_prompt: 0,
+                                capacity: None,
+                                debugging: false,
+                                frames: 0,
+                                caller: false,
+                                stopping: false,
+                            });
+                        }
                         control(
                             json!({"v":VERSION,"session":self.id,"id":id,"owner":owner,"running":true}),
                         )?;
@@ -636,10 +643,19 @@ impl<W: Write> Session<'_, W> {
                     if exec.epoch != event.epoch || exec.capacity.is_some() || event.capacity < 2 {
                         return Err(io::Error::other("Invalid R callback"));
                     }
+                    let output =
+                        if event.kind == PromptKind::Debug && !interrupted_output.is_empty() {
+                            interrupted_output.extend(output);
+                            std::mem::take(&mut interrupted_output)
+                        } else {
+                            output
+                        };
                     if exec.stopping {
                         // Interrupt crossed a stop before it could be displayed.
                         // Its output still belongs to the final Console entry.
-                        interrupted_output = output;
+                        if event.kind == PromptKind::Debug {
+                            interrupted_output = output;
+                        }
                         continue;
                     }
                     exec.last_prompt = exec
@@ -987,24 +1003,32 @@ fn test_session(events: Receiver<Event>) -> Session<'static, io::Sink> {
 
 #[test]
 fn interrupted_stop_keeps_undisplayed_output_and_final_reply() {
-    let (tx, rx) = sync_channel(4);
+    let (tx, rx) = sync_channel(7);
     let mut session = test_session(rx);
     let (_reader, writer) = io::pipe().unwrap();
     session.callbacks = Some(writer);
     let start = b"\ncb{\"epoch\":1,\"capacity\":0,\"size\":0,\"kind\":\"input\"}\n";
-    let stop =
-        b"before\ncb{\"epoch\":1,\"capacity\":32,\"size\":0,\"kind\":\"debug\"}\nafter\nend42\n";
-    // Both fragments end at EOF after emitting all complete events.
-    assert!(replies(&start[..], b"end", Some("cb"), &tx).is_err());
-    tx.send(Event::Request(
-        br#"{"v":2,"id":2,"session":"s","origin":"user","command":{"owner":1,"execution":1,"interrupt":true}}"#.to_vec(),
-    )).unwrap();
-    assert!(replies(&stop[..], b"end", Some("cb"), &tx).is_err());
+    // R catches the first interrupt. Both interrupts cross an undisplayed stop.
+    for (id, text) in [(2, "before"), (3, "between")] {
+        assert!(replies(&start[..], b"end", Some("cb"), &tx).is_err());
+        tx.send(Event::Request(
+            serde_json::to_vec(&json!({
+                "v":2,"id":id,"session":"s","origin":"user",
+                "command":{"owner":1,"execution":1,"interrupt":true}
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+        let stop =
+            format!("{text}\ncb{{\"epoch\":1,\"capacity\":32,\"size\":0,\"kind\":\"debug\"}}\n");
+        assert!(replies(stop.as_bytes(), b"end", Some("cb"), &tx).is_err());
+    }
+    assert!(replies(&b"after\nend42\n"[..], b"end", Some("cb"), &tx).is_err());
     let (result, output) = session
         .wait::<u32>(Some((1, NonZeroU32::MIN)))
         .unwrap()
         .unwrap();
-    assert_eq!(output, b"beforeafter");
+    assert_eq!(output, b"beforebetweenafter");
     assert_eq!(result, 42);
 }
 

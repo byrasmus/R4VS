@@ -107,6 +107,16 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
       assert.deepEqual(await read(), {v, session, id: execution, owner, running: true});
       return execution;
     }
+    async function interrupted(execution) {
+      let reply = await read();
+      // Some R builds service events during unwind. Polling is not completion.
+      if (reply.running) {
+        assert.deepEqual(reply, {v, session, id: execution, owner, running: true});
+        reply = await read();
+      }
+      assert.equal(reply.id, execution);
+      assert.equal(reply.result.error, 'Interrupted');
+    }
     const execution = await run(
       'x <- 42; cat("Browse[1]> \\n"); ans <- readline("Ø\\nSpørgsmål? "); browser(); cat(ans)'
     );
@@ -230,7 +240,7 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     assert.match((await read()).rejected, /owner|foreign|stale/i);
     send({owner, execution: stop.id, prompt: stop.prompt, interrupt: true});
     assert.ok((await read()).accepted);
-    assert.equal((await read()).result.error, 'Interrupted');
+    await interrupted(stop.id);
     send('cat(Sys.getpid(), x, touched); x <- 42');
     assert.equal((await read()).output, ready.pid + ' 99 FALSE');
     // The browser can evaluate a promise in its caller's environment. Keep
@@ -259,7 +269,7 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     const started = performance.now();
     send({execution: loop, owner, interrupt: true});
     assert.ok((await read()).accepted);
-    assert.equal((await read()).result.error, 'Interrupted');
+    await interrupted(loop);
     t.diagnostic('Loop interrupt through R result: ' + (performance.now() - started).toFixed(2) + ' ms');
     const waiting = await run('ans <- readline("new")');
     assert.equal((await read()).prompt, 1);
@@ -269,16 +279,32 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     assert.ok((await read()).rejected);
     send({execution: waiting, prompt: 1, owner, interrupt: true});
     assert.ok((await read()).accepted);
-    assert.equal((await read()).result.error, 'Interrupted');
+    await interrupted(waiting);
     send('cat(Sys.getpid(), x, ans, step >= 1L)');
     assert.equal((await read()).output, ready.pid + ' 42 hej ø TRUE');
-    const caught = await run('tryCatch(readline("catch?"), interrupt=function(e) cat("caught", Sys.getpid(), x))');
+    const caught = await run(
+      'tryCatch(readline("catch?"), interrupt=function(e) cat("caught", Sys.getpid(), x)); cat(readline("again?"))'
+    );
     assert.equal((await read()).prompt, 1);
     send({execution: caught, prompt: 1, owner, interrupt: true});
     assert.ok((await read()).accepted);
+    assert.deepEqual(await read(), {v, session, id: caught, owner, running: true});
+    assert.deepEqual(await read(), {v, session, id: caught, owner, prompt: 2, kind: 'input', question: 'again?'});
+    send({execution: caught, prompt: 1, owner, answer: 'stale'});
+    assert.ok((await read()).rejected);
+    send({execution: caught, prompt: 2, owner, answer: 'ø'});
+    assert.ok((await read()).accepted);
     const handled = await read();
     assert.equal(handled.result.error, null);
-    assert.equal(handled.output, 'caught ' + ready.pid + ' 42');
+    assert.equal(handled.output, 'caught ' + ready.pid + ' 42ø');
+    const resumedLoop = await run('tryCatch(readline("wait"), interrupt=function(e) NULL); repeat {}');
+    assert.equal((await read()).prompt, 1);
+    send({execution: resumedLoop, prompt: 1, owner, interrupt: true});
+    assert.ok((await read()).accepted);
+    assert.deepEqual(await read(), {v, session, id: resumedLoop, owner, running: true});
+    send({execution: resumedLoop, owner, interrupt: true});
+    assert.ok((await read()).accepted);
+    await interrupted(resumedLoop);
     await run('readline("host closed")');
     assert.equal((await read()).prompt, 1);
   } finally {

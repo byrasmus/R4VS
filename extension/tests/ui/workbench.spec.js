@@ -610,13 +610,14 @@ test('Environment follows the selected paused frame and restores the global inve
 });
 
 test('Console keeps callback answers separate from commands and the next prompt', async ({page}) => {
-  const state = (phase, execution, request) =>
+  const state = (phase, execution, request, interruptPrompt) =>
     page.evaluate(data => window.postMessage(data, location.origin), {
       type: 'state',
       phase,
       session: 'fixture',
       label: 'R',
       execution,
+      interruptPrompt,
       request
     });
   const draft = page.locator('#input');
@@ -690,6 +691,12 @@ test('Console keeps callback answers separate from commands and the next prompt'
   await state('interrupting');
   await expect(page.locator('#state')).toContainText('waiting for R');
   await expect(page.locator('#question')).toBeEmpty();
+  await state('detached', 42, undefined, 3);
+  await expect(page.locator('#state')).toContainText('Original tab unavailable');
+  await expect(answer).toBeHidden();
+  await expect(draft).toHaveValue('sum(x,');
+  await interrupt.click();
+  expect(await page.evaluate(() => window.respond)).toMatchObject({execution: 42, prompt: 3, interrupt: true});
   await state('ready');
   await expect(draft).toBeFocused();
   await expect(draft).toHaveValue('sum(x,');

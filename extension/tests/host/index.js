@@ -182,6 +182,22 @@ exports.run = async () => {
     await trial.respond(trial.active);
     assert.equal(trial.waitingFor, undefined);
     assert.equal(trial.panelState(panel).phase, 'interrupting');
+    assert.ok(trial.callback(owner, {id: 5, running: true}));
+    assert.equal(trial.panelState(panel).phase, 'busy');
+    assert.equal(trial.callback(owner, {id: 5, ...prompt}), false);
+    assert.ok(trial.callback(owner, {id: 5, ...prompt, prompt: 2}));
+    assert.equal(trial.panelState(panel).request.prompt, 2);
+    trial.panels.delete(panel);
+    trial.releaseCallback();
+    assert.equal(trial.panelState(undefined).phase, 'interrupting');
+    assert.ok(trial.callback(owner, {id: 5, running: true}));
+    assert.equal(trial.panelState(undefined).execution, 5);
+    assert.ok(trial.callback(owner, {id: 5, ...prompt, prompt: 3}));
+    const detached = trial.panelState(undefined);
+    assert.equal(detached.phase, 'detached');
+    assert.equal(detached.request, undefined);
+    assert.equal(detached.interruptPrompt, 3);
+    trial.panels.set(panel, source);
     trial.endCallback(5);
     assert.ok(trial.callback(owner, {id: 6, running: true}));
     const scope = {

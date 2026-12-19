@@ -33,7 +33,7 @@
 static int channel;
 static char prefix[33];
 static uint32_t epoch;
-static int active, interrupted;
+static int active, delivering, interrupted;
 static SEXP inspect;
 
 static void receive(unsigned char *dest, uint32_t length) {
@@ -98,6 +98,26 @@ static SEXP console(SEXP enabled) {
     return R_NilValue;
 }
 
+// R may poll recursively during delivery. Clear this guard even when R
+// unwinds to a user handler, without retaining anything from the R stack.
+static SEXP interrupt(void *data) {
+    (void)data;
+    delivering = 1;
+#ifdef _WIN32
+    UserBreak = 1;
+#else
+    raise(SIGINT);
+#endif
+    R_CheckUserInterrupt();
+    return R_NilValue;
+}
+
+static void delivered(void *data) {
+    (void)data;
+    delivering = 0;
+    interrupted = 1;
+}
+
 static int response(unsigned char *dest, int capacity, int *frame) {
     uint32_t target = number();
     uint32_t length = number();
@@ -108,13 +128,7 @@ static int response(unsigned char *dest, int capacity, int *frame) {
         return 0;
     }
     if (!length) {
-        interrupted = 1;
-#ifdef _WIN32
-        UserBreak = 1;
-#else
-        raise(SIGINT);
-#endif
-        R_CheckUserInterrupt();
+        R_ExecWithCleanup(interrupt, NULL, delivered, NULL);
         return 0;
     }
     // The R buffer capacity is a signed int. This tag cannot be a line length.
@@ -154,8 +168,17 @@ static SEXP invalid_line(SEXP condition, void *data) {
     return Rf_ScalarLogical(0);
 }
 
+// R can catch an interrupt and keep evaluating. Only a later callback on
+// R's thread proves it can service another request in this same evaluation.
+static void resume_if_interrupted(void) {
+    if (!interrupted) return;
+    interrupted = 0;
+    notify("", 0, "input", 0);
+}
+
 static int read_console(const char *text, unsigned char *dest, int capacity, int history) {
-    if (!active || interrupted || capacity < 2) Rf_error("No active Console input request");
+    if (!active || delivering || capacity < 2) Rf_error("No active Console input request");
+    resume_if_interrupted();
     // R's history flag also covers code continuations. Only a fresh browser
     // prompt in a real browser context can accept debugger commands.
     const char *kind = history ? "code" : "input";
@@ -179,7 +202,8 @@ static int read_console(const char *text, unsigned char *dest, int capacity, int
 }
 
 static void events(void) {
-    if (!active || interrupted) return;
+    if (!active || delivering) return;
+    resume_if_interrupted();
 #ifdef _WIN32
     DWORD available;
     if (!PeekNamedPipe((HANDLE)_get_osfhandle(channel), NULL, 0, NULL, &available, NULL)) _exit(16);

@@ -137,7 +137,7 @@ export type Result = {
   help?: object;
   table?: Table;
   detail?: Detail;
-  render?: {width: number; height: number};
+  render?: {width: number; height: number; scale: number; colors: [number, number] | null};
   exported?: {path: string; bytes: number};
 };
 // Device pixels and pixel ratio. Raster exports use scale 1, so pixels equal 96 dpi layout pixels.
@@ -995,7 +995,10 @@ export class Workbench implements vscode.CustomTextEditorProvider {
           page,
           total,
           revision: this.revision,
-          command: includeCode ? code : undefined
+          command: includeCode ? code : undefined,
+          note: plot.size?.colors
+            ? "Shown in the editor theme: black and white follow the theme, other colours are the plot's own. Saved files keep the plot's colours."
+            : undefined
         })
       ),
       image
@@ -1903,7 +1906,12 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       this.plots.push({
         id: plot,
         png: image,
-        size: {...render, scale: this.plotSizes.get('pane')?.scale ?? 1, colors: this.plotSizes.get('pane')?.colors},
+        size: {
+          width: render.width,
+          height: render.height,
+          scale: render.scale,
+          ...(render.colors && {colors: render.colors})
+        },
         command,
         shared: false
       });

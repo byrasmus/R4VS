@@ -475,7 +475,11 @@ exports.run = async () => {
         return draw.promise;
       }
     );
-    pages.update({count: 0, pages: ['p1'], plot: 'p2', render: {width: 7, height: 5}}, Buffer.from('p2'), command);
+    pages.update(
+      {count: 0, pages: ['p1'], plot: 'p2', render: {width: 7, height: 5, scale: 1, colors: null}},
+      Buffer.from('p2'),
+      command
+    );
     await assert.rejects(pages.inspectPlot('previous', false, allowed), /Open Plots to draw this page/);
     assert.equal(pages.plotTarget().page, 2, 'a refused share keeps the selection');
     const pagePanel = vscode.window.createWebviewPanel('r4vs.data', 'Plots: test', vscode.ViewColumn.Beside);
@@ -488,14 +492,26 @@ exports.run = async () => {
       assert.deepEqual(renders, [{plot: 'p1', width: 7, height: 5, scale: 1, pane: false}]);
       assert.equal(JSON.parse(drawn.content[0].value).page, 1, 'the shared page is now selected');
       draw = Promise.withResolvers();
-      pages.update({count: 0, pages: ['p3'], plot: 'p4', render: {width: 7, height: 5}}, Buffer.from('p4'), command);
+      pages.update(
+        {count: 0, pages: ['p3'], plot: 'p4', render: {width: 7, height: 5, scale: 1, colors: null}},
+        Buffer.from('p4'),
+        command
+      );
       const stale = pages.inspectPlot('previous', false, allowed);
-      pages.update({count: 0, plot: 'p5', render: {width: 7, height: 5}}, Buffer.from('p5'), command);
+      pages.update(
+        {count: 0, plot: 'p5', render: {width: 7, height: 5, scale: 1, colors: null}},
+        Buffer.from('p5'),
+        command
+      );
       draw.resolve({count: 0, image: Buffer.from('p3'), render: {width: 7, height: 5}});
       await assert.rejects(stale, /plot has changed. Nothing was shared/);
       // Sharing, approval or the session can change while drawing. Nothing is shared or selected then.
       draw = Promise.withResolvers();
-      pages.update({count: 0, pages: ['p6'], plot: 'p7', render: {width: 7, height: 5}}, Buffer.from('p7'), command);
+      pages.update(
+        {count: 0, pages: ['p6'], plot: 'p7', render: {width: 7, height: 5, scale: 1, colors: null}},
+        Buffer.from('p7'),
+        command
+      );
       const revoked = pages.inspectPlot('previous', false, () => {
         throw new Error('Sharing revoked');
       });

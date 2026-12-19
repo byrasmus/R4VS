@@ -92,7 +92,7 @@ function(input) {
       function(capture) capture(native = TRUE)
     )
     if (isTRUE(request$pane)) screen <<- size
-    list(raster = raster, width = size$width, height = size$height, colors = size$colors)
+    c(list(raster = raster), size)
   }
   export_plot <- function(request) {
     plot <- recorded(request$plot)
@@ -677,10 +677,7 @@ function(input) {
             drawing <- grDevices::recordPlot()
             # An opened device with an empty display list shows nothing.
             if (is.null(failure) && length(drawing[[1L]])) {
-              rendered <- c(
-                list(raster = capture(native = TRUE), colors = if (is.null(screen$colors)) white else screen$colors),
-                screen[c("width", "height")]
-              )
+              rendered <- c(list(raster = capture(native = TRUE)), screen)
               plot_count <<- plot_count + 1L
               image <- paste0("p", plot_count)
               recordings[[image]] <<- drawing
@@ -706,7 +703,8 @@ function(input) {
           attached = if (is.character(command) && !identical(attached, last_attached)) attached,
           packages = packages, detail = detail, help = help, reference = hint,
           table = table, exported = exported,
-          render = if (!is.null(rendered)) rendered[c("width", "height")]
+          # The size and theme R drew with, which the pane may have changed since.
+          render = if (!is.null(rendered)) rendered[c("width", "height", "scale", "colors")]
         ))
       },
       error = identity
@@ -734,7 +732,11 @@ function(input) {
       # Rust encodes the raster in place and writes it after this JSON body. It writes
       # nothing when encoding fails, so the reply below is still the only frame.
       flush(control)
-      status <- tryCatch(.Call(routines()$image, marker, body, rendered$raster, rendered$width, rendered$height, rendered$colors),
+      status <- tryCatch(
+        .Call(
+          routines()$image, marker, body, rendered$raster, rendered$width, rendered$height,
+          if (is.null(rendered$colors)) white else rendered$colors
+        ),
         error = function(e) 0L
       )
       if (status != 0L) {

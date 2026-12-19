@@ -363,7 +363,7 @@ test.suite('R sessions', {concurrency}, () => {
     r.send('hist(rnorm(50), main = "Ærø")');
     const drawn = await r.read();
     assert.equal(drawn.result.plot, 'p1');
-    assert.deepEqual(drawn.result.render, {width: 672, height: 504});
+    assert.deepEqual(drawn.result.render, {width: 672, height: 504, scale: 1, colors: null});
     r.send('pdf(NULL); mine <- dev.cur()');
     assert.equal((await r.read()).result.plot, null, "the user's own device gets no Plots entry");
     const size = png => [png.readUInt32BE(16), png.readUInt32BE(20)];
@@ -375,7 +375,11 @@ test.suite('R sessions', {concurrency}, () => {
     r.send('cat(identical(dev.cur(), mine)); invisible(dev.off()); plot(2:1)');
     const next = await r.read();
     assert.equal(next.output, 'TRUE', "a render leaves the user's device selected");
-    assert.deepEqual(next.result.render, {width: 1300, height: 700}, 'only a pane render sets the next plot size');
+    assert.deepEqual(
+      next.result.render,
+      {width: 1300, height: 700, scale: 2, colors: null},
+      'only a pane render sets the next plot size'
+    );
     const file = path.join(dir, 'plot æ.png');
     r.send({export: {plot: 'p1', format: 'png', width: 1200, height: 800, scale: 1, path: file}}, 'agent');
     const exported = await r.read();
@@ -477,6 +481,7 @@ test.suite('R sessions', {concurrency}, () => {
     r.send('plot(2:1)');
     const next = await r.read();
     assert.equal(pixels(Buffer.from(next.image))[0], '1e1e1e', 'the next plot draws in the pane theme');
+    assert.deepEqual(next.result.render.colors, colors, 'R reports the theme it drew with');
     r.send({render: {plot: 'p2', width: 300, height: 200, scale: 1, pane: false}});
     assert.equal(pixels(Buffer.from((await r.read()).image))[0], 'ffffff', 'without a theme the plot keeps white');
     const file = path.join(dir, 'p.png');

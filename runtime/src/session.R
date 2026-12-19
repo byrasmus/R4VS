@@ -539,8 +539,9 @@ function(input) {
   }
 
   # Any code can change the working directory, so every reply to code reports it.
-  # getwd() fails when the folder was removed. The bar then keeps the last folder.
-  here <- function() tryCatch(getwd(), error = function(e) NULL)
+  # getwd() fails when the folder was removed. An empty string says so, and the bar marks the
+  # last folder as stale.
+  here <- function() tryCatch(getwd(), error = function(e) "")
 
   encode <- function(result) {
     # Bin endpoints must round-trip exactly when the user clicks a histogram bar.

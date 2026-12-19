@@ -420,6 +420,8 @@ enum Message {
     Directory {
         wd: Option<String>,
         home: Option<String>,
+        #[serde(default)]
+        stale: bool,
     },
     Snapshot {
         #[serde(default)]
@@ -1565,7 +1567,7 @@ impl Ui {
         el("clear-env").set_title(if self.debug_scope.is_some() {
             "Clear Environment is unavailable while R is paused"
         } else if self.partial {
-            "Clear Environment · R has not listed every object"
+            "Clear Environment · R has not listed its current objects"
         } else if !self.ready {
             "Clear Environment · waiting for R"
         } else {
@@ -1666,7 +1668,11 @@ fn close_directory(restore: bool) {
 fn set_directory(target: &'static str) {
     close_directory(true);
     UI.with_borrow(|ui| {
-        if !ui.ready || ui.debug_scope.is_some() {
+        if ui.debug_scope.is_some() {
+            el("state").set_inner_text("Working directory unchanged · R is paused in the debugger");
+            return;
+        }
+        if !ui.ready {
             el("state").set_inner_text("Working directory unchanged · R is busy");
             return;
         }
@@ -1764,12 +1770,22 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             ui.load_table();
         }
         Message::Shiny { id } => ui.shiny = id,
-        Message::Directory { wd, home } => {
+        Message::Directory { wd, home, stale } => {
             let wd = wd.unwrap_or_default();
+            let short = short_path(&wd, home.as_deref());
+            let note = if stale {
+                " · R cannot read this folder. It may have been removed."
+            } else {
+                ""
+            };
             let button = el("wd");
             button.set_hidden(wd.is_empty());
-            button.set_title(&format!("Working directory · {wd}"));
-            el("wd-label").set_inner_text(&short_path(&wd, home.as_deref()));
+            button.set_title(&format!("Working directory · {wd}{note}"));
+            button
+                .set_attribute("aria-label", &format!("Working directory {short}{note}"))
+                .unwrap();
+            button.class_list().toggle_with_force("stale", stale).unwrap();
+            el("wd-label").set_inner_text(&short);
             el("wd-path").set_inner_text(&wd);
             if wd.is_empty() && !el("wd-menu").hidden() {
                 close_directory(false);
@@ -2285,8 +2301,10 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 rows.sort_unstable_by(|a, b| a.name.cmp(&b.name));
                 ui.objects = rows;
             }
-            let partial = count > ui.objects.len();
-            el("count").set_inner_text(&if partial {
+            // A higher count means R has objects it has not listed, a lower one that listed
+            // objects are gone. Either way the list is not R's Environment.
+            let partial = count != ui.objects.len();
+            el("count").set_inner_text(&if count > ui.objects.len() {
                 format!("{} / {count}", ui.objects.len())
             } else {
                 count.to_string()
@@ -2475,6 +2493,11 @@ fn keyboard(event: KeyboardEvent) {
     }
     // Every other key belongs to the shell.
     if terminal {
+        return;
+    }
+    // Tab leaves the menu like a click elsewhere and moves focus on as usual.
+    if key == "Tab" && !el("wd-menu").hidden() {
+        close_directory(false);
         return;
     }
     match (id.as_str(), key.as_str()) {

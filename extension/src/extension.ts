@@ -17,7 +17,8 @@ import {
   PlotFormat,
   plotFormats,
   checkPlotFile,
-  checkPlotResolution
+  checkPlotResolution,
+  hostPath
 } from './workbench';
 
 type Execution = {session: string; revision: number; code?: string; source?: number; create?: string};
@@ -251,7 +252,7 @@ export function activate(context: vscode.ExtensionContext) {
     if (trial && context.extensionMode === vscode.ExtensionMode.Production)
       throw new Error('The callback trial requires a development host.');
     const child = spawn(binary, trial ? ['--callback-test', probe] : r ? [r] : [], {
-      cwd: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? looseFolder ?? homedir(),
+      cwd: hostPath(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? looseFolder ?? homedir()),
       windowsHide: true,
       stdio: 'pipe'
     });
@@ -772,6 +773,9 @@ export function activate(context: vscode.ExtensionContext) {
           busy: false,
           view: ui.viewId,
           workingDirectory: sharedSurfaces?.includes('console') ? ui.workingDirectory : undefined,
+          directoryChoices: sharedSurfaces?.includes('console')
+            ? ui.directoryChoices(sharedSurfaces.includes('source'))
+            : undefined,
           plot: ui.plotId,
           shiny: sharedSurfaces?.includes('shiny') ? shiny.status() : undefined,
           build: packageBuild,

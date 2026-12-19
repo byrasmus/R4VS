@@ -435,7 +435,20 @@ pub(crate) fn rename(name: &str, format: &str) -> String {
 /// R's `~` shorthand, as RStudio shows the working directory.
 fn short_path(wd: &str, home: Option<&str>) -> String {
     let home = home.unwrap_or_default().trim_end_matches('/');
-    match wd.strip_prefix(home).filter(|_| !home.is_empty()) {
+    // A Windows drive letter comes in either case: VS Code starts R in `c:/…` and R reports `C:/…` as home.
+    let drive = home.as_bytes().get(1) == Some(&b':');
+    let same = |head: &[u8]| {
+        head == home.as_bytes()
+            || drive
+                && head[0].eq_ignore_ascii_case(&home.as_bytes()[0])
+                && head[1..] == home.as_bytes()[1..]
+    };
+    let rest = wd
+        .as_bytes()
+        .get(..home.len())
+        .filter(|head| !home.is_empty() && same(head))
+        .and_then(|_| wd.get(home.len()..));
+    match rest {
         Some("") => "~".to_owned(),
         Some(rest) if rest.starts_with('/') => format!("~{rest}"),
         _ => wd.to_owned(),
@@ -849,6 +862,12 @@ mod tests {
             short_path("C:/Users/Ana/Documents2", home),
             "C:/Users/Ana/Documents2"
         );
+        assert_eq!(short_path("c:/Users/Ana/Documents/x", home), "~/x");
+        assert_eq!(
+            short_path("d:/Users/Ana/Documents", home),
+            "d:/Users/Ana/Documents"
+        );
+        assert_eq!(short_path("/home/Ana", Some("/home/ana")), "/home/Ana");
         assert_eq!(short_path("/home/ana", Some("/home/ana/")), "~");
         assert_eq!(short_path("/home/ana/æøå", Some("/home/ana/")), "~/æøå");
         assert_eq!(short_path("/srv", None), "/srv");

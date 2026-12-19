@@ -51,10 +51,13 @@ exports.run = async () => {
     const result = await vscode.lm.invokeTool('r4vs_session_status', {input: {}, toolInvocationToken: undefined});
     return JSON.parse(result.content[0].value);
   };
-  const {session, busy, revision, workingDirectory} = await status();
+  const {session, busy, revision, workingDirectory, directoryChoices} = await status();
   assert.match(session, /^[0-9a-f]{32}$/);
-  // Copilot sees where R stands while the Console is shared.
-  assert.ok(path.isAbsolute(workingDirectory));
+  // Copilot sees where R stands while the Console is shared. Without a workspace R starts in the
+  // script's folder, spelled like R's own paths, and the bar offers that folder for both choices.
+  assert.equal(path.relative(workingDirectory, path.dirname(fixture)), '');
+  if (process.platform === 'win32') assert.match(workingDirectory, /^[A-Z]:\//);
+  assert.deepEqual(directoryChoices, {project: workingDirectory, source: workingDirectory});
   assert.equal(busy, false);
   // VS Code enumerates contributed tools even when their Chat condition is false.
   await assert.rejects(
@@ -214,14 +217,18 @@ exports.run = async () => {
       trial.callback(owner, {id: 6, prompt: 1, kind: 'debug', question: 'Browse[1]>', segment: 'værdi', scope})
     );
     // A stop is shared only from the focused, visible pane, and VS Code moves focus asynchronously.
-    const focused = webview =>
-      webview.active && webview.visible
+    const focused = pane =>
+      pane.active && pane.visible
         ? Promise.resolve()
-        : new Promise(resolve => {
-            const watch = webview.onDidChangeViewState(
-              () => webview.active && webview.visible && (watch.dispose(), resolve())
+        : new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+              watch.dispose();
+              reject(new Error('The debugger pane did not gain focus within 10 seconds.'));
+            }, 10_000);
+            const watch = pane.onDidChangeViewState(
+              () => pane.active && pane.visible && (clearTimeout(timer), watch.dispose(), resolve())
             );
-            webview.reveal(undefined, false);
+            pane.reveal(undefined, false);
           });
     await focused(panel);
     const paused = trial.debugStop;
@@ -308,8 +315,12 @@ exports.run = async () => {
     folders.setDirectory('C:/R', 'C:/Users/Ana');
     folders.update({count: 0, wd: 'D:/data'}, undefined, listed);
     assert.equal(folders.workingDirectory, 'D:/data');
-    folders.update({count: 0, wd: null}, undefined, listed);
-    assert.equal(folders.workingDirectory, 'D:/data', 'an unreadable folder keeps the last one');
+    folders.update({count: 0, wd: ''}, undefined, listed);
+    assert.equal(folders.workingDirectory, undefined, 'Copilot is not told a folder R cannot read');
+    folders.update({count: 0}, undefined, listed);
+    assert.equal(folders.workingDirectory, undefined, 'a reply without a folder changes nothing');
+    folders.update({count: 0, wd: 'D:/data'}, undefined, listed);
+    assert.equal(folders.workingDirectory, 'D:/data');
     const named = vscode.Uri.file(path.join(require('node:os').tmpdir(), `r4vs-host-${process.pid} it's æøå.R`));
     await vscode.workspace.fs.writeFile(named, Buffer.from('1\n'));
     try {
@@ -320,13 +331,13 @@ exports.run = async () => {
       const folder = JSON.parse(code.slice('setwd('.length, -1));
       assert.equal(path.relative(folder, path.dirname(saved.uri.fsPath)), '');
       if (process.platform === 'win32') assert.match(folder, /^[A-Z]:\/[^\\]*$/);
-      await assert.rejects(folders.directoryCode('source', 'other', panel, saved), /not changed/);
+      await assert.rejects(folders.directoryCode('source', 'other', panel, saved), /session changed/);
       await assert.rejects(folders.directoryCode('elsewhere', session, panel, saved), /Unknown/);
       folders.panels.set(panel, source);
       await assert.rejects(folders.directoryCode('source', session, panel, source), /Save the script first/);
       await assert.rejects(folders.directoryCode('project', session, panel, source), /workspace host/);
       folders.status('busy', 'R', session);
-      await assert.rejects(folders.directoryCode('project', session, panel, source), /not changed/);
+      await assert.rejects(folders.directoryCode('project', session, panel, source), /R is busy/);
       folders.status('ready', '', 'next');
       assert.equal(folders.workingDirectory, undefined, 'a new session reports its own folder');
     } finally {

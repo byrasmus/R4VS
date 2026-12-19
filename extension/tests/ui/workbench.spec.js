@@ -1109,6 +1109,7 @@ test('The Console bar shows the working directory and sets it through a visible 
   await send({type: 'directory', wd, home: 'C:/Users/Ana/Documents'});
   await expect(page.locator('#wd-label')).toHaveText('~/motor trends æøå');
   await expect(button).toHaveAttribute('title', `Working directory · ${wd}`);
+  await expect(button).toHaveAccessibleName('Working directory ~/motor trends æøå');
   await button.click();
   const menu = page.getByRole('menu', {name: 'Set Working Directory'});
   await expect(menu).toBeVisible();
@@ -1123,6 +1124,18 @@ test('The Console bar shows the working directory and sets it through a visible 
   await page.keyboard.press('Escape');
   await expect(menu).toBeHidden();
   await expect(button).toBeFocused();
+  // Tab leaves the menu like a click elsewhere.
+  await button.click();
+  await page.keyboard.press('Tab');
+  await expect(menu).toBeHidden();
+  // RStudio's Set Working Directory shortcut opens the folder dialog. R waits only for a chosen folder.
+  await page.locator('#input').press('Control+Shift+H');
+  expect(await page.evaluate(() => window.setDirectory)).toEqual({
+    type: 'setDirectory',
+    session: 'fixture',
+    target: 'choose'
+  });
+  await expect(page.locator('#state')).not.toHaveText('Waiting for R…');
   await button.click();
   await item('To Source File Location').click();
   await expect(menu).toBeHidden();
@@ -1139,6 +1152,27 @@ test('The Console bar shows the working directory and sets it through a visible 
   await item('Choose Directory…').click();
   await expect(page.locator('#state')).toHaveText('Working directory unchanged · R is busy');
   expect(await page.evaluate(() => window.setDirectory)).toBeUndefined();
+  await send({
+    type: 'state',
+    phase: 'waiting',
+    session: 'fixture',
+    label: 'R 4.4.2  ·  PID 42',
+    execution: 7,
+    request: {
+      prompt: 1,
+      kind: 'debug',
+      question: 'Browse[1]>',
+      scope: {frames: [{name: 'g', line: 2}], frame: 1, objects: []}
+    }
+  });
+  await button.click();
+  await item('To Project Directory').click();
+  await expect(page.locator('#state')).toHaveText('Working directory unchanged · R is paused in the debugger');
+  expect(await page.evaluate(() => window.setDirectory)).toBeUndefined();
+  // A folder R can no longer read stays on the bar, marked as such.
+  await send({type: 'directory', wd, home: 'C:/Users/Ana/Documents', stale: true});
+  await expect(button).toHaveClass(/stale/);
+  await expect(button).toHaveAttribute('title', /R cannot read this folder/);
   // A long path truncates inside the bar without moving its other controls.
   const erase = await page.locator('#erase').boundingBox();
   await send({type: 'directory', wd: '/srv/' + 'a long project folder/'.repeat(30), home: '/home/ana'});
@@ -1197,13 +1231,19 @@ test('Clear Environment confirms the exact count for the selected session and fo
   // A count above the listed objects cannot be confirmed, so Clear waits for the complete list.
   await send({type: 'snapshot', count: 5, objects});
   await expect(clear).toBeDisabled();
-  await expect(clear).toHaveAttribute('title', 'Clear Environment · R has not listed every object');
+  await expect(clear).toHaveAttribute('title', 'Clear Environment · R has not listed its current objects');
   await send({type: 'snapshot', count: 3, objects});
   await expect(clear).toBeEnabled();
   // A reply that changes only the count disables Clear until R lists the objects again.
   await send({type: 'snapshot', count: 4});
   await expect(clear).toBeDisabled();
   await expect(page.locator('#count')).toHaveText('3 / 4');
+  // So does a lower count, for example after an interrupted rm().
+  await send({type: 'snapshot', count: 3, objects});
+  await expect(clear).toBeEnabled();
+  await send({type: 'snapshot', count: 2});
+  await expect(clear).toBeDisabled();
+  await expect(page.locator('#count')).toHaveText('2');
 });
 
 test('A saved file shows in the Source pane like a script and keeps its last image on failure', async ({page}) => {

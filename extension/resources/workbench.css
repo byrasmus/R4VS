@@ -1542,6 +1542,10 @@ button.row:hover code {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+#wd.stale {
+  color: var(--dim);
+  font-style: italic;
+}
 #wd .chevron {
   width: 12px;
   height: 12px;

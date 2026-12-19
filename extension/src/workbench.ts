@@ -167,6 +167,12 @@ export function checkPlotResolution(width: number, height: number, dpi: unknown 
 // A script's project: its workspace folder, or else the script's own folder.
 const projectFolder = (doc: vscode.TextDocument) =>
   vscode.workspace.getWorkspaceFolder(doc.uri)?.uri ?? vscode.Uri.joinPath(doc.uri, '..');
+// A path as R spells it on the workspace host. On Windows VS Code lowers the drive letter and R
+// reports its home with an upper-case one, so the bar's ~ form needs them to agree.
+export const hostPath = (fsPath: string) =>
+  process.platform === 'win32' ? fsPath.replaceAll('\\', '/').replace(/^[a-z]:/, drive => drive.toUpperCase()) : fsPath;
+// R runs on the workspace host and reads only its local paths.
+const hostFolder = (folder: vscode.Uri) => (folder.scheme === 'file' ? hostPath(folder.fsPath) : undefined);
 
 const folderLabel = (folder: vscode.Uri) => {
   const root = vscode.workspace.getWorkspaceFolder(folder);
@@ -465,26 +471,44 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   private expansion?: {name: string; detail?: Detail; error?: string};
   private count = 0;
   private attached: string[] = [];
-  // R's working directory, and R's home folder for the ~ shorthand.
-  private directory: {wd?: string; home?: string} = {};
+  // R's working directory, and R's home folder for the ~ shorthand. Stale while R cannot read the
+  // folder, for example after it was removed: the bar keeps it marked and Copilot is not told it.
+  private directory: {wd?: string; home?: string; stale?: boolean} = {};
 
   get workingDirectory() {
-    return this.directory.wd;
+    return this.directory.stale ? undefined : this.directory.wd;
   }
 
+  /** The folders the Console bar offers, spelled exactly as its setwd() call passes them. */
+  directoryChoices(shareSource: boolean) {
+    const doc = [...this.panels].find(
+      ([panel, doc]) => panel.active && panel.visible && !doc.isClosed && this.belongs(doc)
+    )?.[1];
+    if (!doc) return;
+    return {
+      project: hostFolder(projectFolder(doc)),
+      source: shareSource && !doc.isUntitled ? hostFolder(vscode.Uri.joinPath(doc.uri, '..')) : undefined
+    };
+  }
+
+  /** `wd` is R's folder, an empty string when R could not read it, or absent when R did not say. */
   setDirectory(wd: unknown, home?: unknown) {
-    const homeChanged = typeof home === 'string' && home !== this.directory.home;
-    if (homeChanged) this.directory.home = home;
-    if (typeof wd === 'string' && wd !== this.directory.wd) this.directory.wd = wd;
-    else if (!homeChanged) return;
+    const next = {...this.directory};
+    if (typeof home === 'string') next.home = home;
+    if (wd === '') next.stale = !!next.wd;
+    else if (typeof wd === 'string') Object.assign(next, {wd, stale: false});
+    if (next.wd === this.directory.wd && next.home === this.directory.home && !next.stale === !this.directory.stale)
+      return;
+    this.directory = next;
     this.broadcast({type: 'directory', ...this.directory});
   }
 
   /** The setwd() call for a Console bar choice. It runs visibly in the Console, like RStudio's. */
   async directoryCode(target: unknown, session: unknown, panel: vscode.WebviewPanel, doc: vscode.TextDocument) {
     const check = () => {
-      if (this.state.phase !== 'ready' || session !== this.state.session || !this.connected(panel, doc))
-        throw new Error('R is busy or the session changed. The working directory was not changed.');
+      if (session !== this.state.session || !this.connected(panel, doc))
+        throw new Error('The R session changed. The working directory was not changed.');
+      if (this.state.phase !== 'ready') throw new Error('R is busy. The working directory was not changed.');
     };
     check();
     let folder: vscode.Uri | undefined;
@@ -504,13 +528,8 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       if (!folder) return;
       check();
     } else throw new Error('Unknown working directory choice.');
-    // R runs on the workspace host and reads only its local paths.
-    if (folder.scheme !== 'file') throw new Error('Choose a folder on the workspace host, where R runs.');
-    // VS Code lowers the drive letter. R reports it in upper case, which ~ and the bar compare with.
-    const fsPath =
-      process.platform === 'win32'
-        ? folder.fsPath.replaceAll('\\', '/').replace(/^[a-z]:/, drive => drive.toUpperCase())
-        : folder.fsPath;
+    const fsPath = hostFolder(folder);
+    if (fsPath === undefined) throw new Error('Choose a folder on the workspace host, where R runs.');
     // JSON escapes quotes, backslashes and control characters the same way an R string does.
     return `setwd(${JSON.stringify(fsPath)})`;
   }
@@ -1706,14 +1725,14 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             }
             break;
           }
-          // Like RStudio, Clear runs rm() in the Console, so History, Copilot and the user see the
-          // same command. The confirmed count must still describe this session's objects.
           case 'setDirectory': {
             const code = await this.directoryCode(message.target, message.session, panel, doc);
             if (code) await this.run(code, doc, message.session, panel);
             else send(this.panelState(panel));
             break;
           }
+          // Like RStudio, Clear runs rm() in the Console, so History, Copilot and the user see the
+          // same command. The confirmed count must still describe this session's objects.
           case 'clearEnvironment':
             await this.run(this.clearCode(message, panel, doc), doc, message.session, panel);
             break;

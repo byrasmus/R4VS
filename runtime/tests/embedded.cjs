@@ -305,6 +305,37 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     send({execution: resumedLoop, owner, interrupt: true});
     assert.ok((await read()).accepted);
     await interrupted(resumedLoop);
+    // Both stops are in the same function and execution. Only the prompt
+    // changes when the interrupt handler returns to the next call.
+    const executionWithHandler = await run('tryCatch(f(5), interrupt=function(e) cat("caught")); f(40)', true);
+    stop = await read();
+    assert.equal(binding('værdi').sample, '6');
+    const prior = {owner, execution: executionWithHandler, prompt: stop.prompt};
+    send({...prior, interrupt: true});
+    assert.ok((await read()).accepted);
+    assert.deepEqual(await read(), {v, session, id: executionWithHandler, owner, running: true});
+    stop = await read();
+    assert.equal(stop.kind, 'debug');
+    assert.equal(stop.prompt, prior.prompt + 1);
+    assert.match(stop.segment, /caught/);
+    assert.equal(binding('værdi').sample, '41');
+    send({...prior, answer: 'c'}, 'agent');
+    assert.ok((await read()).rejected);
+    const privateInput = await debugLine('invisible(readline("private"))');
+    assert.equal(privateInput.kind, 'input');
+    assert.equal(privateInput.scope, undefined);
+    const nested = {owner, execution: executionWithHandler, prompt: privateInput.prompt, answer: 'n'};
+    send(nested, 'agent');
+    assert.ok((await read()).rejected);
+    send({...nested, answer: 'local-only'});
+    assert.ok((await read()).accepted);
+    stop = await read();
+    assert.equal(stop.kind, 'debug');
+    assert.doesNotMatch(JSON.stringify(stop), /local-only|private/);
+    assert.equal(binding('værdi').sample, '41');
+    assert.match((await debugLine('c', 'agent')).output, /\[1\] 42/);
+    send('cat(Sys.getpid(), x, touched)');
+    assert.equal((await read()).output, ready.pid + ' 42 FALSE');
     await run('readline("host closed")');
     assert.equal((await read()).prompt, 1);
   } finally {

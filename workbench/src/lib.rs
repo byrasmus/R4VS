@@ -356,6 +356,82 @@ fn css_rgb(text: &str) -> Option<u32> {
     }
 }
 
+/// The export dialog's size unit. Pixels are what the file gets.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Unit {
+    Px,
+    In,
+    Cm,
+}
+
+impl Unit {
+    pub(crate) fn parse(value: &str) -> Self {
+        match value {
+            "in" => Unit::In,
+            "cm" => Unit::Cm,
+            _ => Unit::Px,
+        }
+    }
+    pub(crate) fn per_unit(self, dpi: u32) -> f64 {
+        match self {
+            Unit::Px => 1.0,
+            Unit::In => f64::from(dpi),
+            Unit::Cm => f64::from(dpi) / 2.54,
+        }
+    }
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Unit::Px => "px",
+            Unit::In => "in",
+            Unit::Cm => "cm",
+        }
+    }
+}
+
+// A size field in the chosen unit. Whole pixels, or up to two decimals.
+pub(crate) fn show(pixels: u32, unit: Unit, dpi: u32) -> String {
+    if unit == Unit::Px {
+        return pixels.to_string();
+    }
+    let text = format!("{:.2}", f64::from(pixels) / unit.per_unit(dpi));
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+// A typed size in pixels. Danish keyboards type a decimal comma.
+pub(crate) fn pixels(text: &str, unit: Unit, dpi: u32) -> Option<u32> {
+    let value = text.trim().replace(',', ".").parse::<f64>().ok()?;
+    let pixels = (value * unit.per_unit(dpi)).round();
+    (value.is_finite() && (1.0..=100_000.0).contains(&pixels)).then_some(pixels as u32)
+}
+
+pub(crate) fn other_side(value: u32, ratio: f64, width: bool) -> u32 {
+    let size = if width {
+        f64::from(value) / ratio
+    } else {
+        f64::from(value) * ratio
+    };
+    size.round().clamp(1.0, 100_000.0) as u32
+}
+
+fn extension(format: &str) -> &str {
+    match format {
+        "jpeg" => "jpg",
+        "tiff" => "tif",
+        other => other,
+    }
+}
+
+// Keep the typed name and give it the extension of the chosen format.
+pub(crate) fn rename(name: &str, format: &str) -> String {
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let stem = if stem.trim().is_empty() {
+        "Rplot"
+    } else {
+        stem
+    };
+    format!("{stem}.{}", extension(format))
+}
+
 /// The type and length part of RStudio's one-line value: `int [1:100]`, `chr`, `num(0)`.
 /// `length` is `None` where the row already names it, as in a data frame's `str()` rows.
 fn r_type(kind: &str, length: Option<u64>) -> String {
@@ -720,6 +796,29 @@ fn toggle_comment(text: &str, start: usize, end: usize) -> (Range<usize>, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sizes_convert_between_units_at_the_resolution() {
+        for unit in ["px", "in", "cm"] {
+            assert_eq!(Unit::parse(unit).name(), unit);
+        }
+        assert_eq!(show(1200, Unit::In, 150), "8");
+        assert_eq!(show(800, Unit::In, 150), "5.33");
+        assert_eq!(show(2480, Unit::Cm, 300), "21");
+        assert_eq!(pixels("5,33", Unit::In, 150), Some(800));
+        assert_eq!(pixels("21", Unit::Cm, 300), Some(2480));
+        assert_eq!(pixels("0", Unit::Px, 96), None);
+        assert_eq!(pixels("1e9", Unit::Px, 96), None);
+        assert_eq!(other_side(1200, 1.5, true), 800);
+        assert_eq!(other_side(800, 1.5, false), 1200);
+    }
+
+    #[test]
+    fn a_new_format_keeps_the_typed_name() {
+        assert_eq!(rename("residuals.png", "pdf"), "residuals.pdf");
+        assert_eq!(rename("figur.1", "jpeg"), "figur.jpg");
+        assert_eq!(rename("", "tiff"), "Rplot.tif");
+        assert_eq!(rename(".png", "svg"), "Rplot.svg");
+    }
     #[test]
     fn plot_theme_reads_only_opaque_computed_colours() {
         assert_eq!(css_rgb("rgb(30, 30, 30)"), Some(0x1e1e1e));

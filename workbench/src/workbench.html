@@ -22,6 +22,13 @@
       <rect x="14" y="4" width="7" height="16" rx="1" />
     </symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6" /></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24">
+      <rect x="8" y="8" width="12" height="12" rx="2" />
+      <path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3" />
+    </symbol>
+    <symbol id="i-link" viewBox="0 0 24 24">
+      <path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1" />
+    </symbol>
     <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3" /></symbol>
     <symbol id="i-clock" viewBox="0 0 24 24">
       <circle cx="12" cy="12" r="9" />
@@ -341,6 +348,9 @@
         <button id="export" title="Save plot as image" aria-label="Save plot as image" disabled
           ><svg><use href="#i-export" /></svg><span>Export</span></button
         >
+        <button id="copy-plot" title="Copy plot to clipboard" aria-label="Copy plot to clipboard" disabled
+          ><svg><use href="#i-copy" /></svg><span>Copy</span></button
+        >
         <button id="zoom" title="Open plot in a new window" aria-label="Open plot in a new window" disabled
           ><svg><use href="#i-expand" /></svg><span>Zoom</span></button
         >
@@ -368,27 +378,79 @@
           ><span>Run plot() and the result appears here.</span></div
         >
       </div>
-      <form id="plot-export" aria-label="Save plot as image" hidden>
-        <div class="fields">
-          <label
-            >Format
-            <select id="plot-format"
-              ><option value="png">PNG</option
-              ><option value="jpeg">JPEG</option>
-              <option value="tiff">TIFF</option
-              ><option value="svg">SVG</option
-              ><option value="pdf">PDF</option></select
-            ></label
-          >
-          <label>Width <input id="plot-width" type="number" min="1" step="1" required /> px</label>
-          <label>Height <input id="plot-height" type="number" min="1" step="1" required /> px</label>
-          <label><input id="plot-aspect" type="checkbox" checked /> Keep aspect ratio</label>
+      <dialog id="export-dialog" aria-labelledby="export-title">
+        <header>
+          <strong id="export-title">Save Plot as Image</strong>
+          <span id="export-plot" class="subtle"></span>
           <span class="space"></span>
-          <button type="button" id="plot-cancel">Cancel</button>
-          <button type="submit" id="plot-save" class="primary">Save…</button>
+          <button id="export-close" title="Close" aria-label="Close"
+            ><svg><use href="#i-close" /></svg
+          ></button>
+        </header>
+        <div class="export-body">
+          <div id="export-stage">
+            <div class="zoom-switch" role="group" aria-label="Preview zoom">
+              <button id="export-fit" aria-pressed="true">Fit</button
+              ><button id="export-actual" aria-pressed="false">100 %</button>
+            </div>
+            <div id="export-frame">
+              <span id="export-size"></span>
+              <img id="plot-preview" alt="Preview at the exported size" />
+              <span id="export-handle" title="Drag to resize" aria-hidden="true"></span>
+            </div>
+          </div>
+          <div class="export-settings">
+            <span id="format-label">Format</span>
+            <div id="export-format" class="segmented" role="radiogroup" aria-labelledby="format-label">
+              <label><input type="radio" name="format" value="png" checked /><span>PNG</span></label
+              ><label><input type="radio" name="format" value="svg" /><span>SVG</span></label
+              ><label><input type="radio" name="format" value="pdf" /><span>PDF</span></label
+              ><label><input type="radio" name="format" value="jpeg" /><span>JPEG</span></label
+              ><label><input type="radio" name="format" value="tiff" /><span>TIFF</span></label>
+            </div>
+            <label for="export-file">File</label>
+            <input id="export-file" spellcheck="false" autocomplete="off" />
+            <label for="export-folder">Folder</label>
+            <div class="row-controls">
+              <input id="export-folder" readonly />
+              <button id="export-browse">Browse…</button>
+            </div>
+            <span id="preset-label">Preset</span>
+            <div id="export-presets" class="chips" role="group" aria-labelledby="preset-label">
+              <button data-preset="pane" aria-pressed="false">Pane</button>
+              <button data-preset="slide" aria-pressed="false">Slide 3:2</button>
+              <button data-preset="wide" aria-pressed="false">Slide 16:9</button>
+              <button data-preset="report" aria-pressed="false">Report 6×4 in</button>
+              <button data-preset="a4" aria-pressed="false">A4</button>
+            </div>
+            <span id="size-label">Size</span>
+            <div class="row-controls" role="group" aria-labelledby="size-label">
+              <input id="export-width" inputmode="decimal" aria-label="Width" />
+              <button id="export-lock" aria-pressed="true" title="Keep aspect ratio" aria-label="Keep aspect ratio"
+                ><svg><use href="#i-link" /></svg
+              ></button>
+              <input id="export-height" inputmode="decimal" aria-label="Height" />
+              <select id="export-unit" aria-label="Unit">
+                <option value="px">px</option>
+                <option value="in">in</option>
+                <option value="cm">cm</option>
+              </select>
+            </div>
+            <label for="export-dpi">Resolution</label>
+            <div class="row-controls">
+              <input id="export-dpi" inputmode="numeric" />
+              <span id="export-inches" class="subtle"></span>
+            </div>
+          </div>
         </div>
-        <div class="canvas"><img id="plot-preview" alt="Preview at the exported size" /></div>
-      </form>
+        <footer>
+          <button id="export-copy">Copy to clipboard</button>
+          <span id="export-status" role="status"></span>
+          <span class="space"></span>
+          <button id="export-cancel">Cancel</button>
+          <button id="export-save" class="primary">Save</button>
+        </footer>
+      </dialog>
     </div>
     <div id="packages" class="panel" role="tabpanel" aria-labelledby="tab-packages" hidden>
       <div class="toolbar">

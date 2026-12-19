@@ -16,7 +16,8 @@ import {
   tableSelection,
   PlotFormat,
   plotFormats,
-  checkPlotSize
+  checkPlotFile,
+  checkPlotResolution
 } from './workbench';
 
 type Execution = {session: string; revision: number; code?: string; source?: number; create?: string};
@@ -651,7 +652,15 @@ export function activate(context: vscode.ExtensionContext) {
     return target;
   }
   type BuildRequest = {session: string; revision: number; action: string};
-  type PlotExport = {session: string; plot: number; format: PlotFormat; width: number; height: number; path: string};
+  type PlotExport = {
+    session: string;
+    plot: number;
+    format: PlotFormat;
+    width: number;
+    height: number;
+    dpi?: number;
+    path: string;
+  };
   // Resolve the export inside the open project. The plot must still be the one the user sees.
   function checkPlotExport(input: PlotExport) {
     if (input.session !== toolSession() || busy() || ui.awaitingInput) throw new Error('Busy or stale R session.');
@@ -659,22 +668,13 @@ export function activate(context: vscode.ExtensionContext) {
     if (!ui.plotId || ui.plotId !== input.plot)
       throw new Error('Missing or changed plot. Refresh session status and confirm the intended target.');
     if (!(input.format in plotFormats)) throw new Error('Use png, jpeg, tiff, svg or pdf.');
-    const size = checkPlotSize({width: input.width, height: input.height, scale: 1});
+    const size = checkPlotResolution(input.width, input.height, input.dpi);
     const folder = vscode.workspace.workspaceFolders?.[0]?.uri;
     if (!folder || typeof input.path !== 'string' || !input.path.trim() || path.isAbsolute(input.path))
       throw new Error('Give a file path relative to the project folder.');
     const parts = input.path.split(/[\\/]+/).filter(Boolean);
-    // Portable names only: no drive or stream colon, no reserved Windows device names.
-    if (
-      parts.some(
-        part => /[<>:"|?*\u0000-\u001f]|[. ]$/.test(part) || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(part)
-      )
-    )
-      throw new Error('Use a portable file name without : < > " | ? * or reserved names such as CON.');
+    checkPlotFile(parts, input.format);
     const file = vscode.Uri.joinPath(folder, ...parts);
-    const extensions = {png: ['.png'], jpeg: ['.jpg', '.jpeg'], tiff: ['.tif', '.tiff'], svg: ['.svg'], pdf: ['.pdf']};
-    if (!extensions[input.format].includes(path.extname(file.fsPath).toLowerCase()))
-      throw new Error(`End the file name with ${extensions[input.format].join(' or ')}.`);
     // Resolve links in the deepest existing folder, so a link inside the project cannot lead outside it.
     let parent = path.dirname(file.fsPath);
     while (!existsSync(parent)) parent = path.dirname(parent);
@@ -913,7 +913,7 @@ export function activate(context: vscode.ExtensionContext) {
             title: `Save the selected plot as ${plotFormats[input.format]}?`,
             message: new vscode.MarkdownString().appendText(
               `${label} · Plot ${target.page} of ${target.total}\n` +
-                `${size.width} × ${size.height} px → ${relative}${exists ? '\nReplaces the existing file.' : ''}\n` +
+                `${size.width} × ${size.height} px · ${Math.round(size.scale * 96)} dpi → ${relative}${exists ? '\nReplaces the existing file.' : ''}\n` +
                 'R redraws the plot into this file. No image is shared with Copilot.'
             )
           }

@@ -350,7 +350,7 @@
         "toolReferenceName": "rPlotExport",
         "icon": "$(save)",
         "userDescription": "Save the selected plot as PNG, JPEG, TIFF, SVG or PDF at an exact size in the project, after your approval.",
-        "modelDescription": "For 'gem mit plot', 'export the plot as PDF', 'save that chart at 1200x800' or similar. Use session and plot from idle r4vs_session_status. R redraws the selected plot from memory into the file, the same operation as the Plots Export dialog. width and height are output pixels. Vector formats keep the same layout at 96 pixels per inch. path is relative to the project folder. Report the returned path and bytes. To check how it looks, use r4vs_inspect on the plot. Stop on a changed target.",
+        "modelDescription": "For 'gem mit plot', 'export the plot as PDF', 'save that chart at 1200x800' or similar. Use session and plot from idle r4vs_session_status. R redraws the selected plot from memory into the file, the same operation as the Plots Export dialog. width and height are output pixels. dpi (default 96) sets the resolution: raster files keep exactly width × height pixels with text and lines sized for that dpi, and vector files measure width/dpi × height/dpi inches. For 'til rapporten i 300 dpi' pass dpi 300 with the pixel size that gives the wanted inches. path is relative to the project folder. Report the returned path and bytes. To check how it looks, use r4vs_inspect on the plot. Stop on a changed target.",
         "when": "config.r4vs.agentTools && r4vs.active",
         "inputSchema": {
           "type": "object",
@@ -384,6 +384,12 @@
               "minimum": 1,
               "maximum": 100000,
               "description": "Output height in pixels."
+            },
+            "dpi": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1536,
+              "description": "Resolution in dots per inch. Default 96."
             },
             "path": {
               "type": "string",

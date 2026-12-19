@@ -144,6 +144,27 @@ export type Result = {
 export type PlotSize = {width: number; height: number; scale: number; colors?: [number, number]};
 export const plotFormats = {png: 'PNG', jpeg: 'JPEG', tiff: 'TIFF', svg: 'SVG', pdf: 'PDF'} as const;
 export type PlotFormat = keyof typeof plotFormats;
+const plotExtensions = {png: ['.png'], jpeg: ['.jpg', '.jpeg'], tiff: ['.tif', '.tiff'], svg: ['.svg'], pdf: ['.pdf']};
+// Portable names only: no drive or stream colon, no reserved Windows device names.
+export function checkPlotFile(parts: string[], format: PlotFormat) {
+  if (
+    !parts.length ||
+    parts.some(part => /[<>:"|?*\u0000-\u001f]|[. ]$/.test(part) || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(part))
+  )
+    throw new Error('Use a portable file name without : < > " | ? * or reserved names such as CON.');
+  if (!plotExtensions[format].includes(path.extname(parts.at(-1)!).toLowerCase()))
+    throw new Error(`End the file name with ${plotExtensions[format].join(' or ')}.`);
+}
+// R's agg devices take the resolution as a scale of 96 dpi.
+export function checkPlotResolution(width: number, height: number, dpi: unknown = 96) {
+  if (!Number.isInteger(dpi)) throw new Error('Give the resolution as whole dots per inch.');
+  return checkPlotSize({width, height, scale: (dpi as number) / 96});
+}
+const folderLabel = (folder: vscode.Uri) => {
+  const root = vscode.workspace.getWorkspaceFolder(folder);
+  if (!root) return folder.fsPath;
+  return [root.name, ...path.relative(root.uri.fsPath, folder.fsPath).split(path.sep).filter(Boolean)].join('/');
+};
 // A page without png has not been drawn yet. It is drawn when it is selected or shared.
 type Plot = {id: string; png?: Uint8Array; size?: PlotSize; command: Command; shared: boolean};
 // Each view shows the selected plot at its own size. Pane images stay with their plot for navigation.
@@ -729,8 +750,12 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       throw new Error('The exported file is missing or incomplete.');
     const name = path.basename(file.fsPath);
     const by = origin === 'agent' ? 'Copilot saved' : 'Saved';
-    this.broadcast({type: 'plotStatus', text: `${by} ${name} · ${size.width} × ${size.height} ${plotFormats[format]}`});
-    return {path: file.fsPath, bytes: written.size, format, width: size.width, height: size.height, origin};
+    const dpi = Math.round(size.scale * 96);
+    this.broadcast({
+      type: 'plotStatus',
+      text: `${by} ${name} · ${size.width} × ${size.height} ${plotFormats[format]} · ${dpi} dpi`
+    });
+    return {path: file.fsPath, bytes: written.size, format, width: size.width, height: size.height, dpi, origin};
   }
 
   currentPlot(id?: number) {
@@ -801,31 +826,47 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     ]);
   }
 
-  private async plotAction(
-    message: {action: string; id: number; format?: PlotFormat} & Partial<PlotSize>,
+  // Save Plot as Image. The webview names the file. The folder is the one the user chose with
+  // Browse, or the project. R writes the file on the workspace host.
+  private async savePlot(
+    message: {id: number; format: PlotFormat; width: number; height: number; dpi: number; name: unknown},
     doc: vscode.TextDocument
   ) {
     const current = this.currentPlot(message.id);
-    const {action, id} = message;
-    if (action === 'zoom') return this.openZoom();
-    if (action === 'export') {
-      const format = message.format!;
-      const size = checkPlotSize({width: message.width!, height: message.height!, scale: 1});
-      if (!(format in plotFormats)) throw new Error('Unsupported image format.');
-      const folder = vscode.workspace.getWorkspaceFolder(doc.uri)?.uri ?? vscode.Uri.joinPath(doc.uri, '..');
-      const file = await vscode.window.showSaveDialog({
-        defaultUri: vscode.Uri.joinPath(folder, 'Rplot.' + (format === 'jpeg' ? 'jpg' : format)),
-        filters: {[plotFormats[format] + ' image']: format === 'jpeg' ? ['jpg', 'jpeg'] : [format]},
-        saveLabel: 'Save Plot'
-      });
-      if (!file) return;
-      // R writes on the workspace host. A file chosen on another file system would land elsewhere.
-      if (file.scheme !== folder.scheme) throw new Error('Choose a file in the workspace file system.');
-      if (this.selectionRevision !== id || this.plots[this.plotIndex] !== current)
-        throw new Error('Plot changed. Nothing was exported.');
-      await this.exportPlot(current, format, size, file, 'user', command => this.run(command, doc, this.state.session));
-      return;
+    const {format, name} = message;
+    if (!(format in plotFormats)) throw new Error('Unsupported image format.');
+    const size = checkPlotResolution(message.width, message.height, message.dpi);
+    if (typeof name !== 'string') throw new Error('Enter a file name.');
+    checkPlotFile([name], format);
+    const folder = this.plotFolder(doc);
+    const file = vscode.Uri.joinPath(folder, name);
+    const exists = await vscode.workspace.fs.stat(file).then(
+      () => true,
+      () => false
+    );
+    if (exists) {
+      const answer = await vscode.window.showWarningMessage(
+        `Replace ${name}?`,
+        {modal: true, detail: `${name} already exists in ${folderLabel(folder)}.`},
+        'Replace'
+      );
+      if (answer !== 'Replace') return {cancelled: true};
     }
+    if (this.selectionRevision !== message.id || this.plots[this.plotIndex] !== current)
+      throw new Error('Plot changed. Nothing was exported.');
+    await this.exportPlot(current, format, size, file, 'user', command => this.run(command, doc, this.state.session));
+    return {};
+  }
+
+  private chosenFolder?: vscode.Uri;
+  private plotFolder(doc: vscode.TextDocument) {
+    return this.chosenFolder ?? vscode.workspace.getWorkspaceFolder(doc.uri)?.uri ?? vscode.Uri.joinPath(doc.uri, '..');
+  }
+
+  private async plotAction(message: {action: string; id: number}, doc: vscode.TextDocument) {
+    const current = this.currentPlot(message.id);
+    const {action} = message;
+    if (action === 'zoom') return this.openZoom();
     if (action === 'clear') {
       this.plots.splice(this.plotIndex, 1);
       this.selectPlot(this.plotIndex);
@@ -1250,7 +1291,53 @@ export class Workbench implements vscode.CustomTextEditorProvider {
           }
           case 'plot':
             if (!this.belongs(doc) || message.session !== this.state.session) return;
-            await this.plotAction(message, doc);
+            if (message.action !== 'export') {
+              await this.plotAction(message, doc);
+              break;
+            }
+            // The dialog stays open with its settings until R answers.
+            try {
+              send({type: 'exported', ...(await this.savePlot(message, doc))});
+            } catch (error) {
+              send({type: 'exported', error: error instanceof Error ? error.message : String(error)});
+            }
+            break;
+          case 'exportFolder': {
+            if (!this.belongs(doc)) return;
+            const home = this.plotFolder(doc);
+            if (message.browse) {
+              const [picked] =
+                (await vscode.window.showOpenDialog({
+                  canSelectFolders: true,
+                  canSelectFiles: false,
+                  defaultUri: home,
+                  openLabel: 'Select Folder',
+                  title: 'Save plots in'
+                })) ?? [];
+              // R writes on the workspace host. A folder on another file system would be elsewhere.
+              if (picked && picked.scheme !== home.scheme)
+                return send({type: 'exported', error: 'Choose a folder in the workspace file system.'});
+              if (picked) this.chosenFolder = picked;
+            }
+            send({type: 'exportFolder', label: folderLabel(this.plotFolder(doc))});
+            break;
+          }
+          // The page holds a clipboard write open for this image, so every path answers.
+          case 'copyPlot':
+            try {
+              if (!this.belongs(doc) || message.session !== this.state.session) throw new Error('The session changed.');
+              const plot = this.currentPlot(message.id);
+              const size = checkPlotSize({width: message.width, height: message.height, scale: message.scale});
+              const {image, error} = await this.run(
+                {render: {plot: plot.id, ...size, pane: false}},
+                doc,
+                message.session
+              );
+              if (error || !image) throw new Error(error ?? 'R returned no plot image.');
+              send({type: 'clipboard', png: image});
+            } catch (error) {
+              send({type: 'clipboard', error: error instanceof Error ? error.message : String(error)});
+            }
             break;
           case 'plotSize':
             if (!this.belongs(doc) || !['pane', 'preview'].includes(message.view)) return;

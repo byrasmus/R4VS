@@ -2,6 +2,18 @@ import init, {receive, grid_resized, source_resized, mount, mount_zoom, plot_res
 
 const host = acquireVsCodeApi();
 window.r4vsSend = message => host.postMessage(message);
+// The browser allows a clipboard write only during the click, so it starts now with an image
+// the host delivers later. Rust shows the outcome.
+let copying;
+window.r4vsCopy = message => {
+  copying?.reject(new Error('Replaced by a newer copy.'));
+  const png = new Promise((resolve, reject) => (copying = {resolve, reject}));
+  navigator.clipboard.write([new ClipboardItem({'image/png': png})]).then(
+    () => receive({type: 'copied'}),
+    error => receive({type: 'copied', error: error.message})
+  );
+  host.postMessage(message);
+};
 let session, terminal, opening;
 // One object URL per plot view. The pane, Zoom and the export preview show different sizes.
 const plotUrls = new Map();
@@ -80,6 +92,12 @@ window.r4vsTerminal = async () => {
 };
 
 function onMessage({data}) {
+  if (data.type === 'clipboard') {
+    if (data.png) copying?.resolve(new Blob([data.png], {type: 'image/png'}));
+    else copying?.reject(new Error(data.error ?? 'R returned no image.'));
+    copying = undefined;
+    return;
+  }
   if (data.type === 'terminal') {
     if (!terminal || terminal.id !== data.id) return;
     if (data.warning) return info(data.warning);

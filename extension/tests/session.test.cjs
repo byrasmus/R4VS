@@ -359,6 +359,16 @@ test.suite('R sessions', {concurrency}, () => {
     r.send({export: {plot: 'p1', format: 'svg', width: 1200, height: 800, scale: 1, path: path.join(dir, 'p.svg')}});
     assert.ifError((await r.read()).result.error);
     assert.match(await fs.readFile(path.join(dir, 'p.svg'), 'utf8'), /width="900" height="600"/);
+    // A resolution keeps raster pixels exact and makes vector pages width/dpi inches (72 pt each).
+    const dpi = 150;
+    r.send({export: {plot: 'p1', format: 'png', width: 1200, height: 800, scale: dpi / 96, path: file}});
+    assert.ifError((await r.read()).result.error);
+    assert.deepEqual(size(await fs.readFile(file)), [1200, 800]);
+    r.send({
+      export: {plot: 'p1', format: 'svg', width: 1200, height: 800, scale: dpi / 96, path: path.join(dir, 'p.svg')}
+    });
+    assert.ifError((await r.read()).result.error);
+    assert.match(await fs.readFile(path.join(dir, 'p.svg'), 'utf8'), /width="576" height="384"/);
     r.send({forget: {plot: 'p1'}});
     assert.ifError((await r.read()).result.error);
     r.send({render: {plot: 'p1', width: 10, height: 10, scale: 1}});

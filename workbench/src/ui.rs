@@ -18,6 +18,10 @@ extern "C" {
     fn send_event(value: JsValue);
     #[wasm_bindgen(js_namespace=window,js_name=r4vsTerminal)]
     fn open_terminal();
+    // Clipboard writes need the click's user activation, so the page starts one before asking
+    // the host for the image.
+    #[wasm_bindgen(js_namespace=window,js_name=r4vsCopy)]
+    fn copy_event(value: JsValue);
 }
 
 #[derive(Serialize)]
@@ -79,6 +83,20 @@ enum Action<'a> {
         format: &'a str,
         width: u32,
         height: u32,
+        dpi: u32,
+        name: &'a str,
+    },
+    #[serde(rename = "copyPlot")]
+    CopyPlot {
+        id: usize,
+        session: &'a str,
+        width: u32,
+        height: u32,
+        scale: f64,
+    },
+    #[serde(rename = "exportFolder")]
+    ExportFolder {
+        browse: bool,
     },
     #[serde(rename = "plotSize")]
     PlotSize {
@@ -424,6 +442,18 @@ enum Message {
     PlotStatus {
         text: String,
     },
+    #[serde(rename = "exportFolder")]
+    ExportFolder {
+        label: String,
+    },
+    Exported {
+        error: Option<String>,
+        #[serde(default)]
+        cancelled: bool,
+    },
+    Copied {
+        error: Option<String>,
+    },
     Packages {
         session: String,
         packages: Option<Vec<Package>>,
@@ -514,8 +544,6 @@ struct Ui {
     objects: Vec<Binding>,
     expanded: Option<(String, String)>,
     plot_id: Option<usize>,
-    // Width ÷ height kept by the export dialog.
-    aspect: Option<f64>,
     sharing: bool,
     shared: bool,
     packages: Vec<Package>,
@@ -683,6 +711,7 @@ fn set_input(value: &str) {
 
 mod assistance;
 mod build;
+mod export;
 mod report;
 mod viewer;
 use viewer::{column_tools, mode, step, viewer_events};
@@ -1577,7 +1606,7 @@ impl Ui {
         disabled("prev", page <= 1);
         disabled("next", page >= total);
         // R keeps every page of a run. An earlier page gets its image when it is shown.
-        for button in ["zoom", "export", "clear-plot"] {
+        for button in ["zoom", "export", "copy-plot", "clear-plot"] {
             disabled(button, total == 0);
         }
         el("plot-status").set_inner_text(if png.is_none() && total != 0 {
@@ -1589,76 +1618,13 @@ impl Ui {
             Some(png) => img.set_attribute("src", &png).unwrap(),
             None => img.remove_attribute("src").unwrap(),
         }
+        export::follow(page, total);
         if total == 0 {
             el("page").set_inner_text("");
-            close_export();
         } else {
             el("page").set_inner_text(&format!("{page} / {total}"));
         }
     }
-}
-
-fn export_size() -> Option<(u32, u32)> {
-    let value = |id| {
-        field(id)
-            .value()
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|&n| n > 0)
-    };
-    Some((value("plot-width")?, value("plot-height")?))
-}
-
-// R renders the preview at exactly the exported size. The browser only scales it down.
-// The preview keeps the export's layout in inches but draws only as many pixels
-// as its box shows, so typing a large size never makes R allocate that raster.
-fn preview_export() {
-    let Some((width, height)) = export_size() else {
-        return;
-    };
-    let ratio = web_sys::window().unwrap().device_pixel_ratio();
-    let preview = el("plot-preview");
-    let fit = (f64::from(preview.client_width()) * ratio / f64::from(width))
-        .min(f64::from(preview.client_height()) * ratio / f64::from(height));
-    if fit > 0.0 {
-        send(Action::PlotSize {
-            view: "preview",
-            width: (f64::from(width) * fit).round().max(1.0) as u32,
-            height: (f64::from(height) * fit).round().max(1.0) as u32,
-            scale: fit,
-            closed: false,
-            colors: None,
-        });
-    }
-}
-
-fn open_export() {
-    let canvas = el("plot-canvas");
-    field("plot-width").set_value(&canvas.client_width().max(1).to_string());
-    field("plot-height").set_value(&canvas.client_height().max(1).to_string());
-    el("plot-preview").remove_attribute("src").unwrap();
-    canvas.set_hidden(true);
-    el("plot-export").set_hidden(false);
-    UI.with_borrow_mut(|ui| ui.aspect = export_size().map(|(w, h)| f64::from(w) / f64::from(h)));
-    preview_export();
-    focus("plot-format");
-}
-
-fn close_export() {
-    if el("plot-export").hidden() {
-        return;
-    }
-    el("plot-export").set_hidden(true);
-    el("plot-canvas").set_hidden(false);
-    send(Action::PlotSize {
-        view: "preview",
-        width: 0,
-        height: 0,
-        scale: 1.0,
-        closed: true,
-        colors: None,
-    });
 }
 
 fn close_clear(restore: bool) {
@@ -1669,24 +1635,6 @@ fn close_clear(restore: bool) {
     if restore {
         focus("clear-env");
     }
-}
-
-fn keep_aspect(changed: &str) {
-    let ratio = UI.with_borrow(|ui| ui.aspect);
-    if let (true, Some(ratio), Ok(value)) = (
-        field("plot-aspect").checked(),
-        ratio,
-        field(changed).value().trim().parse::<u32>(),
-    ) && value > 0
-    {
-        let (other, size) = if changed == "plot-width" {
-            ("plot-height", f64::from(value) / ratio)
-        } else {
-            ("plot-width", f64::from(value) * ratio)
-        };
-        field(other).set_value(&size.round().max(1.0).to_string());
-    }
-    preview_export();
 }
 
 /// Reports the device-pixel size of the pane or Zoom window so R redraws the plot to fit.
@@ -2211,6 +2159,12 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             }
         }
         Message::PlotStatus { text } => el("plot-status").set_inner_text(&text),
+        Message::ExportFolder { label } => {
+            field("export-folder").set_value(&label);
+            el("export-folder").set_title(&label);
+        }
+        Message::Exported { error, cancelled } => export::saved(error, cancelled),
+        Message::Copied { error } => export::copied(error),
         Message::Detail {
             name,
             detail,
@@ -2404,7 +2358,8 @@ fn dispatch(operation: Operation, id: &str) {
 }
 
 fn keyboard(event: KeyboardEvent) {
-    if event.is_composing() {
+    // The export dialog is modal. Its keys, Escape included, belong to the dialog.
+    if event.is_composing() || export::is_open() {
         return;
     }
     let target = event.target().unwrap().unchecked_into::<HtmlElement>();
@@ -2459,10 +2414,6 @@ fn keyboard(event: KeyboardEvent) {
             focus("expand-data");
         }
         (_, "Escape") if !el("clear-confirm").hidden() => close_clear(true),
-        (_, "Escape") if !el("plot-export").hidden() => {
-            close_export();
-            focus("export");
-        }
         ("filter", "Escape") => {
             field("filter").set_value("");
             UI.with_borrow(Ui::environment);
@@ -2754,39 +2705,6 @@ pub fn mount() {
         });
         close_clear(true);
     });
-    click("export", open_export);
-    click("plot-cancel", || {
-        close_export();
-        focus("export");
-    });
-    for id in ["plot-width", "plot-height"] {
-        listen(&el(id), "input", move |_: web_sys::Event| keep_aspect(id));
-    }
-    listen(&el("plot-aspect"), "change", |_: web_sys::Event| {
-        UI.with_borrow_mut(|ui| {
-            ui.aspect = export_size().map(|(w, h)| f64::from(w) / f64::from(h))
-        });
-    });
-    listen(&el("plot-export"), "submit", |event: web_sys::Event| {
-        event.prevent_default();
-        let Some((width, height)) = export_size() else {
-            el("plot-status")
-                .set_inner_text("Enter a whole number of pixels for width and height.");
-            return;
-        };
-        UI.with_borrow(|ui| {
-            if let Some(id) = ui.plot_id {
-                send(Action::ExportPlot {
-                    action: "export",
-                    id,
-                    session: &ui.session,
-                    format: &select_box("plot-format").value(),
-                    width,
-                    height,
-                });
-            }
-        });
-    });
     listen(&el("objects"), "click", |e: MouseEvent| {
         if let Some(index) = row_index(&e, "data-index") {
             UI.with_borrow_mut(|ui| ui.view(index));
@@ -2921,6 +2839,7 @@ pub fn mount() {
     assistance::mount();
     report::mount();
     build::mount();
+    export::mount();
     listen(&el("input"), "input", |_: web_sys::Event| {
         let session = el("session");
         session.set_scroll_top(session.scroll_height());

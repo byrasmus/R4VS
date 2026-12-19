@@ -63,6 +63,8 @@ test.beforeEach(async ({page}) => {
             'respond',
             'detail',
             'clearEnvironment',
+            'exportFolder',
+            'copyPlot',
             'table',
             'stopshiny',
             'shortcuts',
@@ -257,27 +259,25 @@ test('An undrawn page of a run keeps its position and actions until R draws it',
   await expect(page.locator('#empty')).toBeVisible();
 });
 
-test('Plots reports its device-pixel size and exports at an exact size like RStudio', async ({page}) => {
+test('Plots reports its device-pixel size and exports at an exact size like RStudio', async ({page, context}) => {
   const notify = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
   const size = view => () => page.evaluate(view => window.plotSize?.[view], view);
-  // The preview keeps the export's layout in inches but draws no more pixels than its box shows.
-  const previewOf = (width, height) =>
+  // The preview keeps the file's layout in inches (scale = shown fraction × dpi / 96) but draws
+  // no more pixels than its box shows.
+  const previewOf = (width, height, dpi) =>
     expect
       .poll(async () => {
         const s = await size('preview')();
-        const box = await page
-          .locator('#plot-preview')
-          .evaluate(node => [node.clientWidth * devicePixelRatio, node.clientHeight * devicePixelRatio]);
+        const fit = s.width / width;
         return (
           !s.closed &&
-          Math.abs(s.width / s.scale - width) <= 1 / s.scale &&
-          Math.abs(s.height / s.scale - height) <= 1 / s.scale &&
-          s.width <= Math.ceil(box[0]) &&
-          s.height <= Math.ceil(box[1])
+          Math.abs(s.height / height - fit) < 2 / height &&
+          Math.abs(s.scale - (fit * dpi) / 96) < 0.01 &&
+          fit <= 1
         );
       })
       .toBe(true);
-  await notify({type: 'plot', id: 7, page: 1, total: 1, shared: false, png: new Uint8Array([0])});
+  await notify({type: 'plot', id: 7, page: 1, total: 2, shared: false, png: new Uint8Array([0])});
   const canvas = await page
     .locator('#plot-canvas')
     .evaluate(node => ({width: node.clientWidth, height: node.clientHeight}));
@@ -290,10 +290,18 @@ test('Plots reports its device-pixel size and exports at an exact size like RStu
     height: Math.round(canvas.height * ratio)
   });
   await page.getByRole('button', {name: 'Save plot as image'}).click();
-  const dialog = page.getByRole('form', {name: 'Save plot as image'});
+  const dialog = page.getByRole('dialog', {name: 'Save Plot as Image'});
   await expect(dialog).toBeVisible();
-  await expect(page.locator('#plot-format')).toBeFocused();
-  await previewOf(canvas.width, canvas.height);
+  await expect(dialog).toContainText('Plot 1 of 2');
+  await expect(page.locator('#export-file')).toBeFocused();
+  await expect(page.locator('#export-file')).toHaveValue('Rplot.png');
+  expect(await page.evaluate(() => window.exportFolder)).toEqual({type: 'exportFolder', browse: false});
+  await notify({type: 'exportFolder', label: 'motor-trends/figures'});
+  await expect(page.locator('#export-folder')).toHaveValue('motor-trends/figures');
+  // It opens at the pane's size, as RStudio does.
+  await expect(page.locator('#export-width')).toHaveValue(String(canvas.width));
+  await previewOf(canvas.width, canvas.height, 96);
+  await expect(page.getByRole('button', {name: 'Pane'})).toHaveAttribute('aria-pressed', 'true');
   await notify({type: 'plot', view: 'preview', id: 7, png: new Uint8Array([1]), stale: false});
   await expect(page.locator('#plot-preview')).toHaveAttribute('src', /^blob:/);
   const shown = await page.locator('#plot-preview').getAttribute('src');
@@ -301,37 +309,96 @@ test('Plots reports its device-pixel size and exports at an exact size like RStu
   await expect(page.locator('#plot-preview')).toHaveClass(/stale/);
   await expect(page.locator('#plot-preview')).toHaveAttribute('src', shown, {message: 'keep reuses the shown image'});
   await expect(page.locator('#image')).toHaveAttribute('src', /^blob:/, {message: 'the pane keeps its own image'});
-  await page.locator('#plot-width').fill('1200');
-  // Numbers are typed, never spun by the wheel (design.md).
-  await page.locator('#plot-width').hover();
-  await page.mouse.wheel(0, -300);
-  await expect(page.locator('#plot-width')).toHaveValue('1200');
-  const height = Math.round((1200 * canvas.height) / canvas.width);
-  await expect(page.locator('#plot-height')).toHaveValue(String(height));
-  await page.locator('#plot-aspect').uncheck();
-  await page.locator('#plot-height').fill('800');
-  await expect(page.locator('#plot-width')).toHaveValue('1200');
-  await previewOf(1200, 800);
-  await page.locator('#plot-width').fill('40000');
-  await previewOf(40000, 800);
-  await page.locator('#plot-width').fill('1200');
-  await page.locator('#plot-format').selectOption('svg');
-  await page.getByRole('button', {name: 'Save…'}).click();
+  // The lock keeps the proportions. Unlocked, each side is typed on its own.
+  await page.locator('#export-width').fill('1200');
+  const linked = Math.round((1200 * canvas.height) / canvas.width);
+  await expect(page.locator('#export-height')).toHaveValue(String(linked));
+  await page.getByRole('button', {name: 'Keep aspect ratio'}).click();
+  await page.locator('#export-height').fill('800');
+  await expect(page.locator('#export-width')).toHaveValue('1200');
+  await expect(page.locator('#export-size')).toHaveText('1200 × 800 px');
+  await previewOf(1200, 800, 96);
+  // A huge size only changes the layout R draws. The preview raster stays the size of its box.
+  await page.locator('#export-width').fill('40000');
+  await previewOf(40000, 800, 96);
+  await page.getByRole('button', {name: 'Slide 3:2'}).click();
+  await expect(page.getByRole('button', {name: 'Slide 3:2'})).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('#export-dpi')).toHaveValue('150');
+  await expect(page.locator('#export-inches')).toHaveText('dpi · 8 × 5.33 in');
+  await previewOf(1200, 800, 150);
+  // In inches the typed size is physical: a Danish decimal comma, then a new dpi keeps the inches.
+  await page.getByRole('button', {name: 'Keep aspect ratio'}).click();
+  await expect(page.getByRole('button', {name: 'Keep aspect ratio'})).toHaveAttribute('aria-pressed', 'true');
+  await page.locator('#export-unit').selectOption('in');
+  await expect(page.locator('#export-width')).toHaveValue('8');
+  await page.locator('#export-width').fill('6,5');
+  await expect(page.locator('#export-size')).toHaveText('975 × 650 px');
+  await page.locator('#export-dpi').fill('300');
+  await expect(page.locator('#export-size')).toHaveText('1950 × 1300 px');
+  await expect(page.locator('#export-width')).toHaveValue('6.5');
+  await page.locator('#export-width').fill('0');
+  await expect(page.locator('#export-width')).toHaveAttribute('aria-invalid', 'true');
+  await expect(page.locator('#export-status')).toHaveText('Enter a positive size.');
+  await page.getByRole('button', {name: 'Report 6×4 in'}).click();
+  await expect(page.locator('#export-width')).not.toHaveAttribute('aria-invalid', 'true');
+  await expect(page.locator('#export-width')).toHaveValue('6');
+  // 100 % draws every pixel of the file.
+  await page.getByRole('button', {name: '100 %'}).click();
+  await expect.poll(size('preview')).toMatchObject({width: 1800, height: 1200, scale: 300 / 96});
+  await page.getByRole('button', {name: /^Fit/}).click();
+  await page.getByRole('radio', {name: 'SVG'}).check();
+  await expect(page.locator('#export-file')).toHaveValue('Rplot.svg');
+  await page.getByRole('button', {name: 'Save', exact: true}).click();
   expect(await page.evaluate(() => window.plot)).toEqual({
     type: 'plot',
     action: 'export',
     id: 7,
     session: 'fixture',
     format: 'svg',
-    width: 1200,
-    height: 800
+    width: 1800,
+    height: 1200,
+    dpi: 300,
+    name: 'Rplot.svg'
   });
-  await notify({type: 'plotStatus', text: 'Saved Rplot.svg · 1200 × 800 SVG'});
-  await expect(page.getByRole('status').filter({hasText: 'Saved Rplot.svg'})).toBeVisible();
+  await expect(page.locator('#export-status')).toHaveText('Saving…');
+  await expect(page.getByRole('button', {name: 'Save', exact: true})).toHaveAttribute('aria-disabled', 'true');
+  await expect(page.getByRole('button', {name: 'Save', exact: true})).toBeFocused();
+  // A refusal keeps the dialog and its settings.
+  await notify({type: 'exported', error: 'Plot changed. Nothing was exported.'});
+  await expect(page.locator('#export-status')).toHaveText('Plot changed. Nothing was exported.');
+  await expect(dialog).toBeVisible();
+  await expect(page.getByRole('button', {name: 'Save', exact: true})).toHaveAttribute('aria-disabled', 'false');
+  // Copy holds the clipboard write open until the host sends R's image.
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.getByRole('button', {name: 'Copy to clipboard'}).click();
+  expect(await page.evaluate(() => window.copyPlot)).toEqual({
+    type: 'copyPlot',
+    id: 7,
+    session: 'fixture',
+    width: 1800,
+    height: 1200,
+    scale: 300 / 96
+  });
+  const png = await page.evaluate(async () => {
+    const canvas = Object.assign(document.createElement('canvas'), {width: 2, height: 2});
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    return [...new Uint8Array(await blob.arrayBuffer())];
+  });
+  await notify({type: 'clipboard', png: new Uint8Array(png)});
+  await expect(page.locator('#export-status')).toHaveText('Copied to the clipboard');
+  await expect(page.getByRole('button', {name: 'Copy to clipboard'})).toBeFocused();
+  await notify({type: 'exported'});
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole('button', {name: 'Save plot as image'})).toBeFocused();
+  await expect.poll(size('preview')).toMatchObject({view: 'preview', closed: true});
+  // The next opening keeps the settings. Escape closes it, and so does losing the last plot.
+  await page.getByRole('button', {name: 'Save plot as image'}).click();
+  await expect(page.locator('#export-width')).toHaveValue('6');
   await page.keyboard.press('Escape');
   await expect(dialog).toBeHidden();
-  await expect(page.locator('#plot-canvas')).toBeVisible();
-  expect(await size('preview')()).toMatchObject({view: 'preview', closed: true});
+  await page.getByRole('button', {name: 'Save plot as image'}).click();
+  await notify({type: 'plot', page: 0, total: 0, shared: false});
+  await expect(dialog).toBeHidden();
 });
 
 test('Mapped Help navigation and a custom focus switch keep the Console draft', async ({page}) => {

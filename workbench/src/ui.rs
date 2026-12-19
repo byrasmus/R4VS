@@ -1431,10 +1431,11 @@ impl Ui {
             };
             counts[index] += 1;
             let name = escape(&item.name);
+            // A list reads `List of 3` like RStudio. Its names still match a search.
             let preview = item
                 .sample
                 .as_ref()
-                .or(item.preview.as_ref())
+                .or(item.preview.as_ref().filter(|_| item.kind != "list"))
                 .map(|v| escape(v))
                 .unwrap_or_default();
             // Like RStudio, only recursive objects expand; an atomic vector shows its values inline.

@@ -574,10 +574,12 @@ test('Environment follows the selected paused frame and restores the global inve
   const picker = page.locator('#debug-frame');
   const global = [
     {name: 'x', kind: 'double', length: 1, sample: '99'},
-    {name: 'cfg', kind: 'list', length: 2}
+    {name: 'cfg', kind: 'list', length: 2, preview: 'alpha, beta'}
   ];
   await post({type: 'snapshot', count: 2, objects: global});
   await expect(objects).toContainText('99');
+  await expect(objects).toContainText('cfgList of 2');
+  await expect(objects).not.toContainText('alpha');
   await pause(1, 1, '41');
   await expect(page.locator('#warning')).toContainText('different environment');
   await expect(objects).toContainText('41');

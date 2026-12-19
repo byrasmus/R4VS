@@ -551,6 +551,15 @@ exports.run = async () => {
       draw.resolve({count: 0, image: Buffer.from('p6'), render: {width: 7, height: 5}});
       await assert.rejects(revoked, /Sharing revoked/);
       assert.equal(pages.plotTarget().page, pages.plotTarget().total, 'a revoked share keeps the selection');
+      // A plot keeps the theme R drew it with, so a pane in another theme draws it again.
+      assert.deepEqual(pages.plots.at(-1).size, {width: 7, height: 5, scale: 1});
+      const colors = [0x1e1e1e, 0xcccccc];
+      pages.update({count: 0, plot: 't1', render: {width: 7, height: 5, scale: 1, colors}}, Buffer.from('t1'), command);
+      assert.deepEqual(pages.plots.at(-1).size, {width: 7, height: 5, scale: 1, colors});
+      // Copilot is told that the image it receives is in the editor theme.
+      const themed = await pages.inspectPlot(undefined, false, allowed);
+      assert.match(JSON.parse(themed.content[0].value).note, /editor theme.*Saved files keep the plot's colours/);
+      assert.equal(JSON.parse(drawn.content[0].value).note, undefined);
     } finally {
       pagePanel.dispose();
       // Closing the side panel can leave focus outside the workbench, which status requires.

@@ -183,6 +183,18 @@ R reports `getwd()` with every reply to code and its home folder once at start. 
 4. A new session clears the folder until R reports its own. A busy or paused R, a closed or replaced panel and an unsaved script refuse the change. Nothing is changed by guess.
 5. Open: show the user setting the folder from the bar, observed by Copilot in status, and Copilot running `setwd()` after approval, observed in the bar. The host test covers status, the unshared Console and every refusal. No signed-in Copilot trial has run.
 
+## Restart R and the R version
+
+The Console bar has RStudio's Restart R (Ctrl+Shift+F10) and a dropdown with the running R version and the session's status dot. The dropdown lists the installations the runtime finds on the workspace host with `--find-r`: the default R first (PATH, then the Windows registry), then the others newest first, from the Windows registry, `/Library/Frameworks/R.framework/Versions` on macOS and `/opt/R` on Linux. Choosing another version or Restart R opens one confirmation that names the session, the number of objects R counts and that packages, running code, a Shiny app and a build stop. On confirmation the host ends the session like Stop, keeps the Console lines, History and draft, writes the chosen path to `r4vs.rPath` and starts a new session in the same project. Nothing restores the old objects or reruns code.
+
+### Copilot design
+
+1. *"Genstart R"*, *"skift til R 4.6"*, *"start forfra med et rent miljø"*. Copilot resolves "R" to the selected session and the version to one entry in `rVersions` from status.
+2. `r4vs_session_status` returns `rVersions` with each version, path, default and current. The paths of installed R are all it reveals. Restarting is a separate native confirmation that names the session, object count and version.
+3. The bar and `r4vs_restart_session` use the same restart: `restartTarget` checks the session, count and listed path, then the extension's `restart`. The user sees "Restarting R session…", the new version on the dropdown and an empty Environment. Copilot verifies a new session id, the current version in `rVersions` and an empty Environment through status, not the tool's return.
+4. A changed session, a changed object count and a path that is no longer listed refuse the restart. A restart while R runs stops that code, as in RStudio, and is named in the confirmation. Nothing restarts by guess.
+5. Open: show the user restarting from the bar, observed by Copilot as a new session in status, and Copilot switching version after approval, observed in the bar. `r4vs.rPath` is a machine setting, so the choice applies to every project on that host. No signed-in Copilot trial has run.
+
 ## Current session protocol
 
 [main.rs](../runtime/src/main.rs) owns launch, process lifetime and the private session directory. [session.rs](../runtime/src/session.rs) owns the protocol, queue, prompt and the only writer to R. [session.R](../runtime/src/session.R) runs the parser and evaluation in that process. The [VS Code bridge](../extension/src/extension.ts) binds panels and native approvals to the same execution entry. The embedded Terminal has its own Rust PTY process and never receives R requests.

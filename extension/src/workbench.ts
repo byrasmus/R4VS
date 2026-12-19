@@ -4,7 +4,7 @@ import {EmbeddedTerminal} from './terminal';
 import {type Build, buildActions} from './build';
 import {DocumentPreview} from './preview';
 import {randomBytes} from 'node:crypto';
-import {spawn, type ChildProcess} from 'node:child_process';
+import {execFile, spawn, type ChildProcess} from 'node:child_process';
 import * as path from 'node:path';
 
 type Binding = {
@@ -210,9 +210,24 @@ const fileSize = (bytes: number) =>
     : bytes < 1048576
       ? `${(bytes / 1024).toFixed(1)} KB`
       : `${(bytes / 1048576).toFixed(1)} MB`;
+const runtime = (root: vscode.Uri) =>
+  vscode.Uri.joinPath(root, 'out', process.platform === 'win32' ? 'r4vs-runtime.exe' : 'r4vs-runtime');
+// The R installations on the workspace host, the one R starts without r4vs.rPath first.
+export type RInstall = {version: string; path: string; default: boolean; current: boolean};
+const findR = (root: vscode.Uri) =>
+  new Promise<Omit<RInstall, 'current'>[]>((resolve, reject) =>
+    execFile(runtime(root).fsPath, ['--find-r'], {windowsHide: true}, (error, stdout, stderr) => {
+      if (error) return reject(new Error(stderr.trim() || error.message));
+      try {
+        resolve(JSON.parse(stdout));
+      } catch {
+        reject(new Error('R4VS could not read the list of R installations.'));
+      }
+    })
+  );
 // The runtime's drawing: a JSON header line with the CSS size, then the PNG.
 function drawFile(root: vscode.Uri, file: string, scale: number, started: (child: ChildProcess) => void) {
-  const binary = vscode.Uri.joinPath(root, 'out', process.platform === 'win32' ? 'r4vs-runtime.exe' : 'r4vs-runtime');
+  const binary = runtime(root);
   return new Promise<{width: number; height: number; image: Uint8Array}>((resolve, reject) => {
     const child = spawn(binary.fsPath, ['--file', file, String(scale)], {
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -695,6 +710,44 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     if (surface === 'console')
       return `Share ${this.entries.length} recent Console entries including commands, output and errors.`;
     return `Share the count, expanded name and ${this.objects.length} object descriptions, including field names and function arguments. Sample values stay local.`;
+  }
+
+  // The executable the running session started, empty for the default R.
+  rPath = '';
+  private installs?: RInstall[];
+
+  /** Lists R on the workspace host, so the bar and Copilot offer the same installations. */
+  async findR() {
+    this.installs = (await findR(this.root)).map(install => ({
+      ...install,
+      current: this.rPath ? install.path === this.rPath : install.default
+    }));
+    return this.installs;
+  }
+
+  /** What a confirmed restart may do, or a refusal when the session or Environment the user saw changed. */
+  restartTarget(
+    message: {session?: unknown; count?: unknown; path?: unknown},
+    panel?: vscode.WebviewPanel,
+    doc?: vscode.TextDocument
+  ) {
+    if (!this.state.session || message.session !== this.state.session || (panel && doc && !this.connected(panel, doc)))
+      throw new Error('The R session changed. R was not restarted.');
+    if (message.count !== undefined && message.count !== this.count)
+      throw new Error('The Environment changed. R was not restarted. Check the count and confirm again.');
+    if (message.path === undefined) return {};
+    const install = this.installs?.find(install => install.path === message.path);
+    if (!install) throw new Error('That R installation is no longer listed. R was not restarted.');
+    return {rPath: install.path, version: install.version};
+  }
+
+  get objectCount() {
+    return this.count;
+  }
+
+  /** The listed installations, found once per session unless the bar's menu looked again. */
+  async rInstalls() {
+    return this.installs ?? this.findR();
   }
 
   /** The rm() call the user confirmed, or a refusal when the Environment they saw is no longer current. */
@@ -1287,7 +1340,8 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   constructor(
     private readonly root: vscode.Uri,
     private readonly belongs: (doc: vscode.TextDocument) => boolean,
-    private readonly start: (doc: vscode.TextDocument) => Promise<void>,
+    // With a restart the session ends first, and rPath, when given, selects another R.
+    private readonly start: (doc: vscode.TextDocument, restart?: {rPath?: string}) => Promise<void>,
     private readonly run: (
       command: string | Query | ConsoleInput,
       doc: vscode.TextDocument,
@@ -1742,6 +1796,16 @@ export class Workbench implements vscode.CustomTextEditorProvider {
           case 'clearEnvironment':
             await this.run(this.clearCode(message, panel, doc), doc, message.session, panel);
             break;
+          case 'versions':
+            try {
+              send({type: 'versions', versions: await this.findR()});
+            } catch (error) {
+              send({type: 'versions', error: error instanceof Error ? error.message : String(error)});
+            }
+            break;
+          case 'restart':
+            await this.start(doc, this.restartTarget(message, panel, doc));
+            break;
           case 'reference': {
             const {package: name, topic, session, snapshot} = message;
             if (viewer || session !== this.state.session || snapshot !== this.snapshot) return;
@@ -1865,7 +1929,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
         }
       } catch (error) {
         if (message?.type === 'execute' && !this.panels.has(panel)) return;
-        if (['clearEnvironment', 'setDirectory'].includes(message?.type) && this.panels.has(panel))
+        if (['clearEnvironment', 'setDirectory', 'restart'].includes(message?.type) && this.panels.has(panel))
           send(this.panelState(panel));
         if (message?.type === 'execute' && this.belongs(doc)) {
           send({type: 'rejected', session: message.session});
@@ -1925,8 +1989,9 @@ export class Workbench implements vscode.CustomTextEditorProvider {
 
   status(phase: string, label: string, session: string, prompt?: {panel: vscode.WebviewPanel; id: number}) {
     if (this.state.session !== session) {
-      // A new session reports its own folder when it is ready.
+      // A new session reports its own folder when it is ready, and may run another R.
       this.directory = {};
+      this.installs = undefined;
       this.broadcast({type: 'directory'});
       if (this.state.session) this.resetReports();
       this.snapshot++;
@@ -2022,12 +2087,15 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     }
   }
 
-  reset() {
+  /** Ends the session's state. A restart keeps the Console lines, History and drafts, like RStudio. */
+  reset(restarting = false) {
     this.active = undefined;
     this.prompt = undefined;
     this.viewer?.dispose();
-    this.entries = [];
-    this.history = [];
+    if (!restarting) {
+      this.entries = [];
+      this.history = [];
+    }
     this.objects = [];
     this.expansion = undefined;
     this.count = 0;
@@ -2037,7 +2105,8 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     this.plotViews.clear();
     this.broadcast(this.plotMessage());
     this.showViews();
-    this.status('off', '', '');
+    if (restarting) this.log({type: 'output', text: 'Restarting R session…'});
+    this.status(restarting ? 'restarting' : 'off', '', '');
   }
 
   private broadcast(message: object, sender?: vscode.WebviewPanel) {

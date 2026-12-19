@@ -186,7 +186,7 @@ export function activate(context: vscode.ExtensionContext) {
   const ui = new Workbench(
     context.extensionUri,
     belongsToSession,
-    doc => start(doc.uri),
+    (doc, restarting) => (restarting ? restart(doc.uri, restarting.rPath) : start(doc.uri)),
     async (command, doc, target, sender) => {
       const cancel = typeof command === 'object' && 'cancel' in command;
       if (target !== session || (!cancel && !belongsToSession(doc)))
@@ -223,7 +223,7 @@ export function activate(context: vscode.ExtensionContext) {
     return folders[0]?.uri.toString();
   }
 
-  async function stop() {
+  async function stop(restarting = false) {
     const stopped = shiny.stop();
     const built = build.select(undefined);
     runtime?.stdin?.end();
@@ -231,9 +231,18 @@ export function activate(context: vscode.ExtensionContext) {
     session = '';
     for (const request of pending.values()) request.reject(new Error('R session closed. No code was retried.'));
     pending.clear();
-    ui.reset();
+    ui.reset(restarting);
     void vscode.commands.executeCommand('setContext', 'r4vs.active', false);
     await Promise.all([closed, stopped, built]);
+  }
+
+  // Like RStudio's Restart R: a new R in the same project, after the Console bar or Copilot's
+  // confirmation. rPath, when given, selects the R to start from now on.
+  async function restart(file: vscode.Uri | undefined, rPath?: string) {
+    if (!runtime || !session) throw new Error('R is not running. Nothing was restarted.');
+    await stop(true);
+    if (rPath !== undefined) await settings().update('rPath', rPath, vscode.ConfigurationTarget.Global);
+    await start(file);
   }
 
   async function start(file?: vscode.Uri) {
@@ -294,6 +303,7 @@ export function activate(context: vscode.ExtensionContext) {
         label = `${reply.ready.version.split(' (')[0]?.replace('R version', 'R')}  ·  PID ${reply.ready.pid}`;
         ui.status('ready', label, session);
         ui.setDirectory(reply.ready.wd, reply.ready.home);
+        ui.rPath = selectedR ?? '';
         startup.resolve();
         // Build follows the session's project and R. The callback trial binary cannot build.
         const root = project ? vscode.Uri.parse(project) : looseFolder ? vscode.Uri.file(looseFolder) : undefined;
@@ -763,6 +773,8 @@ export function activate(context: vscode.ExtensionContext) {
             session,
             busy: true,
             operations: [...pending.values()].map(({operation, origin}) => ({operation, origin})),
+            // A restart is how a user leaves code that never returns, so it stays available.
+            rVersions: await ui.rInstalls().catch((error: Error) => error.message),
             build: packageBuild,
             preview
           });
@@ -772,6 +784,7 @@ export function activate(context: vscode.ExtensionContext) {
           revision: ui.executionRevision,
           busy: false,
           view: ui.viewId,
+          rVersions: await ui.rInstalls().catch((error: Error) => error.message),
           workingDirectory: sharedSurfaces?.includes('console') ? ui.workingDirectory : undefined,
           // R can no longer read its folder, for example after it was removed.
           workingDirectoryStale: sharedSurfaces?.includes('console') ? ui.workingDirectoryStale : undefined,
@@ -789,6 +802,27 @@ export function activate(context: vscode.ExtensionContext) {
           drawingCodeAvailable: !!selected?.code,
           sharedSurfaces
         });
+      }
+    }),
+    vscode.lm.registerTool<{session: string; path?: string}>('r4vs_restart_session', {
+      async prepareInvocation({input}) {
+        if (toolSession() !== input.session) throw new Error('The R session changed. Refresh status.');
+        const {version} = ui.restartTarget(input);
+        return {
+          confirmationMessages: {
+            title: version ? `Restart R in R ${version}?` : 'Restart R?',
+            message: new vscode.MarkdownString().appendText(
+              `${label}\nEnds this R session and starts a new one in the same project. ${ui.objectCount ? `Removes ${ui.objectCount} ${ui.objectCount === 1 ? 'object' : 'objects'} from Global Environment and unloads packages.` : 'Unloads packages.'} Running code, a Shiny app and a package build stop. This can't be undone.` +
+                (version ? `\nR ${version} becomes the R that R4VS starts.` : '')
+            )
+          }
+        };
+      },
+      async invoke({input}) {
+        if (toolSession() !== input.session) throw new Error('The R session changed. R was not restarted.');
+        await restart(activeFile(), ui.restartTarget(input).rPath);
+        // Copilot verifies the new session and its empty Environment through status.
+        return toolResult({restarted: true, session, version: label.split('  ·')[0]});
       }
     }),
     vscode.lm.registerTool<DebugAction>('r4vs_debug', {

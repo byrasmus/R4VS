@@ -73,6 +73,14 @@ enum Action<'a> {
         count: usize,
         hidden: bool,
     },
+    Versions,
+    // Restarts the session after confirmation. `path` selects another listed R.
+    Restart {
+        session: &'a str,
+        count: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<&'a str>,
+    },
     Save,
     Explorer,
     Plot {
@@ -285,6 +293,14 @@ struct Bin {
     max: f64,
 }
 
+// An R installation the workspace host offers, as the runtime lists it.
+#[derive(Deserialize)]
+struct RInstall {
+    version: String,
+    path: String,
+    current: bool,
+}
+
 fn select_box(id: &str) -> web_sys::HtmlSelectElement {
     el(id).unchecked_into()
 }
@@ -422,6 +438,10 @@ enum Message {
         home: Option<String>,
         #[serde(default)]
         stale: bool,
+    },
+    Versions {
+        versions: Option<Vec<RInstall>>,
+        error: Option<String>,
     },
     Snapshot {
         #[serde(default)]
@@ -564,6 +584,11 @@ struct Ui {
     objects: Vec<Binding>,
     // R counted more objects than it listed, so a Clear count cannot be confirmed.
     partial: bool,
+    // R's own object count, which a restart confirmation names.
+    object_count: usize,
+    installs: Vec<RInstall>,
+    // The R a confirmed restart switches to. None restarts the current R.
+    restart_path: Option<String>,
     expanded: Option<(String, String)>,
     plot_id: Option<usize>,
     sharing: bool,
@@ -1548,6 +1573,27 @@ impl Ui {
             .count()
     }
 
+    fn version_list(&self) {
+        let items: String = self
+            .installs
+            .iter()
+            .map(|install| {
+                let path = escape(&install.path);
+                format!(
+                    "<button role=\"menuitemradio\" aria-checked=\"{}\" data-path=\"{path}\"><svg><use href=\"#i-check\"/></svg><span>R {}</span>{}<code>{path}</code></button>",
+                    install.current,
+                    escape(&install.version),
+                    if install.current {
+                        "<span class=\"badge\">Current</span>"
+                    } else {
+                        ""
+                    }
+                )
+            })
+            .collect();
+        el("r-list").set_inner_html(&items);
+    }
+
     fn clear_prompt(&self) {
         let hidden = self.objects.len() - self.clear_count(false);
         let count = self.clear_count(field("clear-hidden").checked());
@@ -1687,6 +1733,89 @@ fn set_directory(target: &'static str) {
     });
 }
 
+/// Moves focus to the next or previous item of an open menu that holds the focus.
+fn menu_step(menu: &str, down: bool) -> bool {
+    let menu = el(menu);
+    let items = menu.query_selector_all("[role^='menuitem']").unwrap();
+    let count = items.length();
+    if menu.hidden() || count == 0 {
+        return false;
+    }
+    let active = menu.owner_document().unwrap().active_element();
+    let at = (0..count).find(|&i| {
+        items
+            .get(i)
+            .is_some_and(|item| item.is_same_node(active.as_deref()))
+    });
+    let next = match (at, down) {
+        (None, _) => 0,
+        (Some(at), true) => (at + 1) % count,
+        (Some(at), false) => (at + count - 1) % count,
+    };
+    if let Some(item) = items.get(next) {
+        let _ = item.unchecked_into::<HtmlElement>().focus();
+    }
+    true
+}
+
+fn close_versions(restore: bool) {
+    el("r-menu").set_hidden(true);
+    el("r-version")
+        .set_attribute("aria-expanded", "false")
+        .unwrap();
+    if restore {
+        focus("r-version");
+    }
+}
+
+/// Opens the restart confirmation. It names the session, the objects lost and, for a version
+/// switch, the R that starts from then on.
+fn open_restart(path: Option<String>) {
+    close_versions(false);
+    UI.with_borrow_mut(|ui| {
+        let target = path
+            .as_ref()
+            .and_then(|path| ui.installs.iter().find(|install| &install.path == path));
+        let lost = match ui.object_count {
+            0 => "Unloads packages.".to_owned(),
+            1 => "Removes 1 object from Global Environment and unloads packages.".to_owned(),
+            count => format!("Removes {count} objects from Global Environment and unloads packages."),
+        };
+        let (title, action, switch) = match target {
+            Some(install) => (
+                format!("Switch to R {}?", install.version),
+                format!("Restart in R {}", install.version),
+                format!(" R {} then starts from {}.", install.version, install.path),
+            ),
+            None => ("Restart R?".to_owned(), "Restart R".to_owned(), String::new()),
+        };
+        el("restart-title").set_inner_text(&title);
+        el("restart-text").set_inner_text(&format!(
+            "Ends the selected R session ({}) and starts a new one in the same project. {lost} Running code, a Shiny app and a package build stop. This can't be undone.{switch}",
+            ui.label
+        ));
+        el("restart-go-label").set_inner_text(&action);
+        ui.restart_path = target.map(|install| install.path.clone());
+    });
+    el("restart-confirm").set_hidden(false);
+    el("restart")
+        .set_attribute("aria-expanded", "true")
+        .unwrap();
+    // The safe choice has focus. Restart needs a deliberate move.
+    focus("restart-cancel");
+}
+
+fn close_restart(restore: bool) {
+    el("restart-confirm").set_hidden(true);
+    el("restart")
+        .set_attribute("aria-expanded", "false")
+        .unwrap();
+    if restore {
+        let from_menu = UI.with_borrow(|ui| ui.restart_path.is_some());
+        focus(if from_menu { "r-version" } else { "restart" });
+    }
+}
+
 fn close_clear(restore: bool) {
     el("clear-confirm").set_hidden(true);
     el("clear-env")
@@ -1789,6 +1918,24 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             el("wd-path").set_inner_text(&wd);
             if wd.is_empty() && !el("wd-menu").hidden() {
                 close_directory(false);
+            }
+        }
+        Message::Versions { versions, error } => {
+            if let Some(versions) = versions {
+                ui.installs = versions;
+            }
+            let status = match error {
+                Some(error) => error,
+                None if ui.installs.is_empty() => "No R installation found.".to_owned(),
+                None => String::new(),
+            };
+            el("r-status").set_hidden(status.is_empty());
+            el("r-status").set_inner_text(&status);
+            ui.version_list();
+            // Focus moves into a menu the user just opened from its button.
+            let active = el("r-version").owner_document().unwrap().active_element();
+            if !el("r-menu").hidden() && active.as_deref() == Some(&*el("r-version")) {
+                menu_step("r-menu", true);
             }
         }
         Message::Build(state) => build::update(state),
@@ -1992,7 +2139,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 ui.load_table();
             }
             el("desk").set_attribute("data-phase", &phase).unwrap();
-            ui.label = label.split("  ·").collect::<Vec<_>>().join(" ·");
+            ui.label = label.replace("  ·  ", " · ");
             ui.clear_prompt();
             let status = el("state");
             status.set_title(&label);
@@ -2010,11 +2157,24 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 "continuation" if continuation.is_some() => "Continue expression",
                 "continuation" => "Waiting for input in another tab",
                 "busy" => "Running…",
-                "ready" => label.split("  ·").next().unwrap_or_default(),
+                "restarting" => "Restarting R…",
+                // Ready shows the version on its dropdown, with the status dot.
+                "ready" => "",
                 _ => "",
             });
             el("offline").set_hidden(!off);
-            el("prompt").set_hidden(off || phase == "starting" || prompt.is_some());
+            el("prompt").set_hidden(
+                off || matches!(phase.as_str(), "starting" | "restarting") || prompt.is_some(),
+            );
+            let version = label.split("  ·").next().unwrap_or_default();
+            el("r-label").set_inner_text(version);
+            el("r-version").set_title(&format!("{} · Choose the R version", ui.label));
+            el("r-version").set_hidden(version.is_empty());
+            el("restart").set_hidden(ui.session.is_empty());
+            if ui.session.is_empty() {
+                close_versions(false);
+                close_restart(false);
+            }
             if debugging && !keep_output {
                 let console = el("session");
                 console.set_scroll_top(console.scroll_height());
@@ -2032,12 +2192,16 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 }
             }
             disabled("execute", !ui.ready);
-            if off {
-                ui.history.clear();
+            if off || phase == "restarting" {
+                // A restart keeps the Console's lines, History and draft, like RStudio.
+                if off {
+                    ui.history.clear();
+                    ui.draft.clear();
+                    ui.cursor = 0;
+                }
                 ui.expanded = None;
-                ui.draft.clear();
-                ui.cursor = 0;
                 ui.objects.clear();
+                ui.object_count = 0;
                 ui.source.live.clear();
                 ui.hints.dismiss();
                 ui.draw_source();
@@ -2062,10 +2226,12 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                     "Search above, or press F1 on a function in Source or the Console.",
                 ));
                 field("filter").set_value("");
-                if !preserve_draft {
+                if off && !preserve_draft {
                     set_input("");
                 }
-                el("log").set_inner_text("");
+                if off {
+                    el("log").set_inner_text("");
+                }
                 el("count").set_inner_text("0");
                 ui.history();
                 ui.environment();
@@ -2303,6 +2469,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             }
             // A higher count means R has objects it has not listed, a lower one that listed
             // objects are gone. Either way the list is not R's Environment.
+            ui.object_count = count;
             let partial = count != ui.objects.len();
             el("count").set_inner_text(&if count > ui.objects.len() {
                 format!("{} / {count}", ui.objects.len())
@@ -2500,6 +2667,14 @@ fn keyboard(event: KeyboardEvent) {
         close_directory(false);
         return;
     }
+    if key == "Tab" && !el("r-menu").hidden() {
+        close_versions(false);
+        return;
+    }
+    if matches!(key.as_str(), "ArrowDown" | "ArrowUp") && menu_step("r-menu", key == "ArrowDown") {
+        event.prevent_default();
+        return;
+    }
     match (id.as_str(), key.as_str()) {
         (_, "Escape")
             if el("expand-data").get_attribute("aria-pressed").as_deref() == Some("true") =>
@@ -2511,6 +2686,8 @@ fn keyboard(event: KeyboardEvent) {
         }
         (_, "Escape") if !el("clear-confirm").hidden() => close_clear(true),
         (_, "Escape") if !el("wd-menu").hidden() => close_directory(true),
+        (_, "Escape") if !el("r-menu").hidden() => close_versions(true),
+        (_, "Escape") if !el("restart-confirm").hidden() => close_restart(true),
         ("wd-project" | "wd-source" | "wd-choose", "ArrowDown" | "ArrowUp") => {
             let items = ["wd-project", "wd-source", "wd-choose"];
             let at = items
@@ -2795,6 +2972,58 @@ pub fn mount() {
         focus("clear-cancel");
     });
     click("clear-cancel", || close_clear(true));
+    click("restart", || {
+        if !el("restart-confirm").hidden() {
+            return close_restart(true);
+        }
+        // RStudio's shortcut also arrives here, and there is nothing to restart before R starts.
+        if UI.with_borrow(|ui| ui.session.is_empty()) {
+            return;
+        }
+        open_restart(None);
+    });
+    click("restart-cancel", || close_restart(true));
+    click("restart-go", || {
+        UI.with_borrow(|ui| {
+            if ui.session.is_empty() {
+                return;
+            }
+            el("state").set_inner_text("Restarting R…");
+            send(Action::Restart {
+                session: &ui.session,
+                count: ui.object_count,
+                path: ui.restart_path.as_deref(),
+            });
+        });
+        close_restart(false);
+    });
+    click("r-version", || {
+        if !el("r-menu").hidden() {
+            return close_versions(true);
+        }
+        el("r-menu").set_hidden(false);
+        el("r-version")
+            .set_attribute("aria-expanded", "true")
+            .unwrap();
+        // The last list shows at once. The host looks again, since R can be installed meanwhile.
+        el("r-status").set_hidden(false);
+        el("r-status").set_inner_text("Finding R installations…");
+        UI.with_borrow(Ui::version_list);
+        send(Action::Versions);
+    });
+    listen(&el("r-list"), "click", |e: MouseEvent| {
+        let Some(item) = e
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            .and_then(|t| t.closest("[data-path]").ok().flatten())
+        else {
+            return;
+        };
+        if item.get_attribute("aria-checked").as_deref() == Some("true") {
+            return close_versions(true);
+        }
+        open_restart(item.get_attribute("data-path"));
+    });
     click("wd", || {
         if !el("wd-menu").hidden() {
             return close_directory(true);
@@ -3003,13 +3232,20 @@ pub fn mount() {
             let node = event
                 .target()
                 .and_then(|t| t.dyn_into::<web_sys::Node>().ok());
-            let menu = el("wd-menu");
-            if !menu.hidden()
-                && !node.is_some_and(|node| {
-                    menu.contains(Some(&node)) || el("wd").contains(Some(&node))
-                })
-            {
+            let outside = |popover: &str, anchor: &str| {
+                !el(popover).hidden()
+                    && !node.as_ref().is_some_and(|node| {
+                        el(popover).contains(Some(node)) || el(anchor).contains(Some(node))
+                    })
+            };
+            if outside("wd-menu", "wd") {
                 close_directory(false);
+            }
+            if outside("r-menu", "r-version") {
+                close_versions(false);
+            }
+            if outside("restart-confirm", "restart") {
+                close_restart(false);
             }
         });
     }

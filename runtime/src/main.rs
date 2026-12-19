@@ -6,12 +6,11 @@ mod preview;
 mod session;
 mod shiny;
 mod terminal;
+mod versions;
 mod window;
 
 use std::io::{self, Write};
 use std::path::Path;
-#[cfg(windows)]
-use std::path::PathBuf;
 use std::process::{self, Child, Stdio};
 
 const HELPER: &str = concat!(include_str!("reference.R"), "\n", include_str!("session.R"));
@@ -110,29 +109,6 @@ fn r_environment(child: &mut process::Command, scratch: &Path) {
     }
 }
 
-// The Windows installer registers R without adding it to PATH.
-#[cfg(windows)]
-fn registered_r() -> Option<PathBuf> {
-    ["HKCU", "HKLM"].iter().find_map(|hive| {
-        let key = format!(r"{hive}\SOFTWARE\R-core\R");
-        let query = process::Command::new("reg")
-            .args(["query", &key, "/v", "InstallPath"])
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&query.stdout);
-        let root = text.split("REG_SZ").nth(1)?.trim();
-        let arch = if cfg!(target_arch = "aarch64") {
-            "aarch64"
-        } else {
-            "x64"
-        };
-        let bin = Path::new(root).join("bin");
-        [bin.join(arch).join("Rterm.exe"), bin.join("Rterm.exe")]
-            .into_iter()
-            .find(|path| path.is_file())
-    })
-}
-
 fn start_r(
     scratch: &Path,
     program: &Program,
@@ -150,7 +126,7 @@ fn start_r(
     let result = launch(Path::new(name), scratch, program, None, output);
     #[cfg(windows)]
     if matches!(&result, Err(error) if error.kind() == io::ErrorKind::NotFound)
-        && let Some(path) = registered_r()
+        && let Some(path) = versions::registered()
     {
         return launch(&path, scratch, program, None, output);
     }
@@ -163,6 +139,12 @@ fn main() -> io::Result<()> {
         .is_some_and(|arg| arg == "--terminal")
     {
         return terminal::run().map_err(|error| io::Error::other(error.to_string()));
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--find-r")
+    {
+        return versions::print();
     }
     if std::env::args_os()
         .nth(1)

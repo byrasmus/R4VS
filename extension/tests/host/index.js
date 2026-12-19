@@ -42,6 +42,7 @@ exports.run = async () => {
       'r4vs_execute',
       'r4vs_export_plot',
       'r4vs_inspect',
+      'r4vs_restart_session',
       'r4vs_session_status',
       'r4vs_shiny'
     ],
@@ -823,6 +824,46 @@ exports.run = async () => {
       await vscode.workspace.fs.delete(slow);
     }
   }
+  // Restart R ends the selected session and starts another in the same project, also while R runs.
+  // Copilot's restart is refused for an old session and verified through a new one in status.
+  await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(fixture), {preview: false});
+  const running = await status();
+  assert.ok(
+    Array.isArray(running.rVersions) && running.rVersions.filter(r => r.current).length === 1,
+    JSON.stringify(running.rVersions)
+  );
+  await vscode.lm.invokeTool('r4vs_execute', {
+    input: {session: running.session, revision: running.revision, code: 'restart_marker <- 1'},
+    toolInvocationToken: undefined
+  });
+  const long = vscode.lm
+    .invokeTool('r4vs_execute', {
+      input: {session: running.session, revision: (await status()).revision, code: 'Sys.sleep(60)'},
+      toolInvocationToken: undefined
+    })
+    .then(
+      () => 'returned',
+      error => error.message
+    );
+  const busyUntil = Date.now() + 5000;
+  while (!(await status()).busy) assert.ok(Date.now() < busyUntil, 'R never became busy');
+  const restartTool = input => vscode.lm.invokeTool('r4vs_restart_session', {input, toolInvocationToken: undefined});
+  await assert.rejects(restartTool({session: 'other'}), /session changed/);
+  await assert.rejects(restartTool({session: running.session, path: fixture}), /no longer listed/);
+  const restartedAt = Date.now();
+  const restarted = JSON.parse((await restartTool({session: running.session})).content[0].value);
+  assert.ok(Date.now() - restartedAt < 30000, 'the restart waited for the running code');
+  assert.match(await long, /closed/);
+  const fresh = await status();
+  assert.equal(fresh.session, restarted.session);
+  assert.notEqual(fresh.session, running.session);
+  assert.deepEqual(fresh.rVersions.find(r => r.current)?.path, running.rVersions.find(r => r.current)?.path);
+  await assert.rejects(restartTool({session: running.session}), /session changed/);
+  const environment = await vscode.lm.invokeTool('r4vs_inspect', {
+    input: {session: fresh.session, revision: fresh.revision, surface: 'environment'},
+    toolInvocationToken: undefined
+  });
+  assert.doesNotMatch(environment.content[0].value, /restart_marker/);
   // A script that VS Code opened as text at startup moves to the workbench, unless the user associated
   // its type with another editor or pinned the tab.
   const analysis = vscode.Uri.file(path.join(path.dirname(fixture), 'analysis.R'));

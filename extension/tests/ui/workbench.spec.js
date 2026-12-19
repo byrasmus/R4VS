@@ -53,6 +53,9 @@ test.beforeEach(async ({page}) => {
           window.savedVersion = window.edit.version;
         } else if (message.type === 'feedback') {
           window.feedback = message;
+        } else if (message.type === 'restart') {
+          // window.restart is the Restart R button's element.
+          window.restartRequest = message;
         } else if (message.type === 'plotSize') {
           window.plotSize = {...window.plotSize, [message.view]: message};
         } else if (
@@ -64,6 +67,7 @@ test.beforeEach(async ({page}) => {
             'detail',
             'clearEnvironment',
             'setDirectory',
+            'versions',
             'exportFolder',
             'copyPlot',
             'openFile',
@@ -1244,6 +1248,94 @@ test('Clear Environment confirms the exact count for the selected session and fo
   await send({type: 'snapshot', count: 2});
   await expect(clear).toBeDisabled();
   await expect(page.locator('#count')).toHaveText('2');
+});
+
+test('Restart R and the R version dropdown confirm the session, count and listed R', async ({page}) => {
+  const send = data => page.evaluate(data => window.postMessage(data, location.origin), data);
+  const label = 'R 4.4.2  ·  PID 42';
+  await send({type: 'state', phase: 'ready', session: 'fixture', label});
+  await send({
+    type: 'snapshot',
+    count: 2,
+    objects: [
+      {name: 'x', kind: 'double', length: 1, sample: '1'},
+      {name: 'y', kind: 'double', length: 1, sample: '2'}
+    ]
+  });
+  // The dropdown carries the version and status dot. The status text stays empty when ready.
+  const version = page.locator('#r-version');
+  await expect(version).toHaveAccessibleName('R 4.4.2');
+  await expect(page.locator('#state')).toHaveText('');
+  await version.click();
+  expect(await page.evaluate(() => window.versions)).toEqual({type: 'versions'});
+  const menu = page.getByRole('menu', {name: 'R version'});
+  await expect(menu).toContainText('Finding R installations…');
+  const old = 'C:/Program Files/R/R-4.4.2/bin/x64/Rterm.exe';
+  const next = 'C:/Users/Ana/AppData/Local/Programs/R/R-4.6.2/bin/x64/Rterm.exe';
+  await send({
+    type: 'versions',
+    versions: [
+      {version: '4.4.2', path: old, default: true, current: true},
+      {version: '4.6.2', path: next, default: false, current: false}
+    ]
+  });
+  await expect(menu).not.toContainText('Finding R installations…');
+  const current = page.getByRole('menuitemradio', {name: /R 4\.4\.2/});
+  await expect(current).toHaveAttribute('aria-checked', 'true');
+  await expect(current).toContainText('Current');
+  await expect(current).toBeFocused();
+  await page.keyboard.press('ArrowDown');
+  const other = page.getByRole('menuitemradio', {name: /R 4\.6\.2/});
+  await expect(other).toBeFocused();
+  await page.keyboard.press('Enter');
+  const dialog = page.getByRole('dialog', {name: 'Switch to R 4.6.2?'});
+  await expect(dialog).toContainText('(R 4.4.2 · PID 42)');
+  await expect(dialog).toContainText('Removes 2 objects from Global Environment');
+  await expect(page.getByRole('button', {name: 'Cancel'})).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(version).toBeFocused();
+  expect(await page.evaluate(() => window.restartRequest)).toBeUndefined();
+  // Choosing the running R only closes the menu.
+  await version.click();
+  await current.click();
+  await expect(menu).toBeHidden();
+  await version.click();
+  await other.click();
+  await page.getByRole('button', {name: 'Restart in R 4.6.2'}).click();
+  expect(await page.evaluate(() => window.restartRequest)).toEqual({
+    type: 'restart',
+    session: 'fixture',
+    count: 2,
+    path: next
+  });
+  await expect(dialog).toBeHidden();
+  // RStudio's shortcut opens the plain restart, which keeps the current R.
+  await page.locator('#input').focus();
+  await page.keyboard.press('Control+Shift+F10');
+  const plain = page.getByRole('dialog', {name: 'Restart R?'});
+  await expect(plain).toContainText('Running code, a Shiny app and a package build stop.');
+  await page.getByRole('button', {name: 'Restart R', exact: true}).last().click();
+  expect(await page.evaluate(() => window.restartRequest)).toEqual({type: 'restart', session: 'fixture', count: 2});
+  // While restarting, Console lines, History and the draft stay, and Environment empties.
+  await send({type: 'command', id: 3, origin: 'user', text: 'x <- 1', started: '12:00', status: 'completed'});
+  await send({type: 'output', text: 'kept line'});
+  await page.locator('#input').fill('draft()');
+  await send({type: 'state', phase: 'restarting', session: '', label: ''});
+  await expect(page.locator('#state')).toHaveText('Restarting R…');
+  await expect(page.locator('#log')).toContainText('kept line');
+  await expect(page.locator('#count')).toHaveText('0');
+  await expect(version).toBeHidden();
+  await expect(page.getByRole('button', {name: 'Restart R', exact: true})).toBeHidden();
+  await send({type: 'state', phase: 'ready', session: 'next', label: 'R 4.6.2  ·  PID 43'});
+  await expect(version).toHaveAccessibleName('R 4.6.2');
+  await expect(page.locator('#input')).toHaveValue('draft()');
+  // A failed search is reported in the menu, and an empty list says so.
+  await version.click();
+  await send({type: 'versions', error: 'R4VS could not read the list of R installations.'});
+  await expect(menu).toContainText('R4VS could not read the list of R installations.');
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeHidden();
 });
 
 test('A saved file shows in the Source pane like a script and keeps its last image on failure', async ({page}) => {

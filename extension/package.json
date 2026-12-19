@@ -243,6 +243,31 @@
         }
       },
       {
+        "name": "r4vs_restart_session",
+        "displayName": "Restart R",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "rRestart",
+        "icon": "$(debug-restart)",
+        "userDescription": "Restart the selected R session, optionally in another installed R version, after confirmation.",
+        "modelDescription": "For 'genstart R', 'restart R', 'skift til R 4.6' or a session that needs a clean start. Use session from r4vs_session_status. To switch version pass path exactly from one rVersions entry; omit it to restart the current R. This ends the session: Global Environment, loaded packages, a running Shiny app and a package build are lost, and running code stops. Ask first unless the user asked to restart. Afterwards refresh status and verify the new session, the version and the empty Environment. Never repeat the user's earlier code automatically.",
+        "when": "config.r4vs.agentTools && r4vs.active",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "session": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "session"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
         "name": "r4vs_debug",
         "displayName": "Paused R debugger",
         "canBeReferencedInPrompt": true,

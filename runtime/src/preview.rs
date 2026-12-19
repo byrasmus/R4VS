@@ -104,7 +104,7 @@ impl Worker<'_> {
         #[cfg(windows)]
         let result = if selected.is_none()
             && matches!(&result,Err(e) if e.kind()==io::ErrorKind::NotFound)
-            && let Some(path) = crate::registered_r()
+            && let Some(path) = crate::versions::registered()
         {
             run(Command::new(path))
         } else {

@@ -1027,7 +1027,7 @@ textarea {
   gap: 6px;
   margin: 0 4px;
 }
-#lower:has(#console[hidden]) :is(#erase, #cancel-input, #interrupt) {
+#lower:has(#console[hidden]) :is(#erase, #cancel-input, #interrupt, #restart, #r-version) {
   display: none;
 }
 #interrupt {
@@ -1107,15 +1107,26 @@ textarea {
   color: var(--link);
   margin-left: 6px;
 }
-#state:not(:empty)::before {
+/* The R version dropdown carries the session's status dot (design.md). */
+#r-version {
+  gap: 6px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+#r-version::before {
   content: '';
+  flex: none;
   border-radius: 50%;
   width: 6px;
   height: 6px;
   background: var(--warn);
 }
-[data-phase='ready'] #state::before {
+[data-phase='ready'] #r-version::before {
   background: var(--vscode-testing-iconPassed, var(--accent));
+}
+#r-version .chevron {
+  width: 12px;
+  height: 12px;
 }
 #session,
 #commands,
@@ -1553,13 +1564,13 @@ button.row:hover code {
 #lower:has(#console[hidden]) #wd {
   display: none;
 }
-#wd-menu {
+.popover.menu {
   top: 34px;
   width: min(360px, calc(100% - 16px));
   padding: 6px;
   gap: 2px;
 }
-#wd-menu > :is(strong, code, p) {
+.popover.menu > :is(strong, code, p) {
   padding: 2px 8px;
 }
 #wd-path {
@@ -1568,17 +1579,51 @@ button.row:hover code {
   background: none;
   overflow-wrap: anywhere;
 }
-#wd-menu [role='menuitem'] {
+.popover.menu [role^='menuitem'] {
   justify-content: flex-start;
-  height: 24px;
+  min-height: 24px;
+  height: auto;
   padding: 0 8px;
   color: var(--fg);
 }
-#wd-menu [role='menuitem']:is(:hover, :focus-visible) {
+.popover.menu [role^='menuitem']:is(:hover, :focus-visible) {
   background: var(--vscode-list-hoverBackground);
 }
-#wd-menu p {
+.popover.menu p {
   font-size: 11px;
+}
+/* Each installed R: a check for the running one, its version and Current badge, then its path. */
+#r-list {
+  display: contents;
+}
+#r-list [role='menuitemradio'] {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 4px;
+  padding: 3px 8px;
+  text-align: left;
+}
+#r-list svg {
+  width: 14px;
+  height: 14px;
+  visibility: hidden;
+}
+#r-list [aria-checked='true'] svg {
+  visibility: visible;
+}
+#r-list code {
+  grid-column: 2 / -1;
+  min-width: 0;
+  white-space: normal;
+  color: var(--dim);
+  font: var(--code);
+  font-size: 11px;
+  background: none;
+  overflow-wrap: anywhere;
+}
+#r-status {
+  color: var(--dim);
 }
 #environment .search {
   max-width: 150px;

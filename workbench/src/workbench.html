@@ -55,6 +55,8 @@
       <path d="M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z" />
     </symbol>
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+    <symbol id="i-restart" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5" /></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 5 5 9-10" /></symbol>
     <symbol id="i-export" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5" /></symbol>
     <symbol id="i-chat" viewBox="0 0 24 24">
       <path d="M15 5H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h2v4l5-4h7a2 2 0 0 0 2-2v-5M19 2v6m-3-3h6" />
@@ -300,6 +302,19 @@
       <span id="state" role="status"></span>
       <button id="cancel-input" title="Cancel the unfinished Console expression" hidden>Cancel</button>
       <button id="interrupt" title="Request an interrupt in this R execution" hidden>Interrupt</button>
+      <button
+        id="restart"
+        title="Restart R"
+        aria-label="Restart R"
+        aria-haspopup="dialog"
+        aria-expanded="false"
+        aria-controls="restart-confirm"
+        hidden
+        ><svg><use href="#i-restart" /></svg
+      ></button>
+      <button id="r-version" aria-haspopup="menu" aria-expanded="false" aria-controls="r-menu" hidden
+        ><span id="r-label"></span><svg class="chevron"><use href="#i-chevron" /></svg
+      ></button>
       <button id="erase" title="Clear Console" aria-label="Clear Console"
         ><svg><use href="#i-clear" /></svg
       ></button>
@@ -311,6 +326,29 @@
       <button id="wd-source" role="menuitem">To Source File Location</button>
       <button id="wd-choose" role="menuitem">Choose Directory…</button>
       <p role="presentation">Runs setwd() in the Console. Relative paths in your code then start there.</p>
+    </div>
+    <div id="r-menu" class="popover menu" role="menu" aria-labelledby="r-title" hidden>
+      <strong id="r-title" role="presentation">R version</strong>
+      <div id="r-list" role="presentation"></div>
+      <p id="r-status" role="presentation"></p>
+      <p role="presentation">Switching restarts R in the same project. Objects in Global Environment are removed.</p>
+    </div>
+    <div
+      id="restart-confirm"
+      class="popover"
+      role="dialog"
+      aria-labelledby="restart-title"
+      aria-describedby="restart-text"
+      hidden
+    >
+      <strong id="restart-title"></strong>
+      <p id="restart-text"></p>
+      <div class="actions">
+        <button id="restart-cancel">Cancel</button>
+        <button id="restart-go" class="primary"
+          ><svg><use href="#i-restart" /></svg><span id="restart-go-label"></span
+        ></button>
+      </div>
     </div>
     <div id="console" class="panel" role="tabpanel" aria-labelledby="tab-console">
       <div id="session">

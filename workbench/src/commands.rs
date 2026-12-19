@@ -30,6 +30,7 @@ pub(super) const COMMANDS: &[(&str, Operation)] = {
         ("setWorkingDir", Button("console", "wd-choose")),
         ("setWorkingDirToActiveDoc", Button("console", "wd-source")),
         ("setWorkingDirToProjectDir", Button("console", "wd-project")),
+        ("restartR", Button("console", "restart")),
         ("goToHelp", Help),
         ("helpSearch", HelpSearch),
         ("switchFocusSourceConsole", SwitchEditor),

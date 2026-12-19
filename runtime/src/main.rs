@@ -133,7 +133,18 @@ fn start_r(
     result
 }
 
-fn main() -> io::Result<()> {
+// The extension shows the error to the user, so it is written as text, not in Rust's debug form.
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> io::Result<()> {
     if std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "--terminal")
@@ -144,7 +155,7 @@ fn main() -> io::Result<()> {
         .nth(1)
         .is_some_and(|arg| arg == "--find-r")
     {
-        return versions::print();
+        return versions::print(std::env::args_os().nth(2).map(std::path::PathBuf::from));
     }
     if std::env::args_os()
         .nth(1)

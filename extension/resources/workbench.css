@@ -1110,6 +1110,14 @@ textarea {
   color: var(--link);
   margin-left: 6px;
 }
+/* Only a screen reader hears that R is ready. The dropdown shows it. */
+#state.announce {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
 /* The R version dropdown carries the session's status dot (design.md). */
 #r-version {
   gap: 6px;

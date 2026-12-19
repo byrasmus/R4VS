@@ -186,7 +186,7 @@ export function activate(context: vscode.ExtensionContext) {
   const ui = new Workbench(
     context.extensionUri,
     belongsToSession,
-    (doc, restarting) => (restarting ? restart(doc.uri, restarting.rPath) : start(doc.uri)),
+    doc => start(doc.uri),
     async (command, doc, target, sender) => {
       const cancel = typeof command === 'object' && 'cancel' in command;
       if (target !== session || (!cancel && !belongsToSession(doc)))
@@ -204,7 +204,8 @@ export function activate(context: vscode.ExtensionContext) {
         ui.log({type: 'output', text: 'Copilot · R debugger · ' + action});
       }
     },
-    build
+    build,
+    rPath => restart(rPath)
   );
   context.subscriptions.push(
     ui.diagnostics,
@@ -223,7 +224,8 @@ export function activate(context: vscode.ExtensionContext) {
     return folders[0]?.uri.toString();
   }
 
-  async function stop(restarting = false) {
+  // A restart keeps the Console's lines, History and draft. So does a restart whose R fails to start.
+  async function stop(keep?: 'restart' | 'failed') {
     const stopped = shiny.stop();
     const built = build.select(undefined);
     runtime?.stdin?.end();
@@ -231,29 +233,48 @@ export function activate(context: vscode.ExtensionContext) {
     session = '';
     for (const request of pending.values()) request.reject(new Error('R session closed. No code was retried.'));
     pending.clear();
-    ui.reset(restarting);
+    ui.reset(keep);
     void vscode.commands.executeCommand('setContext', 'r4vs.active', false);
     await Promise.all([closed, stopped, built]);
   }
 
   // Like RStudio's Restart R: a new R in the same project, after the Console bar or Copilot's
-  // confirmation. rPath, when given, selects the R to start from now on.
-  async function restart(file: vscode.Uri | undefined, rPath?: string) {
+  // confirmation. rPath selects the R to start from now on, null the default R, undefined the same.
+  let restarting = false;
+  async function restart(rPath?: string | null) {
     if (!runtime || !session) throw new Error('R is not running. Nothing was restarted.');
-    await stop(true);
-    if (rPath !== undefined) await settings().update('rPath', rPath, vscode.ConfigurationTarget.Global);
-    await start(file);
+    const previous = settings().inspect<string>('rPath')?.globalValue;
+    await stop('restart');
+    restarting = true;
+    try {
+      if (rPath !== undefined) await settings().update('rPath', rPath ?? undefined, vscode.ConfigurationTarget.Global);
+      await start(undefined, true);
+    } catch (error) {
+      // R stays stopped with the R that worked selected again, so Start R continues from here.
+      if (rPath !== undefined) await settings().update('rPath', previous, vscode.ConfigurationTarget.Global);
+      if (!runtime) ui.reset('failed');
+      const reason = error instanceof Error ? error.message : String(error);
+      const back = rPath === undefined ? '' : ` R4VS selected ${previous ?? 'the default R'} again.`;
+      ui.log({type: 'error', text: `${reason}${back} Start R to continue.`});
+      throw new Error(`R did not restart.${back} ${reason}`);
+    } finally {
+      restarting = false;
+    }
   }
 
-  async function start(file?: vscode.Uri) {
+  // A restart starts R again in the same project or loose folder, whichever editor is active.
+  async function start(file?: vscode.Uri, same = false) {
     if (!vscode.workspace.isTrusted) throw new Error('R requires a trusted workspace.');
     if (runtime && !session) return starting;
     if (runtime) throw new Error('An R session is already running. Check the selected project.');
     if (closed) throw new Error('The previous R session is still closing. Wait for it to finish.');
-    project = selectedProject();
-    if (file && project && vscode.workspace.getWorkspaceFolder(file)?.uri.toString() !== project)
-      throw new Error('Open the script in its own project before starting R.');
-    looseFolder = !project && file?.scheme === 'file' ? path.dirname(file.fsPath) : undefined;
+    if (same && project !== selectedProject()) throw new Error('The project changed. R was not started.');
+    if (!same) {
+      project = selectedProject();
+      if (file && project && vscode.workspace.getWorkspaceFolder(file)?.uri.toString() !== project)
+        throw new Error('Open the script in its own project before starting R.');
+      looseFolder = !project && file?.scheme === 'file' ? path.dirname(file.fsPath) : undefined;
+    }
     const r = settings().get<string>('rPath');
     if (r && !path.isAbsolute(r)) throw new Error('Set r4vs.rPath to an absolute path.');
     selectedR = r;
@@ -279,7 +300,7 @@ export function activate(context: vscode.ExtensionContext) {
       startup.reject(new Error(`R did not start. ${check}\n${stderr}`.trim()));
       if (runtime !== child) return;
       const live = session;
-      stop();
+      stop(restarting ? 'failed' : undefined);
       if (live) ui.log({type: 'error', text: 'R disconnected. In-memory objects may have been lost.'});
     }
     child.on('error', disconnected);
@@ -516,6 +537,11 @@ export function activate(context: vscode.ExtensionContext) {
     return reply;
   }
 
+  // Installation paths can name the user's folders, so they follow the Console like the working directory.
+  const rVersions = (sharedSurfaces?: string[]) =>
+    sharedSurfaces?.includes('console') ? ui.rInstalls().catch((error: Error) => error.message) : undefined;
+  // The object count a restart confirmation named, kept per session until the restart runs.
+  const confirmedCount = new Map<string, number>();
   function toolSession() {
     if (!settings().get('agentTools') || !session || !vscode.workspace.isTrusted || project !== selectedProject())
       throw new Error('Live R tools unavailable.');
@@ -774,7 +800,7 @@ export function activate(context: vscode.ExtensionContext) {
             busy: true,
             operations: [...pending.values()].map(({operation, origin}) => ({operation, origin})),
             // A restart is how a user leaves code that never returns, so it stays available.
-            rVersions: await ui.rInstalls().catch((error: Error) => error.message),
+            rVersions: await rVersions(sharedSurfaces),
             build: packageBuild,
             preview
           });
@@ -784,7 +810,7 @@ export function activate(context: vscode.ExtensionContext) {
           revision: ui.executionRevision,
           busy: false,
           view: ui.viewId,
-          rVersions: await ui.rInstalls().catch((error: Error) => error.message),
+          rVersions: await rVersions(sharedSurfaces),
           workingDirectory: sharedSurfaces?.includes('console') ? ui.workingDirectory : undefined,
           // R can no longer read its folder, for example after it was removed.
           workingDirectoryStale: sharedSurfaces?.includes('console') ? ui.workingDirectoryStale : undefined,
@@ -808,6 +834,8 @@ export function activate(context: vscode.ExtensionContext) {
       async prepareInvocation({input}) {
         if (toolSession() !== input.session) throw new Error('The R session changed. Refresh status.');
         const {version} = ui.restartTarget(input);
+        // The confirmation names this count, so the restart refuses a different one.
+        confirmedCount.set(input.session, ui.objectCount);
         return {
           confirmationMessages: {
             title: version ? `Restart R in R ${version}?` : 'Restart R?',
@@ -820,7 +848,9 @@ export function activate(context: vscode.ExtensionContext) {
       },
       async invoke({input}) {
         if (toolSession() !== input.session) throw new Error('The R session changed. R was not restarted.');
-        await restart(activeFile(), ui.restartTarget(input).rPath);
+        const count = confirmedCount.get(input.session);
+        confirmedCount.delete(input.session);
+        await restart(ui.restartTarget({...input, count}).rPath);
         // Copilot verifies the new session and its empty Environment through status.
         return toolResult({restarted: true, session, version: label.split('  ·')[0]});
       }

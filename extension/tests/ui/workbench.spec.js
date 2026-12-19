@@ -1302,6 +1302,8 @@ test('Restart R and the R version dropdown confirm the session, count and listed
   await expect(menu).toBeHidden();
   await version.click();
   await other.click();
+  // Objects created while the dialog is open do not change the count it confirms. The host refuses it.
+  await send({type: 'snapshot', count: 3});
   await page.getByRole('button', {name: 'Restart in R 4.6.2'}).click();
   expect(await page.evaluate(() => window.restartRequest)).toEqual({
     type: 'restart',
@@ -1316,7 +1318,7 @@ test('Restart R and the R version dropdown confirm the session, count and listed
   const plain = page.getByRole('dialog', {name: 'Restart R?'});
   await expect(plain).toContainText('Running code, a Shiny app and a package build stop.');
   await page.getByRole('button', {name: 'Restart R', exact: true}).last().click();
-  expect(await page.evaluate(() => window.restartRequest)).toEqual({type: 'restart', session: 'fixture', count: 2});
+  expect(await page.evaluate(() => window.restartRequest)).toEqual({type: 'restart', session: 'fixture', count: 3});
   // While restarting, Console lines, History and the draft stay, and Environment empties.
   await send({type: 'command', id: 3, origin: 'user', text: 'x <- 1', started: '12:00', status: 'completed'});
   await send({type: 'output', text: 'kept line'});
@@ -1330,6 +1332,12 @@ test('Restart R and the R version dropdown confirm the session, count and listed
   await send({type: 'state', phase: 'ready', session: 'next', label: 'R 4.6.2  ·  PID 43'});
   await expect(version).toHaveAccessibleName('R 4.6.2');
   await expect(page.locator('#input')).toHaveValue('draft()');
+  // If the new R fails to start, R stays stopped and the Console keeps its lines, History and draft.
+  await send({type: 'state', phase: 'off', session: '', label: '', keepConsole: true});
+  await expect(page.locator('#log')).toContainText('kept line');
+  await expect(page.locator('#input')).toHaveValue('draft()');
+  await expect(version).toBeHidden();
+  await send({type: 'state', phase: 'ready', session: 'next', label: 'R 4.6.2  ·  PID 43'});
   // A failed search is reported in the menu, and an empty list says so.
   await version.click();
   await send({type: 'versions', error: 'R4VS could not read the list of R installations.'});

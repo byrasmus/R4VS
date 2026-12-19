@@ -7,38 +7,60 @@ use std::path::{Path, PathBuf};
 
 const NAME: &str = if cfg!(windows) { "Rterm.exe" } else { "R" };
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug, PartialEq)]
 struct Install {
+    /// Empty when the folder does not name a version, as for an R found only through PATH.
     version: String,
     path: PathBuf,
     /// The R that starts while `r4vs.rPath` is empty.
     default: bool,
+    /// The R that `r4vs.rPath` selects, or the default without it.
+    current: bool,
 }
 
 /// Prints the installations as one JSON array, the default first and then newest first.
-pub(crate) fn print() -> io::Result<()> {
+/// `selected` is `r4vs.rPath`, listed even when no search finds it.
+pub(crate) fn print(selected: Option<PathBuf>) -> io::Result<()> {
     let default = on_path().or_else(registered);
+    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    let installs = listing(default, installed(), selected, same, |path| path.is_file());
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, &installs)?;
+    writeln!(out)
+}
+
+/// One entry per installation: the same R can appear under several names, for example through
+/// PATH and the registry, or a setting spelled with other slashes.
+fn listing(
+    default: Option<PathBuf>,
+    installed: Vec<PathBuf>,
+    selected: Option<PathBuf>,
+    same: impl Fn(&Path, &Path) -> bool,
+    exists: impl Fn(&Path) -> bool,
+) -> Vec<Install> {
     let mut installs: Vec<Install> = Vec::new();
-    for path in default.iter().cloned().chain(installed()) {
-        // The same R can appear under several names, for example through PATH and the registry.
-        let same = |other: &Install| match (path.canonicalize(), other.path.canonicalize()) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => other.path == path,
-        };
-        if !path.is_file() || installs.iter().any(same) {
+    for path in default.iter().chain(&installed).chain(&selected) {
+        if !exists(path) || installs.iter().any(|other| same(&other.path, path)) {
             continue;
         }
+        let is = |other: &Option<PathBuf>| other.as_deref().is_some_and(|other| same(other, path));
         installs.push(Install {
-            version: version(&path),
-            default: default.as_ref() == Some(&path),
-            path,
+            version: version(path),
+            default: is(&default),
+            current: if selected.is_some() {
+                is(&selected)
+            } else {
+                is(&default)
+            },
+            path: path.clone(),
         });
     }
     let others = usize::from(installs.first().is_some_and(|install| install.default));
     installs[others..].sort_by(|a, b| newer(&b.version, &a.version));
-    let mut out = io::stdout().lock();
-    serde_json::to_writer(&mut out, &installs)?;
-    writeln!(out)
+    installs
 }
 
 /// The R a bare `Rterm.exe` or `R` starts.
@@ -55,7 +77,9 @@ fn version(path: &Path) -> String {
         .filter_map(|folder| folder.file_name()?.to_str())
         .map(|name| name.strip_prefix("R-").unwrap_or(name))
         .find(|name| name.starts_with(|c: char| c.is_ascii_digit()) && name.contains('.'))
-        .unwrap_or("R")
+        // macOS names the architecture after the version, which R itself does not report.
+        .map(|name| name.split('-').next().unwrap_or(name))
+        .unwrap_or_default()
         .to_owned()
 }
 
@@ -130,7 +154,7 @@ fn reg(key: &str, every_version: bool) -> Option<String> {
 }
 
 /// The `InstallPath` values in `reg query` output, in order.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn install_paths(text: &str) -> Vec<PathBuf> {
     text.lines()
         .filter_map(|line| {
@@ -163,16 +187,60 @@ mod tests {
             (r"C:\Program Files\R\R-4.4.2\bin\x64\Rterm.exe", "4.4.2"),
             (
                 "/Library/Frameworks/R.framework/Versions/4.5-arm64/Resources/bin/R",
-                "4.5-arm64",
+                "4.5",
             ),
             ("/opt/R/4.6.2/bin/R", "4.6.2"),
-            ("/usr/bin/R", "R"),
+            ("/usr/bin/R", ""),
         ];
         for (path, expected) in cases {
             assert_eq!(version(Path::new(path)), expected, "{path}");
         }
         assert_eq!(newer("4.10.0", "4.9.1"), Ordering::Greater);
         assert_eq!(newer("4.5-arm64", "4.4.2"), Ordering::Greater);
+    }
+
+    #[test]
+    fn the_default_comes_first_then_newest_and_each_r_once() {
+        let path = |p: &str| PathBuf::from(p);
+        // Case and slashes differ the way a hand-written setting can.
+        let same = |a: &Path, b: &Path| {
+            a.to_string_lossy().to_lowercase().replace('\\', "/")
+                == b.to_string_lossy().to_lowercase().replace('\\', "/")
+        };
+        let listed = listing(
+            Some(path("/usr/bin/R")),
+            [
+                "/opt/R/4.4.2/bin/R",
+                "/opt/R/4.10.0/bin/R",
+                "/opt/R/gone/bin/R",
+                "/opt/R/4.6.2/bin/R",
+            ]
+            .map(path)
+            .to_vec(),
+            Some(path("/OPT/R/4.4.2/bin/R")),
+            same,
+            |p| !p.starts_with("/opt/R/gone"),
+        );
+        let summary: Vec<_> = listed
+            .iter()
+            .map(|i| (i.version.as_str(), i.default, i.current))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("", true, false),
+                ("4.10.0", false, false),
+                ("4.6.2", false, false),
+                ("4.4.2", false, true)
+            ]
+        );
+        // A selected R that no search finds is listed and current. Without one, the default is.
+        let own = listing(None, vec![], Some(path("/home/ana/r/bin/R")), same, |_| {
+            true
+        });
+        assert!(own[0].current && !own[0].default);
+        let plain = listing(Some(path("/usr/bin/R")), vec![], None, same, |_| true);
+        assert!(plain[0].current && plain[0].default);
     }
 
     #[test]

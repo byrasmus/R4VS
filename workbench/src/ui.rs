@@ -432,6 +432,9 @@ enum Message {
         request: Option<InputRequest>,
         #[serde(default, rename = "preserveDraft")]
         preserve_draft: bool,
+        // R stopped after a restart, so the Console keeps its lines, History and draft.
+        #[serde(default, rename = "keepConsole")]
+        keep_console: bool,
     },
     Directory {
         wd: Option<String>,
@@ -523,8 +526,9 @@ enum Message {
     Finished {
         id: u32,
         status: String,
-        #[serde(rename = "durationMs")]
-        duration_ms: u64,
+        // None when R ended before the command finished.
+        #[serde(default, rename = "durationMs")]
+        duration_ms: Option<u64>,
         #[serde(rename = "cpuMs")]
         cpu_ms: Option<u64>,
         #[serde(rename = "plotPages")]
@@ -589,6 +593,8 @@ struct Ui {
     installs: Vec<RInstall>,
     // The R a confirmed restart switches to. None restarts the current R.
     restart_path: Option<String>,
+    // The object count the confirmation names, which the host checks again.
+    restart_count: usize,
     expanded: Option<(String, String)>,
     plot_id: Option<usize>,
     sharing: bool,
@@ -1733,10 +1739,12 @@ fn set_directory(target: &'static str) {
     });
 }
 
-/// Moves focus to the next or previous item of an open menu that holds the focus.
+/// Moves focus to the next or previous item of an open menu, or to its first item.
 fn menu_step(menu: &str, down: bool) -> bool {
     let menu = el(menu);
-    let items = menu.query_selector_all("[role^='menuitem']").unwrap();
+    let items = menu
+        .query_selector_all("[role^='menuitem']:not([hidden], :disabled)")
+        .unwrap();
     let count = items.length();
     if menu.hidden() || count == 0 {
         return false;
@@ -1796,6 +1804,7 @@ fn open_restart(path: Option<String>) {
         ));
         el("restart-go-label").set_inner_text(&action);
         ui.restart_path = target.map(|install| install.path.clone());
+        ui.restart_count = ui.object_count;
     });
     el("restart-confirm").set_hidden(false);
     el("restart")
@@ -1935,7 +1944,11 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             // Focus moves into a menu the user just opened from its button.
             let active = el("r-version").owner_document().unwrap().active_element();
             if !el("r-menu").hidden() && active.as_deref() == Some(&*el("r-version")) {
-                menu_step("r-menu", true);
+                let current = el("r-list").query_selector("[aria-checked='true']").ok().flatten();
+                match current {
+                    Some(item) => drop(item.unchecked_into::<HtmlElement>().focus()),
+                    None => drop(menu_step("r-menu", true)),
+                }
             }
         }
         Message::Build(state) => build::update(state),
@@ -2019,6 +2032,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             interrupt_prompt,
             mut request,
             preserve_draft,
+            keep_console,
         } => {
             if phase == "switching" {
                 el("frame-status").set_inner_text("Loading…");
@@ -2124,6 +2138,8 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             // A build still waiting for Source belongs to the session it was started in.
             if ui.session != session {
                 ui.build = None;
+                // Another session can run another R, so its list is found again.
+                ui.installs.clear();
             }
             ui.session = session;
             if ui.ready {
@@ -2143,6 +2159,10 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             ui.clear_prompt();
             let status = el("state");
             status.set_title(&label);
+            // The bar shows readiness on the dropdown. A screen reader still hears that R started.
+            let started = phase == "ready"
+                && matches!(status.inner_text().as_str(), "Starting R…" | "Restarting R…");
+            status.class_list().toggle_with_force("announce", started).unwrap();
             status.set_inner_text(match phase.as_str() {
                 "starting" => "Starting R…",
                 "checking" => "Checking input…",
@@ -2159,6 +2179,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 "busy" => "Running…",
                 "restarting" => "Restarting R…",
                 // Ready shows the version on its dropdown, with the status dot.
+                "ready" if started => "R is ready",
                 "ready" => "",
                 _ => "",
             });
@@ -2194,7 +2215,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             disabled("execute", !ui.ready);
             if off || phase == "restarting" {
                 // A restart keeps the Console's lines, History and draft, like RStudio.
-                if off {
+                if off && !keep_console {
                     ui.history.clear();
                     ui.draft.clear();
                     ui.cursor = 0;
@@ -2226,10 +2247,10 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                     "Search above, or press F1 on a function in Source or the Console.",
                 ));
                 field("filter").set_value("");
-                if off && !preserve_draft {
+                if off && !preserve_draft && !keep_console {
                     set_input("");
                 }
-                if off {
+                if off && !keep_console {
                     el("log").set_inner_text("");
                 }
                 el("count").set_inner_text("0");
@@ -2255,7 +2276,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
         } => {
             if let Some(command) = ui.history.last_mut().filter(|command| command.id == id) {
                 command.status = status;
-                command.duration_ms = Some(duration_ms);
+                command.duration_ms = duration_ms;
                 command.cpu_ms = cpu_ms;
                 command.plot_pages = plot_pages;
                 if !el("history").hidden() {
@@ -2671,7 +2692,11 @@ fn keyboard(event: KeyboardEvent) {
         close_versions(false);
         return;
     }
-    if matches!(key.as_str(), "ArrowDown" | "ArrowUp") && menu_step("r-menu", key == "ArrowDown") {
+    if matches!(key.as_str(), "ArrowDown" | "ArrowUp")
+        && ["r-menu", "wd-menu"]
+            .iter()
+            .any(|menu| menu_step(menu, key == "ArrowDown"))
+    {
         event.prevent_default();
         return;
     }
@@ -2688,19 +2713,6 @@ fn keyboard(event: KeyboardEvent) {
         (_, "Escape") if !el("wd-menu").hidden() => close_directory(true),
         (_, "Escape") if !el("r-menu").hidden() => close_versions(true),
         (_, "Escape") if !el("restart-confirm").hidden() => close_restart(true),
-        ("wd-project" | "wd-source" | "wd-choose", "ArrowDown" | "ArrowUp") => {
-            let items = ["wd-project", "wd-source", "wd-choose"];
-            let at = items
-                .iter()
-                .position(|item| *item == id)
-                .unwrap_or_default();
-            let step = if key == "ArrowDown" {
-                1
-            } else {
-                items.len() - 1
-            };
-            focus(items[(at + step) % items.len()]);
-        }
         ("filter", "Escape") => {
             field("filter").set_value("");
             UI.with_borrow(Ui::environment);
@@ -2991,7 +3003,7 @@ pub fn mount() {
             el("state").set_inner_text("Restarting R…");
             send(Action::Restart {
                 session: &ui.session,
-                count: ui.object_count,
+                count: ui.restart_count,
                 path: ui.restart_path.as_deref(),
             });
         });

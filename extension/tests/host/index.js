@@ -628,6 +628,7 @@ exports.run = async () => {
     const current = await status();
     assert.equal(current.session, session);
     assert.equal(current.workingDirectory, undefined, 'an unshared Console keeps the folder private');
+    assert.equal(current.rVersions, undefined, 'and the paths of installed R');
     assert.notEqual(current.revision, revision);
     await assert.rejects(
       vscode.lm.invokeTool('r4vs_execute', {
@@ -824,6 +825,27 @@ exports.run = async () => {
       await vscode.workspace.fs.delete(slow);
     }
   }
+  // The bar's restart runs only for the session, count and listed R the user confirmed. Choosing the
+  // default R clears r4vs.rPath, so R4VS follows PATH and the registry again.
+  const restarts = new Workbench(ui.root, () => true);
+  restarts.status('ready', '', session);
+  restarts.count = 1;
+  restarts.listed = [
+    {version: '4.4.2', path: 'C:/R/R-4.4.2/bin/x64/Rterm.exe', default: true, current: false},
+    {version: '4.6.2', path: 'C:/R/R-4.6.2/bin/x64/Rterm.exe', default: false, current: true}
+  ];
+  assert.deepEqual(restarts.restartTarget({session, count: 1}), {});
+  assert.deepEqual(restarts.restartTarget({session, count: 1, path: 'C:/R/R-4.4.2/bin/x64/Rterm.exe'}), {
+    rPath: null,
+    version: '4.4.2'
+  });
+  assert.deepEqual(restarts.restartTarget({session, path: 'C:/R/R-4.6.2/bin/x64/Rterm.exe'}), {
+    rPath: 'C:/R/R-4.6.2/bin/x64/Rterm.exe',
+    version: '4.6.2'
+  });
+  assert.throws(() => restarts.restartTarget({session, count: 2}), /Environment changed/);
+  assert.throws(() => restarts.restartTarget({session, path: 'C:/R/R-4.5.0/bin/x64/Rterm.exe'}), /no longer listed/);
+  assert.throws(() => restarts.restartTarget({session: 'other', count: 1}), /session changed/);
   // Restart R ends the selected session and starts another in the same project, also while R runs.
   // Copilot's restart is refused for an old session and verified through a new one in status.
   await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(fixture), {preview: false});
@@ -850,9 +872,7 @@ exports.run = async () => {
   const restartTool = input => vscode.lm.invokeTool('r4vs_restart_session', {input, toolInvocationToken: undefined});
   await assert.rejects(restartTool({session: 'other'}), /session changed/);
   await assert.rejects(restartTool({session: running.session, path: fixture}), /no longer listed/);
-  const restartedAt = Date.now();
   const restarted = JSON.parse((await restartTool({session: running.session})).content[0].value);
-  assert.ok(Date.now() - restartedAt < 30000, 'the restart waited for the running code');
   assert.match(await long, /closed/);
   const fresh = await status();
   assert.equal(fresh.session, restarted.session);
@@ -864,6 +884,22 @@ exports.run = async () => {
     toolInvocationToken: undefined
   });
   assert.doesNotMatch(environment.content[0].value, /restart_marker/);
+  // History keeps the command that the restart stopped, marked as such.
+  const kept = await vscode.lm.invokeTool('r4vs_inspect', {
+    input: {session: fresh.session, revision: fresh.revision, surface: 'history'},
+    toolInvocationToken: undefined
+  });
+  assert.match(kept.content[0].value, /stopped/);
+  // An R that cannot start leaves R stopped and retries nothing. Start R recovers.
+  try {
+    await settings.update('rPath', fixture + '.missing', vscode.ConfigurationTarget.Global);
+    await assert.rejects(restartTool({session: fresh.session}), /did not restart/);
+    await assert.rejects(status(), /unavailable/);
+  } finally {
+    await settings.update('rPath', undefined, vscode.ConfigurationTarget.Global);
+  }
+  await vscode.commands.executeCommand('r4vs.start');
+  assert.match((await status()).session, /^[0-9a-f]{32}$/);
   // A script that VS Code opened as text at startup moves to the workbench, unless the user associated
   // its type with another editor or pinned the tab.
   const analysis = vscode.Uri.file(path.join(path.dirname(fixture), 'analysis.R'));

@@ -171,6 +171,18 @@ Owner decision 2026-12-18: a thread in the viewer library sets R's own interrupt
 4. A finished or replaced request, another session or a changed project rejects the interrupt. Nothing is interrupted by guess.
 5. Show the user interrupting a Copilot run, observed by Copilot as "Interrupted", and Copilot interrupting the user's `Sys.sleep` after confirmation, observed in the Console. Test denial, a stale request, a late interrupt after completion and that the next command runs normally.
 
+## Working directory in the Console bar
+
+R reports `getwd()` with every reply to code and its home folder once at start. The Console bar shows the folder in R's `~` form, with the full path in the title and the menu. The menu runs `setwd()` in the Console through the ordinary run path, so the call appears in Console and History like RStudio's Session menu. The host builds the call from the project folder, the saved script's folder or a folder chosen in the native dialog. It refuses an unsaved script, a non-file folder, a busy or paused R and a stale panel or session. Nothing else changes R's folder.
+
+### Copilot design
+
+1. *"Hvor står R?"*, *"sæt arbejdsmappen til scriptets mappe"*, *"read the csv next to my script"*. Copilot resolves "R" to the selected session and "my script" to the saved Source document from status.
+2. `r4vs_session_status` returns `workingDirectory` while the Console surface is shared. The folder path is all it reveals. Changing it is separately approved R execution.
+3. The UI and Copilot use the same visible `setwd("<absolute folder>")` through the run path. The user sees the call in the Console and the new folder in the bar. Copilot verifies the refreshed `workingDirectory`, not the tool's return.
+4. A new session clears the folder until R reports its own. A busy or paused R, a closed or replaced panel and an unsaved script refuse the change. Nothing is changed by guess.
+5. Open: show the user setting the folder from the bar, observed by Copilot in status, and Copilot running `setwd()` after approval, observed in the bar. The host test covers status, the unshared Console and every refusal. No signed-in Copilot trial has run.
+
 ## Current session protocol
 
 [main.rs](../runtime/src/main.rs) owns launch, process lifetime and the private session directory. [session.rs](../runtime/src/session.rs) owns the protocol, queue, prompt and the only writer to R. [session.R](../runtime/src/session.R) runs the parser and evaluation in that process. The [VS Code bridge](../extension/src/extension.ts) binds panels and native approvals to the same execution entry. The embedded Terminal has its own Rust PTY process and never receives R requests.

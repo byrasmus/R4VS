@@ -105,13 +105,15 @@ function(input) {
     inches <- c(width, height) / res
     format <- request$format
     if (format %in% c("png", "jpeg", "tiff")) agg(paste("export", toupper(format)))
-    if (identical(format, "svg") && !capabilities("cairo")) stop("SVG export needs an R build with cairo support.")
+    # The recording carries a transparent page, so each device paints white under it. pdf() cannot.
+    if (format %in% c("svg", "pdf") && !capabilities("cairo"))
+      stop(toupper(format), " export needs an R build with cairo support.")
     replay(function() switch(format,
       png = ragg::agg_png(path, width, height, units = "px", res = res, background = "white"),
       jpeg = ragg::agg_jpeg(path, width, height, units = "px", res = res, quality = 95),
       tiff = ragg::agg_tiff(path, width, height, units = "px", res = res, background = "white"),
       svg = grDevices::svg(path, inches[1], inches[2]),
-      pdf = grDevices::pdf(path, inches[1], inches[2], useDingbats = FALSE),
+      pdf = grDevices::cairo_pdf(path, inches[1], inches[2], bg = "white"),
       stop("Unsupported image format.")
     ), plot)
     list(path = normalizePath(path), bytes = file.size(path))

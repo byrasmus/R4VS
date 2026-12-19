@@ -369,6 +369,17 @@ test.suite('R sessions', {concurrency}, () => {
     });
     assert.ifError((await r.read()).result.error);
     assert.match(await fs.readFile(path.join(dir, 'p.svg'), 'utf8'), /width="576" height="384"/);
+    // A PDF page starts white under the transparent recording, like PNG and SVG.
+    r.send({
+      export: {plot: 'p1', format: 'pdf', width: 1200, height: 800, scale: dpi / 96, path: path.join(dir, 'p.pdf')}
+    });
+    assert.ifError((await r.read()).result.error);
+    const pdf = await fs.readFile(path.join(dir, 'p.pdf'));
+    const content = pdf.indexOf('stream\n') + 7;
+    const page = require('node:zlib')
+      .inflateSync(pdf.subarray(content, pdf.indexOf('endstream', content)))
+      .toString();
+    assert.match(page, /^[^\n]*\nq\n1 1 1 rg [^\n]*\n0 0 576 384 re f\n/);
     r.send({forget: {plot: 'p1'}});
     assert.ifError((await r.read()).result.error);
     r.send({render: {plot: 'p1', width: 10, height: 10, scale: 1}});

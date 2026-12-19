@@ -1556,7 +1556,7 @@ impl Ui {
         el("clear-env").set_title(if self.debug_scope.is_some() {
             "Clear Environment is unavailable while R is paused"
         } else if self.partial {
-            "Clear Environment · waiting for R to list every object"
+            "Clear Environment · R has not listed every object"
         } else if !self.ready {
             "Clear Environment · waiting for R"
         } else {
@@ -2233,16 +2233,20 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 ui.source.attached = names;
                 ui.check_attached();
             }
+            let listed = objects.is_some();
             if let Some(mut rows) = objects {
                 rows.sort_unstable_by(|a, b| a.name.cmp(&b.name));
                 ui.objects = rows;
-                ui.partial = count > ui.objects.len();
                 ui.live_functions();
-                el("count").set_inner_text(&if count > ui.objects.len() {
-                    format!("{} / {count}", ui.objects.len())
-                } else {
-                    count.to_string()
-                });
+            }
+            let partial = count > ui.objects.len();
+            el("count").set_inner_text(&if partial {
+                format!("{} / {count}", ui.objects.len())
+            } else {
+                count.to_string()
+            });
+            if listed || partial != ui.partial {
+                ui.partial = partial;
                 ui.environment();
             }
         }

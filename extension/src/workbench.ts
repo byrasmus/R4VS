@@ -859,10 +859,8 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     if (!(path.extname(uri.path).toLowerCase() in fileTypes))
       throw new Error('R4VS shows PNG, JPEG, SVG, PDF and TIFF files.');
     const open = this.fileView(uri);
-    if (open) {
-      open.reveal(open.viewColumn);
-      return this.reloadFile(open);
-    }
+    // An export into an open file has already reloaded its tab.
+    if (open) return open.reveal(open.viewColumn);
     if (!doc || !this.belongs(doc)) throw new Error('Open an R script of this project to show files beside it.');
     const source = [...this.panels].find(([panel, owner]) => owner === doc && panel.visible);
     const panel = vscode.window.createWebviewPanel(
@@ -1921,8 +1919,11 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     // The last page of the run is selected. An earlier page is drawn only when shown.
     if (pages?.length || (plot && image && render)) this.selectPlot(this.plots.length - 1);
     else this.renderPlots();
+    // A changed count alone can leave the listed objects incomplete, which disables Clear.
+    const counted = count !== this.count;
     this.count = count;
-    if (objects || attached) this.broadcast({type: 'snapshot', snapshot: this.snapshot, objects, count, attached});
+    if (objects || attached || counted)
+      this.broadcast({type: 'snapshot', snapshot: this.snapshot, objects, count, attached});
     if (help) this.broadcast({type: 'help', ...help});
     if (table) {
       const doc = source ?? [...this.panels.values()].find(this.belongs);

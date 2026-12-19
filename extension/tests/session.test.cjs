@@ -278,7 +278,23 @@ test.suite('R sessions', {concurrency}, () => {
   test('an interrupt stops only the running request it names and R stays usable', {timeout: 60000}, async t => {
     const r = await start(t);
     assert.equal(r.interrupt, '', 'the viewer library opened its interrupt channel');
-    const pause = () => new Promise(resolve => setTimeout(resolve, 300));
+    const fs = require('node:fs/promises');
+    const dir = await fs.mkdtemp(path.join(require('node:os').tmpdir(), 'r4vs-interrupt-'));
+    t.after(() => fs.rm(dir, {recursive: true, force: true}));
+    // Let R signal entry into the evaluated code even on a loaded host.
+    async function running(name, code, origin = 'user') {
+      const watcher = require('node:fs').watch(dir);
+      try {
+        const started = once(watcher, 'change', {signal: AbortSignal.timeout(15000)});
+        const marker = JSON.stringify(path.join(dir, name));
+        const id = r.send(code(`invisible(file.create(${marker}))`), origin);
+        await started;
+        assert.ok(existsSync(path.join(dir, name)));
+        return id;
+      } finally {
+        watcher.close();
+      }
+    }
     const interrupted = async (id, origin = 'user', expected = /^Interrupted$/) => {
       const started = performance.now();
       r.send({interrupt: id}, origin);
@@ -301,14 +317,12 @@ test.suite('R sessions', {concurrency}, () => {
     r.send('cat(exists("missed"), Sys.getpid())');
     assert.equal((await r.read()).output, 'FALSE ' + r.pid);
 
-    let loop = r.send('step <- 0; repeat step <- step + 1');
-    await pause();
+    let loop = await running('loop', signal => `step <- 0; repeat {step <- step + 1; if (step == 1) ${signal}}`);
     t.diagnostic('R loop interrupt: ' + (await interrupted(loop)).toFixed(1) + ' ms');
     r.send('cat(step > 0, Sys.getpid())');
     assert.equal((await r.read()).output, 'TRUE ' + r.pid, 'the loop ran and the same R answers');
 
-    const sleep = r.send('Sys.sleep(30); slept <- TRUE');
-    await pause();
+    const sleep = await running('sleep', signal => `${signal}; Sys.sleep(30); slept <- TRUE`);
     r.send({interrupt: sleep}, 'agent');
     assert.equal((await r.read()).rejected, 'Copilot can only interrupt its own request');
     r.send({interrupt: loop});
@@ -317,8 +331,7 @@ test.suite('R sessions', {concurrency}, () => {
     r.send('cat(exists("slept"))', 'agent');
     assert.equal((await r.read()).output, 'FALSE');
 
-    loop = r.send('agent_step <- 0; repeat agent_step <- agent_step + 1', 'agent');
-    await pause();
+    loop = await running('agent', signal => `${signal}; repeat {}`, 'agent');
     await interrupted(loop, 'agent');
 
     // An interrupt that reaches R after its request finished must not touch the next one.

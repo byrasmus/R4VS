@@ -56,7 +56,9 @@ test(
       !process.env.RSTUDIO_PANDOC
     )
       return t.skip('Pandoc is required on the workspace host.');
-    const draft = await render('draft', doc.replace('print(6*7)', 'stop("should not run")'), 'draft');
+    const sample = 'print(6 * 7)';
+    assert.ok(doc.includes(sample), 'The report must contain the sample expression being replaced');
+    const draft = await render('draft', doc.replace(sample, 'stop("should not run")'), 'draft');
     assert.match(draft, /Opgørelse/);
     assert.match(draft, /<mfrac>/);
     assert.doesNotMatch(draft, /data:image/);
@@ -72,9 +74,9 @@ test(
     const cached = await render('reuse', doc.replace('Resultater', 'Ny tekst'), 'cached');
     assert.match(cached, /Ny tekst/);
     assert.match(cached, /\[1\] 42/);
-    for (const changed of [doc.replace('6*7', '13*8'), doc.replace('Opgørelse', 'Anden titel')])
+    for (const changed of [doc.replace(sample, 'print(13 * 8)'), doc.replace('Opgørelse', 'Anden titel')])
       assert.doesNotMatch(await render('reuse', changed, 'changed'), /data:image|\[1\] 42/);
-    const error = await render('data', doc.replace('print(6*7)', 'stop("quiet please")'), 'error');
+    const error = await render('data', doc.replace(sample, 'stop("quiet please")'), 'error');
     assert.match(error, /Line 9.*sample[^]*quiet please/);
     assert.doesNotMatch(error, /Opgørelse/);
     const inline = 'Value `r 6*7`';
@@ -93,7 +95,7 @@ test(
       send(
         'data',
         doc.replace(
-          'print(6*7)',
+          sample,
           'rscript <- file.path(R.home("bin"), if (.Platform$OS.type == "windows") "Rscript.exe" else "Rscript"); ' +
             'child <- processx::process$new(rscript, c("-e", "Sys.sleep(600)"), stdout = "", cleanup = FALSE); ' +
             'file.create(paste0("running-", child$get_pid())); Sys.sleep(600)'

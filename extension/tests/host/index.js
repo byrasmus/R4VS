@@ -211,6 +211,17 @@ exports.run = async () => {
     assert.ok(
       trial.callback(owner, {id: 6, prompt: 1, kind: 'debug', question: 'Browse[1]>', segment: 'værdi', scope})
     );
+    // A stop is shared only from the focused, visible pane, and VS Code moves focus asynchronously.
+    const focused = webview =>
+      webview.active && webview.visible
+        ? Promise.resolve()
+        : new Promise(resolve => {
+            const watch = webview.onDidChangeViewState(
+              () => webview.active && webview.visible && (watch.dispose(), resolve())
+            );
+            webview.reveal(undefined, false);
+          });
+    await focused(panel);
     const paused = trial.debugStop;
     assert.equal(paused.output, 'værdi');
     assert.equal(trial.panelState(undefined).request, undefined);
@@ -244,11 +255,13 @@ exports.run = async () => {
     assert.ok(
       trial.callback(sourceOwner, {id: 7, prompt: 1, kind: 'debug', question: 'Browse[1]>', segment: '42', scope})
     );
+    await focused(panel);
     const beforeEdit = trial.debugStop;
     const edit = trial.editSource(source, new vscode.Range(0, 0, 0, 1), '#', panel);
     assert.equal(trial.debugStop, undefined);
     assert.throws(() => beforeEdit.send('n'), /moved/);
     assert.ok(await edit);
+    await focused(panel);
     const selectedStop = trial.debugStop;
     assert.notEqual(beforeEdit.stop, selectedStop.stop);
     assert.equal(selectedStop.output, '42');

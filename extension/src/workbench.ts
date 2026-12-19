@@ -615,6 +615,22 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     return `Share the count, expanded name and ${this.objects.length} object descriptions, including field names and function arguments. Sample values stay local.`;
   }
 
+  /** The rm() call the user confirmed, or a refusal when the Environment they saw is no longer current. */
+  clearCode(message: Record<string, unknown>, panel: vscode.WebviewPanel, doc: vscode.TextDocument) {
+    const hidden = message.hidden === true;
+    const count = this.objects.filter(o => hidden || !o.name.startsWith('.')).length;
+    if (
+      this.state.phase !== 'ready' ||
+      message.session !== this.state.session ||
+      !this.connected(panel, doc) ||
+      (message.command ?? undefined) !== this.history.at(-1)?.id ||
+      this.count !== this.objects.length ||
+      message.count !== count
+    )
+      throw new Error('Environment changed. Nothing was removed. Review it and clear again.');
+    return hidden ? 'rm(list = ls(all.names = TRUE))' : 'rm(list = ls())';
+  }
+
   checkObject(name: string) {
     const index = this.objects.findIndex(item => item.name === name);
     if (index < 0) throw new Error('Object unavailable in this Environment window.');
@@ -1632,18 +1648,8 @@ export class Workbench implements vscode.CustomTextEditorProvider {
           }
           // Like RStudio, Clear runs rm() in the Console, so History, Copilot and the user see the
           // same command. The confirmed count must still describe this session's objects.
-          case 'clearEnvironment': {
-            const hidden = message.hidden === true;
-            const count = this.objects.filter(o => hidden || !o.name.startsWith('.')).length;
-            if (
-              this.state.phase !== 'ready' ||
-              message.session !== this.state.session ||
-              !this.connected(panel, doc) ||
-              (message.command ?? undefined) !== this.history.at(-1)?.id ||
-              message.count !== count
-            )
-              throw new Error('Environment changed. Nothing was removed. Review it and clear again.');
-            await this.run(hidden ? 'rm(list = ls(all.names = TRUE))' : 'rm(list = ls())', doc, message.session, panel);
+          case 'clearEnvironment':
+            await this.run(this.clearCode(message, panel, doc), doc, message.session, panel);
             break;
           }
           case 'reference': {
@@ -1789,6 +1795,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
 
   private page(web: vscode.Webview, view: 'workbench' | 'zoom') {
     const asset = (file: string) => web.asWebviewUri(vscode.Uri.joinPath(this.root, file));
+        if (message?.type === 'clearEnvironment' && this.panels.has(panel)) send(this.panelState(panel));
     const nonce = randomBytes(16).toString('hex');
     const terminal =
       view === 'workbench' ? `<link rel="stylesheet" href="${asset('node_modules/@xterm/xterm/css/xterm.css')}">` : '';

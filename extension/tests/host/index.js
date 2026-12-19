@@ -265,6 +265,31 @@ exports.run = async () => {
     viewer.selectSource(panel, range);
     assert.equal(viewer.sourceId, undefined, 'a non-Source tab cannot supply a Source selection');
     assert.throws(() => viewer.sourceTarget(viewer.sourceRevision), /changed Source selection/);
+    // Clear Environment runs only on the exact, complete Environment the user confirmed.
+    const clear = new Workbench(ui.root, () => true);
+    clear.panels.set(panel, source);
+    clear.status('ready', '', session);
+    const listed = {type: 'command', id: 9, origin: 'user', text: 'a <- 1', started: '', status: 'running'};
+    clear.log(listed);
+    clear.finish(listed, 'completed', 1, {cpuMs: 0});
+    clear.update({objects: [{name: 'a'}, {name: '.b'}], count: 2}, undefined, listed);
+    const confirmed = {session, command: 9, count: 1};
+    assert.equal(clear.clearCode(confirmed, panel, source), 'rm(list = ls())');
+    assert.equal(
+      clear.clearCode({...confirmed, hidden: true, count: 2}, panel, source),
+      'rm(list = ls(all.names = TRUE))'
+    );
+    for (const stale of [{count: 2}, {command: 8}, {session: 'other'}])
+      assert.throws(() => clear.clearCode({...confirmed, ...stale}, panel, source), /Nothing was removed/);
+    assert.throws(() => clear.clearCode(confirmed, {}, source), /Nothing was removed/);
+    clear.update({objects: [{name: 'a'}], count: 2}, undefined, listed);
+    assert.throws(
+      () => clear.clearCode(confirmed, panel, source),
+      /Nothing was removed/,
+      'a partial list is not the Environment'
+    );
+    clear.status('busy', 'R', session);
+    assert.throws(() => clear.clearCode(confirmed, panel, source), /Nothing was removed/);
     assert.equal(viewer.sourceText(source, range).code, code);
     viewer.selectSource(panel);
     const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(fixture));

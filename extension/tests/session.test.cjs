@@ -227,7 +227,11 @@ test.suite('R sessions', {concurrency}, () => {
     assert.deepEqual(full[0].cells, ['0.30000000000000004', '0.33333333333333331', '1e-300']);
     assert.equal(full[1].cells[0], '0.30000000000000004-0.33333333333333331i');
     r.send({table: window});
-    assert.deepEqual((await r.read()).result.table.columns[0].cells, grid, 'the grid keeps 15 digits after a full read');
+    assert.deepEqual(
+      (await r.read()).result.table.columns[0].cells,
+      grid,
+      'the grid keeps 15 digits after a full read'
+    );
   });
 
   test('full reads reuse the displayed conversion until execution invalidates it', async t => {
@@ -419,7 +423,11 @@ test.suite('R sessions', {concurrency}, () => {
       const start = at + 7;
       if (pdf.subarray(at - 3, at).toString() === 'end') continue;
       try {
-        streams.push(require('node:zlib').inflateSync(pdf.subarray(start, pdf.indexOf('endstream', start))).toString());
+        streams.push(
+          require('node:zlib')
+            .inflateSync(pdf.subarray(start, pdf.indexOf('endstream', start)))
+            .toString()
+        );
       } catch {}
     }
     assert.ok(

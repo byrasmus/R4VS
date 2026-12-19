@@ -88,7 +88,9 @@ enum Action<'a> {
         open: bool,
     },
     #[serde(rename = "openFile")]
-    OpenFile { scale: f64 },
+    OpenFile {
+        scale: f64,
+    },
     #[serde(rename = "copyPlot")]
     CopyPlot {
         id: usize,
@@ -1543,7 +1545,10 @@ impl Ui {
         let button = el("clear-env");
         let had_focus =
             button.owner_document().unwrap().active_element().as_deref() == Some(&*button);
-        disabled("clear-env", blocked || self.partial || self.objects.is_empty());
+        disabled(
+            "clear-env",
+            blocked || self.partial || self.objects.is_empty(),
+        );
         if had_focus && self.objects.is_empty() {
             focus("objects");
         }

@@ -88,10 +88,7 @@ enum Action<'a> {
         open: bool,
     },
     #[serde(rename = "openFile")]
-    OpenFile {
-        page: usize,
-        scale: f64,
-    },
+    OpenFile { scale: f64 },
     #[serde(rename = "copyPlot")]
     CopyPlot {
         id: usize,
@@ -2860,7 +2857,6 @@ pub fn mount() {
     report::mount();
     build::mount();
     export::mount();
-    file::mount();
     listen(&el("input"), "input", |_: web_sys::Event| {
         let session = el("session");
         session.set_scroll_top(session.scroll_height());

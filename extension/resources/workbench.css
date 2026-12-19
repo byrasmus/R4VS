@@ -263,7 +263,6 @@ button[aria-disabled='true'] {
   outline-offset: -1px;
 }
 #next svg,
-#file-next svg,
 #forward svg,
 #later svg {
   transform: rotate(180deg);
@@ -333,15 +332,6 @@ textarea {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-#file-pages {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex: none;
-}
-#file-pages[hidden] {
-  display: none;
 }
 #file-stage {
   flex: 1;

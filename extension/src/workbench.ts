@@ -168,7 +168,7 @@ const folderLabel = (folder: vscode.Uri) => {
   return [root.name, ...path.relative(root.uri.fsPath, folder.fsPath).split(path.sep).filter(Boolean)].join('/');
 };
 // A file shown in the Source pane. The webview draws PNG, JPEG and SVG itself.
-// The runtime draws one page of a PDF or TIFF, so neither waits on R.
+// The runtime draws a PDF or TIFF, so neither waits on R.
 const fileTypes: Record<string, string | undefined> = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -183,8 +183,6 @@ type FileView = {
   generation: number;
   child?: ChildProcess;
   loading: boolean;
-  page: number;
-  pages: number;
   bytes?: number;
   image?: Uint8Array;
   mime?: string;
@@ -200,11 +198,11 @@ const fileSize = (bytes: number) =>
     : bytes < 1048576
       ? `${(bytes / 1024).toFixed(1)} KB`
       : `${(bytes / 1048576).toFixed(1)} MB`;
-// One page from the runtime: a JSON header line with the page count and CSS size, then the PNG.
-function drawFile(root: vscode.Uri, file: string, page: number, scale: number, started: (child: ChildProcess) => void) {
+// The runtime's drawing: a JSON header line with the CSS size, then the PNG.
+function drawFile(root: vscode.Uri, file: string, scale: number, started: (child: ChildProcess) => void) {
   const binary = vscode.Uri.joinPath(root, 'out', process.platform === 'win32' ? 'r4vs-runtime.exe' : 'r4vs-runtime');
-  return new Promise<{pages: number; width: number; height: number; image: Uint8Array}>((resolve, reject) => {
-    const child = spawn(binary.fsPath, ['--file', file, String(page), String(scale)], {
+  return new Promise<{width: number; height: number; image: Uint8Array}>((resolve, reject) => {
+    const child = spawn(binary.fsPath, ['--file', file, String(scale)], {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true
     });
@@ -224,7 +222,11 @@ function drawFile(root: vscode.Uri, file: string, page: number, scale: number, s
     child.on('close', (code, signal) => {
       if (signal) return reject(new Error('Cancelled.'));
       if (code !== 0) return reject(new Error(error.trim() || 'R4VS could not draw this file.'));
-      resolve({...JSON.parse(header), image: bytesView(Buffer.concat(parts))});
+      try {
+        resolve({...JSON.parse(header), image: bytesView(Buffer.concat(parts))});
+      } catch {
+        reject(new Error('R4VS could not read the drawing of this file.'));
+      }
     });
   });
 }
@@ -870,7 +872,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       {retainContextWhenHidden: true}
     );
     panel.iconPath = new vscode.ThemeIcon(uri.path.toLowerCase().endsWith('.pdf') ? 'file-pdf' : 'file-media');
-    this.fileViews.set(panel, {uri, generation: 0, loading: true, page: 0, pages: 1});
+    this.fileViews.set(panel, {uri, generation: 0, loading: true});
     this.connect(doc, panel, 'file');
   }
 
@@ -883,7 +885,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   }
 
   private fileMessage(panel: vscode.WebviewPanel) {
-    const {uri, loading, page, pages, bytes, image, mime, width, height, error} = this.fileViews.get(panel)!;
+    const {uri, loading, bytes, image, mime, width, height, error} = this.fileViews.get(panel)!;
     const format = path.extname(uri.path).slice(1).toUpperCase();
     return {
       type: 'file',
@@ -891,8 +893,6 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       folder: folderLabel(vscode.Uri.joinPath(uri, '..')),
       detail: [format, bytes === undefined ? '' : fileSize(bytes)].filter(Boolean).join(' · '),
       loading,
-      page,
-      pages,
       // The page keeps the last image while this one loads.
       image: loading ? undefined : image,
       mime,
@@ -902,7 +902,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     };
   }
 
-  private loadFile(panel: vscode.WebviewPanel, page: unknown, scale: unknown) {
+  private loadFile(panel: vscode.WebviewPanel, scale: unknown) {
     const view = this.fileViews.get(panel);
     if (!view) return;
     const generation = ++view.generation;
@@ -913,23 +913,17 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       void panel.webview.postMessage(this.fileMessage(panel));
     };
     const read = async () => {
-      if (
-        !Number.isInteger(page) ||
-        (page as number) < 0 ||
-        typeof scale !== 'number' ||
-        !(scale >= 0.25 && scale <= 8)
-      )
-        throw new Error('Invalid page or scale.');
+      if (typeof scale !== 'number' || !(scale >= 0.25 && scale <= 8)) throw new Error('Invalid scale.');
       const {size} = await vscode.workspace.fs.stat(view.uri);
       const mime = fileTypes[path.extname(view.uri.path).toLowerCase()];
       if (mime) {
         const image = bytesView(await vscode.workspace.fs.readFile(view.uri));
-        return {bytes: size, image, mime, page: 0, pages: 1, width: undefined, height: undefined};
+        return {bytes: size, image, mime, width: undefined, height: undefined};
       }
       if (view.uri.scheme !== 'file')
         throw new Error('R4VS draws PDF and TIFF files from a folder on the workspace host only.');
-      const drawn = await drawFile(this.root, view.uri.fsPath, page as number, scale, child => (view.child = child));
-      return {bytes: size, mime: 'image/png', page: page as number, ...drawn};
+      const drawn = await drawFile(this.root, view.uri.fsPath, scale, child => (view.child = child));
+      return {bytes: size, mime: 'image/png', ...drawn};
     };
     read().then(done, error => done({error: error instanceof Error ? error.message : String(error)}));
   }
@@ -1034,13 +1028,22 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     if (this.selectionRevision !== message.id || this.plots[this.plotIndex] !== current)
       throw new Error('Plot changed. Nothing was exported.');
     await this.exportPlot(current, format, size, file, 'user', command => this.run(command, doc, this.state.session));
-    if (message.open === true) this.showFile(file, doc);
+    if (message.open === true)
+      try {
+        this.showFile(file, doc);
+      } catch (error) {
+        // The file is saved, so the dialog closes and the status says why no tab opened.
+        const reason = error instanceof Error ? error.message : String(error);
+        this.broadcast({type: 'plotStatus', text: `Saved ${name}, but it could not be opened. ${reason}`});
+      }
     return {};
   }
 
-  private chosenFolder?: vscode.Uri;
+  // The folder chosen with Browse, for each project. Another project starts in its own folder.
+  private chosenFolders = new Map<string, vscode.Uri>();
   private plotFolder(doc: vscode.TextDocument) {
-    return this.chosenFolder ?? vscode.workspace.getWorkspaceFolder(doc.uri)?.uri ?? vscode.Uri.joinPath(doc.uri, '..');
+    const project = vscode.workspace.getWorkspaceFolder(doc.uri)?.uri ?? vscode.Uri.joinPath(doc.uri, '..');
+    return this.chosenFolders.get(project.toString()) ?? project;
   }
 
   private async plotAction(message: {action: string; id: number}, doc: vscode.TextDocument) {
@@ -1488,7 +1491,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             }
             break;
           case 'openFile':
-            if (kind === 'file') this.loadFile(panel, message.page, message.scale);
+            if (kind === 'file') this.loadFile(panel, message.scale);
             break;
           case 'exportFolder': {
             if (!this.belongs(doc)) return;
@@ -1505,7 +1508,8 @@ export class Workbench implements vscode.CustomTextEditorProvider {
               // R writes on the workspace host. A folder on another file system would be elsewhere.
               if (picked && picked.scheme !== home.scheme)
                 return send({type: 'exported', error: 'Choose a folder in the workspace file system.'});
-              if (picked) this.chosenFolder = picked;
+              const project = vscode.workspace.getWorkspaceFolder(doc.uri)?.uri ?? vscode.Uri.joinPath(doc.uri, '..');
+              if (picked) this.chosenFolders.set(project.toString(), picked);
             }
             send({type: 'exportFolder', label: folderLabel(this.plotFolder(doc))});
             break;

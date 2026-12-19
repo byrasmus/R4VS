@@ -286,6 +286,32 @@ exports.run = async () => {
     );
     clear.status('busy', 'R', session);
     assert.throws(() => clear.clearCode(confirmed, panel, source), /Nothing was removed/);
+    // A saved file opens as its own tab in the script's column, keeps one tab and lets go on close.
+    const shower = new Workbench(ui.root, () => true);
+    const script = vscode.window.createWebviewPanel('r4vs.data', 'script', vscode.ViewColumn.One);
+    shower.panels.set(script, source);
+    const saved = vscode.Uri.file(path.join(require('node:os').tmpdir(), `r4vs-host-${process.pid}.png`));
+    await vscode.workspace.fs.writeFile(saved, Buffer.from('89504e470d0a1a0a', 'hex'));
+    try {
+      const fileTabs = () =>
+        vscode.window.tabGroups.all
+          .flatMap(group => group.tabs)
+          .filter(tab => tab.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith('r4vs.file'));
+      shower.showFile(saved, source);
+      assert.deepEqual(
+        fileTabs().map(tab => [tab.label, tab.group.viewColumn]),
+        [[path.basename(saved.fsPath), script.viewColumn]]
+      );
+      shower.showFile(saved, source);
+      assert.equal(fileTabs().length, 1, 'opening the file again reuses its tab');
+      assert.throws(() => shower.showFile(vscode.Uri.file('notes.txt'), source), /PNG, JPEG, SVG, PDF and TIFF/);
+      [...shower.fileViews.keys()][0].dispose();
+      assert.equal(shower.fileViews.size, 0);
+      assert.equal(fileTabs().length, 0);
+    } finally {
+      script.dispose();
+      await vscode.workspace.fs.delete(saved);
+    }
     const range = {version: source.version, start: prefix.length, end: prefix.length + code.length};
     viewer.selectSource(panel, range);
     assert.equal(viewer.sourceId, undefined, 'a non-Source tab cannot supply a Source selection');

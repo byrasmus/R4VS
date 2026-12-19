@@ -220,6 +220,8 @@ function(input) {
         } else if (inherits(value, "summary.lm")) kind[i] <- "summary.lm"
         else if (inherits(value, "glm")) kind[i] <- "glm"
         else if (inherits(value, "lm")) kind[i] <- "lm"
+        # RStudio shows a list as `List of 5`.
+        if (kind[i] == "list") sizes[i] <- length(value)
       }
     }
     data.frame(name = keys, kind, rows, cols, preview, sample, length = sizes, stringsAsFactors = FALSE)

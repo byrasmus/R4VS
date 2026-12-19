@@ -182,6 +182,13 @@ test.suite('R sessions', {concurrency}, () => {
     assert.equal(result.objects.find(o => o.name === 'f').preview, '(x, `a, b`, ...)');
   });
 
+  test('a list reports its length so Environment shows List of n', async t => {
+    const r = await start(t);
+    r.send('l <- list(a = 1, b = "x", 3)');
+    const list = (await r.read()).result.objects.find(o => o.name === 'l');
+    assert.deepEqual([list.kind, list.length, list.preview], ['list', 3, 'a, b, ']);
+  });
+
   test('full reads refuse changing bindings before invoking them', async t => {
     const r = await start(t);
     r.send(

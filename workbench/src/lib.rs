@@ -432,7 +432,7 @@ pub(crate) fn rename(name: &str, format: &str) -> String {
     format!("{stem}.{}", extension(format))
 }
 
-/// The type and length part of RStudio's one-line value: `int [1:100]`, `chr`, `num(0)`.
+/// The type and length part of RStudio's one-line value: `int [1:100]`, `chr`, `num(0)`, `List of 5`.
 /// `length` is `None` where the row already names it, as in a data frame's `str()` rows.
 fn r_type(kind: &str, length: Option<u64>) -> String {
     let short = match kind {
@@ -446,6 +446,7 @@ fn r_type(kind: &str, length: Option<u64>) -> String {
         other => other,
     };
     match length {
+        Some(n) if kind == "list" => format!("List of {n}"),
         Some(0) => format!("{short}(0)"),
         Some(n) if n > 1 => format!("{short} [1:{n}]"),
         _ => short.to_owned(),
@@ -833,6 +834,9 @@ mod tests {
         assert_eq!(r_type("double", Some(0)), "num(0)");
         assert_eq!(r_type("factor", None), "fct");
         assert_eq!(r_type("Date", None), "Date");
+        assert_eq!(r_type("list", Some(5)), "List of 5");
+        assert_eq!(r_type("list", Some(0)), "List of 0");
+        assert_eq!(r_type("list", None), "list");
     }
     #[test]
     fn new_commands_keep_the_recalled_position_until_prompt_submission() {

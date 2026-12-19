@@ -297,9 +297,16 @@ exports.run = async () => {
         vscode.window.tabGroups.all
           .flatMap(group => group.tabs)
           .filter(tab => tab.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith('r4vs.file'));
+      // Tab groups update after the panel opens or closes.
+      const tabs = count =>
+        new Promise(resolve => {
+          const check = () => fileTabs().length === count && (watch.dispose(), resolve(fileTabs()));
+          const watch = vscode.window.tabGroups.onDidChangeTabs(check);
+          check();
+        });
       shower.showFile(saved, source);
       assert.deepEqual(
-        fileTabs().map(tab => [tab.label, tab.group.viewColumn]),
+        (await tabs(1)).map(tab => [tab.label, tab.group.viewColumn]),
         [[path.basename(saved.fsPath), script.viewColumn]]
       );
       shower.showFile(saved, source);
@@ -307,7 +314,7 @@ exports.run = async () => {
       assert.throws(() => shower.showFile(vscode.Uri.file('notes.txt'), source), /PNG, JPEG, SVG, PDF and TIFF/);
       [...shower.fileViews.keys()][0].dispose();
       assert.equal(shower.fileViews.size, 0);
-      assert.equal(fileTabs().length, 0);
+      await tabs(0);
     } finally {
       script.dispose();
       await vscode.workspace.fs.delete(saved);

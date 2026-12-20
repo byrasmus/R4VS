@@ -60,6 +60,33 @@ exports.run = async () => {
   if (process.platform === 'win32') assert.match(workingDirectory, /^[A-Z]:\//);
   assert.deepEqual(directoryChoices, {project: workingDirectory, source: workingDirectory});
   assert.equal(busy, false);
+  // Hold a real status lookup across revocation. No installation path from the
+  // old permission may leave the extension, even if discovery already finished.
+  const installs = Workbench.prototype.rInstalls;
+  const discovery = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const shared = settings.inspect('sharedSurfaces').globalValue;
+  try {
+    Workbench.prototype.rInstalls = async function () {
+      const versions = await installs.call(this);
+      discovery.resolve();
+      await release.promise;
+      return versions;
+    };
+    const pendingStatus = status();
+    await Promise.race([discovery.promise, pendingStatus.then(() => assert.fail('Expected installation lookup'))]);
+    await settings.update('sharedSurfaces', [], vscode.ConfigurationTarget.Global);
+    release.resolve();
+    await assert.rejects(pendingStatus, /Refresh session status/);
+    const privateStatus = await status();
+    assert.equal(privateStatus.session, session);
+    for (const key of ['workingDirectory', 'rVersions', 'view', 'plot', 'page', 'total', 'drawingCodeAvailable'])
+      assert.equal(key in privateStatus, false, key);
+  } finally {
+    release.resolve();
+    Workbench.prototype.rInstalls = installs;
+    await settings.update('sharedSurfaces', shared, vscode.ConfigurationTarget.Global);
+  }
   // VS Code enumerates contributed tools even when their Chat condition is false.
   await assert.rejects(
     vscode.lm.invokeTool('r4vs_debug', {

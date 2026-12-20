@@ -773,12 +773,18 @@ export function activate(context: vscode.ExtensionContext) {
       await stop();
     }),
     vscode.lm.registerTool('r4vs_session_status', {
-      invoke: async () => {
+      invoke: async (_, token) => {
         const session = toolSession();
+        const approval = approvalRevision;
         // A build and a document preview run in their own processes, so their state is current
         // even while R is busy.
         const sharedSurfaces = settings().get<string[]>('sharedSurfaces');
+        const versions = ui.waitingFor ? undefined : await rVersions(sharedSurfaces);
         const packageBuild = sharedSurfaces?.includes('build') ? await build.refresh() : undefined;
+        // Discovery can outlive a permission change or a session switch. Read
+        // all live targets together after the last await.
+        if (token.isCancellationRequested || approval !== approvalRevision || session !== toolSession())
+          throw new Error('R session or sharing changed. Refresh session status.');
         const preview = sharedSurfaces?.includes('source') ? ui.report?.status : undefined;
         if (ui.waitingFor) {
           const target = sharedSurfaces?.includes('console') ? ui.debugStop : undefined;
@@ -800,24 +806,25 @@ export function activate(context: vscode.ExtensionContext) {
             busy: true,
             operations: [...pending.values()].map(({operation, origin}) => ({operation, origin})),
             // A restart is how a user leaves code that never returns, so it stays available.
-            rVersions: await rVersions(sharedSurfaces),
+            rVersions: versions,
             build: packageBuild,
             preview
           });
-        const selected = ui.plotId ? ui.plotTarget() : undefined;
+        const plot = sharedSurfaces?.includes('plot') ? ui.plotId : undefined;
+        const selected = plot ? ui.plotTarget() : undefined;
         return toolResult({
           session,
           revision: ui.executionRevision,
           busy: false,
-          view: ui.viewId,
-          rVersions: await rVersions(sharedSurfaces),
+          view: sharedSurfaces?.includes('data') ? ui.viewId : undefined,
+          rVersions: versions,
           workingDirectory: sharedSurfaces?.includes('console') ? ui.workingDirectory : undefined,
           // R can no longer read its folder, for example after it was removed.
           workingDirectoryStale: sharedSurfaces?.includes('console') ? ui.workingDirectoryStale : undefined,
           directoryChoices: sharedSurfaces?.includes('console')
             ? ui.directoryChoices(sharedSurfaces.includes('source'))
             : undefined,
-          plot: ui.plotId,
+          plot,
           shiny: sharedSurfaces?.includes('shiny') ? shiny.status() : undefined,
           build: packageBuild,
           source: sharedSurfaces?.includes('source') ? ui.sourceId : undefined,
@@ -825,7 +832,7 @@ export function activate(context: vscode.ExtensionContext) {
           preview,
           page: selected?.page,
           total: selected?.total,
-          drawingCodeAvailable: !!selected?.code,
+          drawingCodeAvailable: selected && !!selected.code,
           sharedSurfaces
         });
       }

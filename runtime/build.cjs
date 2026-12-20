@@ -63,14 +63,14 @@ R_CheckUserInterrupt
 UserBreak DATA
 R_ToplevelExec
 R_getEmbeddingDllInfo
+R_RegisterCCallable
 R_ParseEvalString
 Rf_install
 Rf_lang2
 Rf_eval
 R_PreserveObject
 R_ReleaseObject
-R_BaseEnv DATA
-Rf_asLogical`;
+R_BaseEnv DATA`;
     fs.writeFileSync(
       path.join(tmp, 'R.def'),
       `LIBRARY R.dll
@@ -107,6 +107,8 @@ Rf_getCharCE
 Rf_ScalarString
 Rf_ScalarInteger
 R_registerRoutines
+R_GetCCallable
+Rf_asLogical
 R_useDynamicSymbols
 R_forceSymbols
 UserBreak DATA

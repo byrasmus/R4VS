@@ -24,7 +24,7 @@ exports.run = async () => {
   assert.equal(input.viewType, 'r4vs.workbench');
   // The workbench starts R by itself. This joins that attempt instead of competing with it.
   try {
-    await assert.rejects(vscode.commands.executeCommand('r4vs.start'), /R did not start[^]*NotFound/);
+    await assert.rejects(vscode.commands.executeCommand('r4vs.start'), /R did not start[^]*\(os error 2\)/);
   } finally {
     await settings.update('rPath', undefined, vscode.ConfigurationTarget.Global);
   }

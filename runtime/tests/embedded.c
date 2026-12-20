@@ -33,7 +33,8 @@
 static int channel;
 static char prefix[33];
 static uint32_t epoch;
-static int active, delivering, interrupted;
+static _Thread_local int active;
+static int delivering, interrupted;
 static SEXP inspect;
 
 static void receive(unsigned char *dest, uint32_t length) {
@@ -118,15 +119,19 @@ static void delivered(void *data) {
     interrupted = 1;
 }
 
-static int response(unsigned char *dest, int capacity, int *frame) {
+static int current_frame(uint32_t *length) {
     uint32_t target = number();
-    uint32_t length = number();
-    if (target != epoch) {
-        // A calculation can finish just before an interrupt reaches the pipe.
-        // Answers are synchronous and can never be pending across executions.
-        if (length || target > epoch) _exit(13);
-        return 0;
-    }
+    *length = number();
+    if (target == epoch) return 1;
+    // A calculation can finish just before an interrupt reaches the pipe.
+    // Answers are synchronous and can never be pending across executions.
+    if (*length || target > epoch) _exit(13);
+    return 0;
+}
+
+static int response(unsigned char *dest, int capacity, int *frame) {
+    uint32_t length;
+    if (!current_frame(&length)) return 0;
     if (!length) {
         R_ExecWithCleanup(interrupt, NULL, delivered, NULL);
         return 0;
@@ -201,17 +206,35 @@ static int read_console(const char *text, unsigned char *dest, int capacity, int
     }
 }
 
-static void events(void) {
-    if (!active || delivering) return;
-    resume_if_interrupted();
+static int control_pending(void) {
 #ifdef _WIN32
     DWORD available;
     if (!PeekNamedPipe((HANDLE)_get_osfhandle(channel), NULL, 0, NULL, &available, NULL)) _exit(16);
-    if (available) response(NULL, 0, NULL);
+    return available != 0;
 #else
     struct pollfd fd = {channel, POLLIN, 0};
-    if (poll(&fd, 1, 0) > 0) response(NULL, 0, NULL);
+    return poll(&fd, 1, 0) > 0;
 #endif
+}
+
+// Only the evaluating thread may consume the pipe. SQLite unwinds its own
+// statement on a nonzero return. Never call R or jump across the driver.
+static int driver_stop(void) {
+    uint32_t length;
+    if (!active || delivering) return 0;
+    // A handler can enter another statement before R polls again.
+    // The zero-capacity notification uses only stdio.
+    resume_if_interrupted();
+    if (!control_pending() || !current_frame(&length)) return 0;
+    if (length) _exit(14);
+    interrupted = 1;
+    return 1;
+}
+
+static void events(void) {
+    if (!active || delivering) return;
+    resume_if_interrupted();
+    if (control_pending()) response(NULL, 0, NULL);
 }
 
 static void write_console(const char *text, int length, int kind) {
@@ -230,6 +253,7 @@ static void run(void *start) {
         {"r4vs_console", (DL_FUNC)console, 1}, {NULL, NULL, 0}
     };
     R_registerRoutines(R_getEmbeddingDllInfo(), NULL, methods, NULL, NULL);
+    R_RegisterCCallable("r4vs_console", "driver_stop", (DL_FUNC)driver_stop);
     R_ParseEvalString(start, R_BaseEnv);
 }
 

@@ -336,6 +336,66 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     assert.match((await debugLine('c', 'agent')).output, /\[1\] 42/);
     send('cat(Sys.getpid(), x, touched)');
     assert.equal((await read()).output, ready.pid + ' 42 FALSE');
+    await t.test('manual Stop rolls back SQLite before returning to the same Console', async t => {
+      send('cat(requireNamespace("RSQLite", quietly = TRUE))');
+      if ((await read()).output !== 'TRUE') return t.skip('Requires RSQLite');
+      send('cat(tempdir())');
+      const dir = (await read()).output;
+      const writes = new Map(
+        ['test.sqlite-journal', 'other.sqlite-journal'].map(name => [name, Promise.withResolvers()])
+      );
+      const watcher = require('node:fs').watch(dir, (_, name) => writes.get(name)?.resolve());
+      const timeout = AbortSignal.timeout(10000);
+      try {
+        send(`library(RSQLite)
+          con <- dbConnect(SQLite(), file.path(tempdir(), "test.sqlite"))
+          dbExecute(con, "ATTACH DATABASE ? AS other", params = list(file.path(tempdir(), "other.sqlite")))
+          dbExecute(con, "CREATE TABLE sums(n INTEGER)")
+          dbExecute(con, "CREATE TABLE other.sums(n INTEGER)")
+          dbExecute(con, "CREATE TEMP TABLE sentinel AS SELECT 42 AS x")
+          dbGetQuery(con, "SELECT load_extension(?, 'sqlite3_r4vs_init')",
+            params = list(getLoadedDLLs()[["r4vsview"]][["path"]]))`);
+        assert.equal((await read()).result.error, null);
+        // Distinct journals prove that both writes started within one execution.
+        const execution = await run(`for (schema in c("main", "other"))
+          tryCatch(dbExecute(con, paste0("INSERT INTO ", schema, ".sums SELECT 0 UNION ALL
+            SELECT (WITH RECURSIVE seq(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM seq WHERE x<10000000)
+            SELECT SUM(x) FROM seq)")), error = function(e) cat(conditionMessage(e), "\\n"))
+          invisible(readline("after rollback"))`);
+        for (const {promise} of writes.values()) {
+          await Promise.race([promise, once(timeout, 'abort').then(() => timeout.throwIfAborted())]);
+          const start = performance.now();
+          send({execution, owner, interrupt: true});
+          const receipt = await read();
+          assert.equal(receipt.accepted, true, JSON.stringify(receipt));
+          assert.deepEqual(await read(), {v, session, id: execution, owner, running: true});
+          t.diagnostic('SQLite Stop to resumed execution ' + (performance.now() - start).toFixed(2) + ' ms');
+        }
+        assert.deepEqual(await read(), {
+          v,
+          session,
+          id: execution,
+          owner,
+          prompt: 1,
+          kind: 'input',
+          question: 'after rollback'
+        });
+        send({execution, owner, prompt: 1, answer: 'private-sentinel'});
+        assert.ok((await read()).accepted);
+        const reply = await read();
+        assert.equal(reply.result.error, null);
+        assert.equal(reply.output.match(/interrupted/gi)?.length, 2);
+        assert.doesNotMatch(reply.output, /after rollback|private-sentinel/);
+        await run(`cat(Sys.getpid(), unlist(dbGetQuery(con, "WITH RECURSIVE seq(x) AS
+          (VALUES(1) UNION ALL SELECT x+1 FROM seq WHERE x<10000)
+          SELECT x, (SELECT SUM(x) FROM seq), (SELECT count(*) FROM sums), (SELECT count(*) FROM other.sums) FROM sentinel")))`);
+        assert.equal((await read()).output, ready.pid + ' 42 50005000 0 0');
+      } finally {
+        watcher.close();
+        send('dbDisconnect(con)');
+        await read();
+      }
+    });
     await run('readline("host closed")');
     assert.equal((await read()).prompt, 1);
   } finally {

@@ -358,6 +358,7 @@ static pthread_mutex_t interrupt_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif
 static uint32_t generation, armed, pending;
 static const char *interrupt_problem = "R4VS did not open an interrupt channel";
+static int (*driver_stop)(void);
 
 // SQLite invokes this synchronously on the evaluating thread. Let SQLite unwind
 // its own statement before R handles the interrupt. Never jump across the driver.
@@ -366,7 +367,7 @@ static int sqlite_stop(void *unused) {
     LOCK_INTERRUPTS();
     int stop = armed && INTERRUPT_FLAG;
     UNLOCK_INTERRUPTS();
-    return stop;
+    return stop || (driver_stop && driver_stop());
 }
 
 // Explicit opt-in per connection. The driver owns db and the function table.
@@ -458,7 +459,9 @@ static void open_interrupts(void) {
 }
 
 // R calls these on its own thread around each line from the supervisor.
-static SEXP interrupts(void) {
+static SEXP interrupts(SEXP embedded) {
+    if (Rf_asLogical(embedded) == TRUE)
+        driver_stop = (int (*)(void))R_GetCCallable("r4vs_console", "driver_stop");
     return Rf_ScalarString(Rf_mkCharCE(interrupt_problem ? interrupt_problem : "", CE_UTF8));
 }
 
@@ -492,7 +495,7 @@ void R_init_r4vsview(DllInfo *dll) {
         {"query", (DL_FUNC)query, 5},
         {"share", (DL_FUNC)share, 6},
         {"image", (DL_FUNC)image, 6},
-        {"interrupts", (DL_FUNC)interrupts, 0},
+        {"interrupts", (DL_FUNC)interrupts, 1},
         {"arm", (DL_FUNC)arm, 0},
         {"disarm", (DL_FUNC)disarm, 0},
         {NULL, NULL, 0}

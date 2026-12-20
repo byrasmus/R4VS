@@ -770,7 +770,7 @@ function(input) {
     send(body)
   }
 
-  interrupt <- tryCatch(.Call(routines()$interrupts), error = conditionMessage)
+  interrupt <- tryCatch(.Call(routines()$interrupts, interactive()), error = conditionMessage)
   interruptible <- identical(interrupt, "")
   Sys.unsetenv("R4VS_INTERRUPT")
   send(encode(list(

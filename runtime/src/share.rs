@@ -13,7 +13,9 @@ struct Display {
     shape: *const c_char,
     text: *const *const c_char,
     integers: *const i32,
+    logical: *const i32,
     order: *const i32,
+    raw: *const u8,
     real: *const f64,
     pairs: *const [f64; 2],
     size: usize,
@@ -39,6 +41,8 @@ impl fmt::Display for Decimal {
 enum Values<'a> {
     Sequential(usize),
     Integers(&'a [i32], Option<&'a [i32]>),
+    Logical(&'a [i32], Option<&'a [i32]>),
+    Raw(&'a [u8], Option<&'a [i32]>),
     Real(&'a [f64], Option<&'a [i32]>),
     Complex(&'a [[f64; 2]], Option<&'a [i32]>),
     Text(&'a [*const c_char]),
@@ -56,6 +60,18 @@ impl Values<'_> {
         if !d.integers.is_null() {
             return Ok(Values::Integers(
                 unsafe { slice::from_raw_parts(d.integers, len) },
+                order,
+            ));
+        }
+        if !d.logical.is_null() {
+            return Ok(Values::Logical(
+                unsafe { slice::from_raw_parts(d.logical, len) },
+                order,
+            ));
+        }
+        if !d.raw.is_null() {
+            return Ok(Values::Raw(
+                unsafe { slice::from_raw_parts(d.raw, len) },
                 order,
             ));
         }
@@ -109,6 +125,20 @@ impl Serialize for Values<'_> {
                     } else {
                         seq.serialize_element(&format_args!("{value}"))?;
                     }
+                }
+            }
+            Self::Logical(values, order) => {
+                for &value in selected(values, *order) {
+                    seq.serialize_element(&match value {
+                        i32::MIN => None,
+                        0 => Some("FALSE"),
+                        _ => Some("TRUE"),
+                    })?;
+                }
+            }
+            Self::Raw(values, order) => {
+                for value in selected(values, *order) {
+                    seq.serialize_element(&format_args!("{value:02x}"))?;
                 }
             }
             Self::Real(values, order) => {
@@ -278,7 +308,9 @@ fn direct_write_borrows_order_and_data_and_fails_closed_on_a_short_pipe() {
         shape: c"number".as_ptr(),
         text: std::ptr::null(),
         integers: source.as_ptr(),
+        logical: std::ptr::null(),
         order: order.as_ptr(),
+        raw: std::ptr::null(),
         real: std::ptr::null(),
         pairs: std::ptr::null(),
         size: source.len(),
@@ -291,6 +323,33 @@ fn direct_write_borrows_order_and_data_and_fails_closed_on_a_short_pipe() {
     assert_eq!(data.as_ptr(), source.as_ptr());
     assert_eq!(indices.as_ptr(), order.as_ptr());
     assert_eq!(serde_json::to_string(&cells).unwrap(), r#"[null,"-7"]"#);
+    let flags = [0, 1, i32::MIN];
+    let logical = Display {
+        integers: std::ptr::null(),
+        logical: flags.as_ptr(),
+        ..column
+    };
+    // SAFETY: the same two indices select entries in both three-element vectors.
+    let Values::Logical(data, Some(indices)) =
+        (unsafe { Values::borrow(&logical, 2, false) }).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(data.as_ptr(), flags.as_ptr());
+    assert_eq!(indices.as_ptr(), order.as_ptr());
+    let bytes = [0, 10, 255];
+    let raw = Display {
+        integers: std::ptr::null(),
+        raw: bytes.as_ptr(),
+        ..column
+    };
+    // SAFETY: bytes and the validated order are live through the borrow.
+    let Values::Raw(data, Some(indices)) = (unsafe { Values::borrow(&raw, 2, false) }).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(data.as_ptr(), bytes.as_ptr());
+    assert_eq!(indices.as_ptr(), order.as_ptr());
     let doubles = [f64::MAX, 42.0, -0.0];
     let column = Display {
         integers: std::ptr::null(),

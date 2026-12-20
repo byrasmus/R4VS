@@ -531,8 +531,7 @@ function(input) {
       names = if (full && automatic) labels else cell(as.character(labels)),
       columns = lapply(cols, function(i) {
         values <- .subset2(data, i)
-        plain <- full && !is.object(values) && is.null(dim(values)) &&
-          (is.character(values) || is.integer(values) || is.double(values) || is.complex(values))
+        plain <- full && !is.object(values) && is.null(dim(values)) && typeof(values) %in% atomic_types
         part <- if (natural || plain) values else if (length(dim(values)) == 2L)
           values[selected, , drop = FALSE] else values[selected]
         column <- list(

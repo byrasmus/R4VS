@@ -1034,7 +1034,8 @@ test.suite('R sessions', {concurrency}, () => {
     const r = await start(t);
     const table = viewer(r);
     r.send(`d <- data.frame(key=c(2L,3L,1L), i=c(-7L,42L,NA_integer_),
-    x=c("rød", "hidden", NA), score=c(1.25, 2, NaN), row.names=c("to", "tre", "én"))
+    x=c("rød", "hidden", NA), score=c(1.25, 2, NaN),
+    flag=c(FALSE, TRUE, NA), bytes=as.raw(c(0, 10, 255)), row.names=c("to", "tre", "én"))
     names(d)[2] <- NA_character_
     View(d)`);
     assert.ifError((await r.read()).result.error);
@@ -1049,9 +1050,22 @@ test.suite('R sessions', {concurrency}, () => {
         ['1', '2'],
         [null, '-7'],
         [null, 'rød'],
-        ['NaN', '1.25']
+        ['NaN', '1.25'],
+        [null, 'FALSE'],
+        ['ff', '00']
       ]
     );
+    const natural = [
+      ['FALSE', 'TRUE', null],
+      ['00', '0a', 'ff']
+    ];
+    for (const full of [true, false]) {
+      const {columns} = (await table({full})).table;
+      assert.deepEqual(
+        columns.slice(-2).map(c => c.cells),
+        natural
+      );
+    }
     const empty = await table({...request, search: 'absent'});
     assert.ifError(empty.error);
     assert.deepEqual(empty.table.names, []);

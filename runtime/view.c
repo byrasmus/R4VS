@@ -103,7 +103,8 @@ static void stabilize(SEXP roots, R_xlen_t slot) {
     R_xlen_t n = Rf_xlength(x);
     if (n < 0 || n > INT_MAX) Rf_error("Unsupported column length");
     int type = TYPEOF(x);
-    if (type != INTSXP && type != REALSXP && type != STRSXP && type != CPLXSXP)
+    if (type != INTSXP && type != REALSXP && type != STRSXP && type != CPLXSXP &&
+        type != LGLSXP && type != RAWSXP)
         Rf_error("Unsupported column storage");
     SEXP plain = PROTECT(Rf_allocVector(type, n));
     if (type == STRSXP) {
@@ -112,6 +113,8 @@ static void stabilize(SEXP roots, R_xlen_t slot) {
         for (R_xlen_t j = 0; j < n;) {
             R_xlen_t got;
             if (type == INTSXP) got = INTEGER_GET_REGION(x, j, n-j, INTEGER(plain)+j);
+            else if (type == LGLSXP) got = LOGICAL_GET_REGION(x, j, n-j, LOGICAL(plain)+j);
+            else if (type == RAWSXP) got = RAW_GET_REGION(x, j, n-j, RAW(plain)+j);
             else if (type == REALSXP) got = REAL_GET_REGION(x, j, n-j, REAL(plain)+j);
             else got = COMPLEX_GET_REGION(x, j, n-j, COMPLEX(plain)+j);
             if (got <= 0 || got > n-j) Rf_error("Incomplete deferred column");
@@ -259,7 +262,8 @@ _Static_assert(sizeof(Rcomplex) == 2 * sizeof(double) && offsetof(Rcomplex, r) =
 typedef struct {
     const char *name, *kind, *shape;
     const char **text;
-    const int *integers, *order;
+    const int *integers, *logical, *order;
+    const Rbyte *raw;
     const double *real;
     const Rcomplex *pairs;
     size_t size;
@@ -313,6 +317,8 @@ static SEXP share(SEXP marker, SEXP count, SEXP header, SEXP rows, SEXP names, S
         else {
             d->order = order;
             if (TYPEOF(values) == INTSXP) d->integers = INTEGER_RO(values);
+            else if (i && TYPEOF(values) == LGLSXP) d->logical = LOGICAL_RO(values);
+            else if (i && TYPEOF(values) == RAWSXP) d->raw = RAW_RO(values);
             else if (i && TYPEOF(values) == REALSXP) d->real = REAL_RO(values);
             else if (i && TYPEOF(values) == CPLXSXP) d->pairs = COMPLEX_RO(values);
             else Rf_error("Invalid display values");

@@ -627,8 +627,15 @@ test.suite('R sessions', {concurrency}, () => {
     result = await run('pdf(NULL); plot(1); plot(2); invisible(dev.off())');
     assert.deepEqual([result.pages, result.plot], [undefined, null], "the user's own device gets no Plots entry");
     result = await run('for (i in 1:500) plot(i)');
-    assert.equal(result.pages.length, 499, 'no page limit');
-    assert.deepEqual([result.pages.at(-1), result.plot], ['p506', 'p507']);
+    assert.deepEqual(
+      [...result.pages, result.plot],
+      Array.from({length: 500}, (_, i) => 'p' + (i + 8))
+    );
+    assert.ifError((await run({forget: {plot: 'p250'}})).error);
+    const render = plot => run({render: {plot, width: 300, height: 200, scale: 1, pane: false}});
+    assert.match((await render('p250')).error, /no longer available/);
+    assert.ifError((await render('p251')).error);
+    assert.equal((await run('plot(1)')).plot, 'p508');
     r.send('cat(length(getHook("before.plot.new")), length(getHook("before.grid.newpage")))');
     // This run adds one hook of each kind. Earlier runs left none and the user's hook stays.
     assert.equal((await r.read()).output, '2 1');

@@ -14,8 +14,15 @@ function(input) {
   last_inventory <- last_attached <- NULL
   # Display lists of shown plots by session plot ID. They stay in R memory so Plots,
   # Zoom and Export replay them at any size without files.
-  recordings <- list()
+  recordings <- new.env(parent = emptyenv())
   plot_count <- 0L
+  retain_plot <- function(drawing) {
+    next_id <- plot_count + 1L
+    name <- paste0("p", next_id)
+    recordings[[name]] <- drawing
+    plot_count <<- next_id
+    name
+  }
   # Device pixels, pixel ratio and theme of the last rendered pane. New plots draw like it.
   screen <- list(width = 672L, height = 504L, scale = 1, colors = NULL)
   recorded <- function(name) {
@@ -577,7 +584,7 @@ function(input) {
     help <- NULL
     table <- NULL
     owned <- capture <- NULL
-    pages <- character()
+    before <- plot_count
     old <- options(device = function(...) {
       # Draw in memory at the size of the visible Plots pane.
       capture <<- capture_device(screen$width, screen$height, screen$scale, TRUE)
@@ -594,11 +601,7 @@ function(input) {
       tryCatch(
         {
           drawing <- grDevices::recordPlot()
-          if (drawn(drawing)) {
-            plot_count <<- plot_count + 1L
-            recordings[[paste0("p", plot_count)]] <<- drawing
-            pages <<- c(pages, paste0("p", plot_count))
-          }
+          if (drawn(drawing)) retain_plot(drawing)
         },
         error = function(e) {
           message("R4VS could not keep the previous plot page: ", conditionMessage(e))
@@ -654,7 +657,10 @@ function(input) {
           help = help <- find_help(command$help$topic, command$help$package),
           render = rendered <- render_plot(command$render),
           export = exported <- export_plot(command$export),
-          forget = recordings[[command$forget$plot]] <<- NULL,
+          forget = {
+            name <- command$forget$plot
+            if (!is.null(recordings[[name]])) rm(list = name, envir = recordings)
+          },
           table = {
             table <- window(command$table, line)
             if (isTRUE(command$table$full))
@@ -684,6 +690,8 @@ function(input) {
       objects <- ls(.GlobalEnv, all.names = TRUE, sorted = FALSE)
       object_count <<- length(objects)
     }
+    # Only earlier pages need IDs here. The last page travels with its raster.
+    pages <- if (plot_count > before) I(paste0("p", seq.int(before + 1L, plot_count)))
     # Finish any R callbacks before the native writer borrows the display vectors.
     body <- tryCatch(
       {
@@ -695,9 +703,7 @@ function(input) {
             # An opened device with an empty display list shows nothing.
             if (is.null(failure) && length(drawing[[1L]])) {
               rendered <- c(list(raster = capture(native = TRUE)), screen)
-              plot_count <<- plot_count + 1L
-              image <- paste0("p", plot_count)
-              recordings[[image]] <<- drawing
+              image <- retain_plot(drawing)
             }
           },
           finally = grDevices::dev.off(owned)
@@ -714,7 +720,7 @@ function(input) {
           return(invisible(status > 0L))
         }
         encode(list(
-          error = failure, cpuMs = cpu, plot = image, pages = if (length(pages)) I(pages),
+          error = failure, cpuMs = cpu, plot = image, pages = pages,
           objects = if (is.character(command) && !identical(current, last_inventory)) current,
           count = object_count, wd = here(),
           attached = if (is.character(command) && !identical(attached, last_attached)) attached,
@@ -738,7 +744,7 @@ function(input) {
       # Never serialize the offending values again. Keep creation checks fail-closed.
       body <- encode(list(
         error = problem, cpuMs = cpu, count = object_count, wd = here(), objects = if (is.character(command)) list(),
-        pages = if (length(pages)) I(pages)
+        pages = pages
       ))
       rendered <- NULL
     } else if (is.character(command)) {
@@ -764,7 +770,7 @@ function(input) {
       if (is.character(command)) last_inventory <<- NULL
       body <- encode(list(
         error = "R ran, but the plot could not be encoded.", cpuMs = cpu, count = object_count, wd = here(),
-        pages = if (length(pages)) I(pages)
+        pages = pages
       ))
     }
     send(body)

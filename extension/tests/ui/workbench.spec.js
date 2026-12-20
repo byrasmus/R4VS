@@ -462,6 +462,17 @@ test('RStudio operator keys type spaced assignment, pipe and ggplot + in Console
   await script.press('Alt+-');
   await expect(script).toHaveValue(' <- ');
   await expect(script).toBeFocused();
+  await page.evaluate(() => (window.holdEdit = true));
+  const prefix = '# 🧪\nø <- ggplot(df)';
+  for (const direction of ['forward', 'backward']) {
+    await script.fill(prefix + ' |> print()');
+    await script.evaluate(
+      (el, [start, direction]) => el.setSelectionRange(start, el.value.length, direction),
+      [prefix.length, direction]
+    );
+    await script.press('ControlOrMeta+Shift+M');
+    await expect(script).toHaveValue(prefix + ' + ');
+  }
 });
 
 test('Comment/Uncomment Lines toggles Source lines and selects them like RStudio', async ({page}) => {

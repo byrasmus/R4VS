@@ -319,6 +319,27 @@ impl Source {
         self.lines[row].byte
     }
 
+    // At a lexer restart no delimiter or string spans the newline. A plot
+    // chain can still cross it via an operator on either side or a comment.
+    pub fn pipe_prefix(&self, cursor: usize) -> &str {
+        let mut end = cursor;
+        let mut leading = true;
+        while end > 0 {
+            let start = self.restart(self.row(end - 1));
+            let mut tokens = lex(&self.text[start..end])
+                .map(|(_, kind)| kind)
+                .filter(|kind| !matches!(kind, Lexeme::Space | Lexeme::Newline | Lexeme::Comment));
+            if let Some(first) = tokens.next() {
+                if !leading && tokens.last().unwrap_or(first) != Lexeme::Operator {
+                    break;
+                }
+                leading = first == Lexeme::Operator;
+            }
+            end = start;
+        }
+        &self.text[end..cursor]
+    }
+
     pub fn update(&mut self, text: String) -> Option<Edit> {
         if self.lines.is_empty() {
             self.lines.push(Line {
@@ -1337,6 +1358,24 @@ mod tests {
                 s.inspect(s.text.len(), false)
                     .is_none_or(|card| card.definition.is_none())
             );
+        }
+    }
+
+    #[test]
+    fn pipe_prefix_stops_before_unrelated_statements_and_preserves_plot_continuations() {
+        let mut source = Source::default();
+        let prior = "x <- 'ø🧪'\n".repeat(1000);
+        for chain in [
+            "ggplot(df) +\n# comment\ngeom_point()",
+            "ggplot(\n df\n)\n  + labs(x = 'a\nb')",
+            "ggplot(df)\n\n# comment\n",
+            "x <- 'ggplot(\n)'",
+            "list(\n ggplot(df),\n x)",
+        ] {
+            source.update(format!("{prior}{chain} |> next_call()"));
+            let cursor =
+                source.byte((prior.encode_utf16().count() + chain.encode_utf16().count()) as u32);
+            assert_eq!(source.pipe_prefix(cursor), chain);
         }
     }
 

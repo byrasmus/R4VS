@@ -798,9 +798,8 @@ fn in_ggplot_chain(code: &str) -> bool {
     }
 }
 
-// The operator for Insert Pipe with the selection starting at byte `position`.
-fn pipe_operator(text: &str, position: usize, native: bool) -> &'static str {
-    if in_ggplot_chain(&text[..position]) {
+fn pipe_operator(prefix: &str, native: bool) -> &'static str {
+    if in_ggplot_chain(prefix) {
         "+"
     } else if native {
         "|>"
@@ -1093,7 +1092,7 @@ mod tests {
     }
     #[test]
     fn pipes_become_plus_inside_a_ggplot_chain_only() {
-        let pipe = |text: &str| pipe_operator(text, text.len(), true);
+        let pipe = |text: &str| pipe_operator(text, true);
         assert_eq!(pipe("ggplot(df, aes(x, y))"), "+");
         assert_eq!(
             pipe("ggplot(df) +\n  geom_point() +\n  # note\n  labs(x = \"(\")"),
@@ -1118,12 +1117,8 @@ mod tests {
         assert_eq!(pipe("list(\n  ggplot(df),\n  x)"), "|>");
         assert_eq!(pipe("x <- \"ggplot(\n\"; y"), "|>");
         assert_eq!(pipe(""), "|>");
-        assert_eq!(pipe_operator("mtcars", 6, false), "%>%");
-        // Only code before the cursor or selection counts.
-        let text = "ggplot(df) + geom_point()";
-        assert_eq!(pipe_operator(text, 0, true), "|>");
-        assert_eq!(pipe_operator(text, 13, true), "+");
-        assert_eq!(pipe_operator("ø <- ggplot(df)", 16, true), "+");
+        assert_eq!(pipe_operator("mtcars", false), "%>%");
+        assert_eq!(pipe("ø <- ggplot(df)"), "+");
     }
     #[test]
     fn comment_lines_toggle_like_rstudio() {

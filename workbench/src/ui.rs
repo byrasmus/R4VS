@@ -2786,18 +2786,38 @@ fn toggle_comment_lines() {
 
 fn insert_operator(id: &str, pipe: bool) {
     let editor = area(id);
-    let text = editor.value();
     let start = editor.selection_start().ok().flatten().unwrap_or_default();
     let end = editor.selection_end().ok().flatten().unwrap_or_default();
-    let backward = editor.selection_direction().ok().flatten().as_deref() == Some("backward");
-    let cursor = byte_at_utf16(&text, if backward { start } else { end });
-    let operator = if pipe {
-        let from = byte_at_utf16(&text, start);
-        UI.with_borrow(|ui| pipe_operator(&text, from, ui.native_pipe))
-    } else {
-        "<-"
-    };
-    let insertion = operator_insertion(&text[..cursor], start != end, operator);
+    let backward =
+        start != end && editor.selection_direction().ok().flatten().as_deref() == Some("backward");
+    let (operator, insertion) = UI.with_borrow(|ui| {
+        let console = (id != "script").then(|| editor.value());
+        let text = console.as_deref().unwrap_or(&ui.source.text);
+        let byte = |offset| match &console {
+            Some(text) => byte_at_utf16(text, offset),
+            None => ui.source.byte(offset),
+        };
+        let from = byte(start);
+        let cursor = if start == end || backward {
+            from
+        } else {
+            byte(end)
+        };
+        let operator = if pipe {
+            let prefix = if console.is_none() && !ui.source.literate {
+                ui.source.pipe_prefix(from)
+            } else {
+                &text[..from]
+            };
+            pipe_operator(prefix, ui.native_pipe)
+        } else {
+            "<-"
+        };
+        (
+            operator,
+            operator_insertion(&text[..cursor], start != end, operator),
+        )
+    });
     type_text(&editor, &insertion, &format!("insert {operator}"));
 }
 

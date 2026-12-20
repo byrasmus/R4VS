@@ -209,13 +209,15 @@ async function measureFacets() {
   });
 }
 
-async function measureFull() {
+async function measureFull(numbers) {
   await session(async (request, pid, runtime) => {
-    await request('d <- data.frame(x = rep(sprintf("g%04d", 1:1000), 1000)); View(d)');
+    const values = numbers ? '(1:1000000) / 1000003 * 1000' : 'rep(sprintf("g%04d", 1:1000), 1000)';
+    await request(`d <- data.frame(x = ${values}); View(d)`);
     const query = {table: {row: 0, col: 0, down: false, full: true, search: '', filters: []}};
     const before = process.platform === 'win32' && peakMiB(runtime, pid);
     const times = [];
     let peak;
+    let mismatches = 0;
     for (let i = 0; i <= 10; ++i) {
       const {table, ms} = await request(query);
       if (!i && process.platform === 'win32') peak = peakMiB(runtime, pid) - before;
@@ -224,16 +226,20 @@ async function measureFull() {
       assert.equal(cells.length, 1000000);
       for (let j = 0; j < cells.length; ++j) {
         assert.equal(table.names[j], String(j + 1));
-        assert.equal(cells[j], 'g' + String((j % 1000) + 1).padStart(4, '0'));
+        if (numbers) {
+          assert.equal(typeof cells[j], 'string');
+          if (Number(cells[j]) !== ((j + 1) / 1000003) * 1000) mismatches++;
+        } else assert.equal(cells[j], 'g' + String((j % 1000) + 1).padStart(4, '0'));
       }
       if (i) times.push(ms);
     }
-    console.log({action: 'full', ms: stats(times), peakMiB: peak === undefined ? null : +peak.toFixed(1)});
+    console.log({action: process.argv[2], ms: stats(times), peakMiB: peak === undefined ? null : +peak.toFixed(1)});
+    assert.equal(mismatches, 0, 'incorrect numeric cells across all full reads');
   });
 }
 
 async function main() {
-  if (process.argv[2] === 'full') return measureFull();
+  if (['full', 'doubles'].includes(process.argv[2])) return measureFull(process.argv[2] === 'doubles');
   if (process.argv[2] === 'facet') return measureFacets();
   if (process.argv[2] === 'text') {
     await measureText('text sort');

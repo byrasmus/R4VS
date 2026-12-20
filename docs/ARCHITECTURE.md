@@ -221,6 +221,8 @@ For "del hele min sorterede tabel", resolve the idle session and visible view th
 
 The output consumer needs text. Generate that text inside the selected R process. R determines display semantics and supplies the metadata. Rust borrows the prepared columns and writes row names and cells directly to the private pipe. Keep the control envelope separate from the model text. Mapping an existing R allocation into an unrelated process would require a copy or a different allocator. Never export its address. No reader may publish an incomplete result.
 
+For approved full reads, pass resident, unclassed integer, double and complex vectors without dimensions directly to the writer. C roots the vectors and checks every selected one-based index. It verifies the size and member offsets of Rcomplex before Rust borrows pairs of doubles. Rust follows the selected order synchronously and formats finite doubles with round-trip digits. Testing 15-digit text with R's own parser can accept a neighbouring value in the receiving runtime. Keep R missing values as null, preserve NaN and infinities in real columns and follow R's missingness for complex cells. The local grid keeps its existing 15-digit display. Deferred storage can still require materialization before borrowing.
+
 ### Incomplete expressions
 
 Source and approved agent code remain complete strings. For Console the extension assigns each panel a distinct positive owner number. It sends `{"owner":17,"console":"sum("}` with an optional `continuation` set to the last incomplete request ID. Request IDs strictly increase in a session. The supervisor strips the routing fields and forwards the original escaped Console text. The same R process [parses the entire buffer](https://stat.ethz.ch/R-manual/R-devel/library/base/html/parse.html) before evaluation.
@@ -248,6 +250,7 @@ Reproduce from the root with R 4.4.2, MSVC x64, Cargo, Node, Rscript and Rterm o
 ```powershell
 npm --prefix extension run build
 node benchmarks/compare.cjs
+node benchmarks/compare.cjs doubles
 ```
 
 Each timing pair reports median and p95 in milliseconds. `first` follows a column replacement, `repeated` repeats that query and `next` checks the same R PID after the reply. On Windows `peakMiB` is the warm-up increase in summed process high-water marks. The two processes can peak at different times. Other systems report null.

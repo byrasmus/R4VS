@@ -14,6 +14,7 @@
 #include <R_ext/Parse.h>
 #include <R_ext/Visibility.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -102,15 +103,17 @@ static void stabilize(SEXP roots, R_xlen_t slot) {
     R_xlen_t n = Rf_xlength(x);
     if (n < 0 || n > INT_MAX) Rf_error("Unsupported column length");
     int type = TYPEOF(x);
-    if (type != INTSXP && type != REALSXP && type != STRSXP)
+    if (type != INTSXP && type != REALSXP && type != STRSXP && type != CPLXSXP)
         Rf_error("Unsupported column storage");
     SEXP plain = PROTECT(Rf_allocVector(type, n));
     if (type == STRSXP) {
         for (R_xlen_t j = 0; j < n; ++j) SET_STRING_ELT(plain, j, STRING_ELT(x, j));
     } else {
         for (R_xlen_t j = 0; j < n;) {
-            R_xlen_t got = type == INTSXP ? INTEGER_GET_REGION(x, j, n-j, INTEGER(plain)+j)
-                                          : REAL_GET_REGION(x, j, n-j, REAL(plain)+j);
+            R_xlen_t got;
+            if (type == INTSXP) got = INTEGER_GET_REGION(x, j, n-j, INTEGER(plain)+j);
+            else if (type == REALSXP) got = REAL_GET_REGION(x, j, n-j, REAL(plain)+j);
+            else got = COMPLEX_GET_REGION(x, j, n-j, COMPLEX(plain)+j);
             if (got <= 0 || got > n-j) Rf_error("Incomplete deferred column");
             j += got;
         }
@@ -251,10 +254,14 @@ static SEXP query(SEXP request, SEXP locale, SEXP columns, SEXP total, SEXP face
 }
 
 // Match Display in share.rs. The first descriptor contains the row names.
+_Static_assert(sizeof(Rcomplex) == 2 * sizeof(double) && offsetof(Rcomplex, r) == 0 &&
+               offsetof(Rcomplex, i) == sizeof(double), "Expected real and imaginary doubles");
 typedef struct {
     const char *name, *kind, *shape;
     const char **text;
     const int *integers, *order;
+    const double *real;
+    const Rcomplex *pairs;
     size_t size;
 } Display;
 
@@ -303,10 +310,13 @@ static SEXP share(SEXP marker, SEXP count, SEXP header, SEXP rows, SEXP names, S
         if (d->size < (size_t)length || (i && !order && d->size != (size_t)length))
             Rf_error("Incomplete display column");
         if (TYPEOF(values) == STRSXP) d->text = strings(values, length, order);
-        else if (TYPEOF(values) == INTSXP) {
-            d->integers = INTEGER_RO(values);
+        else {
             d->order = order;
-        } else Rf_error("Invalid display values");
+            if (TYPEOF(values) == INTSXP) d->integers = INTEGER_RO(values);
+            else if (i && TYPEOF(values) == REALSXP) d->real = REAL_RO(values);
+            else if (i && TYPEOF(values) == CPLXSXP) d->pairs = COMPLEX_RO(values);
+            else Rf_error("Invalid display values");
+        }
     }
     SEXP status = PROTECT(Rf_allocVector(INTSXP, 1));
     int *code = INTEGER(status);

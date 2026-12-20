@@ -241,20 +241,32 @@ test.suite('R sessions', {concurrency}, () => {
 
   test('a full table read keeps every double exactly while the grid shows 15 digits', async t => {
     const r = await start(t);
-    r.send('View(data.frame(r = c(0.1 + 0.2, 1/3, 1e-300), z = complex(real = 0.1 + 0.2, imaginary = -1/3)))');
+    r.send(`View(data.frame(r = c(0.1 + 0.2, 1/3, 1e-300),
+      z = complex(real = c(0.1 + 0.2, Inf, NA), imaginary = c(-1/3, 2, 0)),
+      tricky = c(8128/1000003*1000, -0, .Machine$double.xmin * .Machine$double.eps),
+      missing = c(NA_real_, NaN, -Inf)))`);
     const grid = ['0.3', '0.333333333333333', '1e-300'];
     assert.deepEqual((await r.read()).result.table.columns[0].cells, grid);
     const window = {row: 0, col: 0, down: false, search: '', filters: []};
     r.send({table: {...window, full: true}}, 'agent');
     const full = (await r.read()).result.table.columns;
-    assert.deepEqual(full[0].cells, ['0.30000000000000004', '0.33333333333333331', '1e-300']);
-    assert.equal(full[1].cells[0], '0.30000000000000004-0.33333333333333331i');
+    assert.deepEqual(full[0].cells, ['0.30000000000000004', '0.3333333333333333', '1e-300']);
+    assert.deepEqual(full[1].cells, ['0.30000000000000004-0.3333333333333333i', 'Inf+2i', null]);
+    assert.deepEqual(full[2].cells.map(Number), [(8128 / 1000003) * 1000, -0, Number.MIN_VALUE]);
+    assert.deepEqual(full[3].cells, [null, 'NaN', '-Inf']);
     r.send({table: window});
     assert.deepEqual(
       (await r.read()).result.table.columns[0].cells,
       grid,
       'the grid keeps 15 digits after a full read'
     );
+    const table = viewer(r);
+    const sorted = {sort: 0, filters: [{col: 0, name: 'r', min: 0.1}], down: true};
+    assert.deepEqual((await table({...sorted, full: true})).table.columns[1].cells, [
+      full[1].cells[1],
+      full[1].cells[0]
+    ]);
+    assert.deepEqual((await table(sorted)).table.columns[0].cells, [grid[1], grid[0]]);
   });
 
   test('full reads reuse the displayed conversion until execution invalidates it', async t => {

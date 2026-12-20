@@ -525,12 +525,12 @@ function(input) {
       columns = lapply(cols, function(i) {
         values <- .subset2(data, i)
         plain <- full && !is.object(values) && is.null(dim(values)) &&
-          (is.character(values) || is.integer(values))
+          (is.character(values) || is.integer(values) || is.double(values) || is.complex(values))
         part <- if (natural || plain) values else if (length(dim(values)) == 2L)
           values[selected, , drop = FALSE] else values[selected]
         column <- list(
           name = clean(names(data)[i]), kind = clean(class(values)[1L]), shape = shape(values),
-          cells = if (plain && is.integer(part)) part else cell(display(part, full))
+          cells = if (plain && !is.character(part)) part else cell(display(part, full))
         )
         if (plain) column$order <- rows
         column

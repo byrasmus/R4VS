@@ -1,6 +1,8 @@
 //! Write the final approved table directly from the selected R process.
+use crate::table::is_na;
 use serde::{Serialize, Serializer, ser::SerializeSeq};
 use std::ffi::{CStr, c_char};
+use std::fmt;
 use std::io::{self, BufWriter, Write};
 use std::slice;
 
@@ -12,28 +14,60 @@ struct Display {
     text: *const *const c_char,
     integers: *const i32,
     order: *const i32,
+    real: *const f64,
+    pairs: *const [f64; 2],
     size: usize,
+}
+
+// Shortest round-trip digits, including signed zero. Keep extreme exponents
+// compact and use R spelling for infinities.
+struct Decimal(f64);
+
+impl fmt::Display for Decimal {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let x = self.0;
+        if x.is_infinite() {
+            out.write_str(if x.is_sign_negative() { "-Inf" } else { "Inf" })
+        } else if x != 0.0 && !(1e-4..1e15).contains(&x.abs()) {
+            write!(out, "{x:e}")
+        } else {
+            write!(out, "{x}")
+        }
+    }
 }
 
 enum Values<'a> {
     Sequential(usize),
     Integers(&'a [i32], Option<&'a [i32]>),
+    Real(&'a [f64], Option<&'a [i32]>),
+    Complex(&'a [[f64; 2]], Option<&'a [i32]>),
     Text(&'a [*const c_char]),
 }
 
 impl Values<'_> {
-    // SAFETY: view.c roots every string and validates the vector length. The
-    // references and pointer index are immutable until this call returns.
+    // SAFETY: view.c roots every vector, verifies Rcomplex layout and checks
+    // every selected index. The inputs stay immutable until this call returns.
     unsafe fn borrow(d: &Display, rows: usize, names: bool) -> io::Result<Values<'_>> {
         if rows == 0 {
             return Ok(Values::Sequential(0));
         }
+        let order = (!d.order.is_null()).then(|| unsafe { slice::from_raw_parts(d.order, rows) });
+        let len = if order.is_some() { d.size } else { rows };
         if !d.integers.is_null() {
-            let order =
-                (!d.order.is_null()).then(|| unsafe { slice::from_raw_parts(d.order, rows) });
-            let len = if order.is_some() { d.size } else { rows };
             return Ok(Values::Integers(
                 unsafe { slice::from_raw_parts(d.integers, len) },
+                order,
+            ));
+        }
+        if !d.real.is_null() {
+            return Ok(Values::Real(
+                unsafe { slice::from_raw_parts(d.real, len) },
+                order,
+            ));
+        }
+        if !d.pairs.is_null() {
+            return Ok(Values::Complex(
+                unsafe { slice::from_raw_parts(d.pairs, len) },
                 order,
             ));
         }
@@ -54,6 +88,11 @@ impl Values<'_> {
     }
 }
 
+fn selected<'a, T>(values: &'a [T], order: Option<&'a [i32]>) -> impl Iterator<Item = &'a T> {
+    (0..order.map_or(values.len(), <[i32]>::len))
+        .map(move |i| &values[order.map_or(i, |indices| indices[i] as usize - 1)])
+}
+
 impl Serialize for Values<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(None)?;
@@ -64,11 +103,34 @@ impl Serialize for Values<'_> {
                 }
             }
             Self::Integers(values, order) => {
-                for i in 0..order.unwrap_or(values).len() {
-                    let row = order.map_or(i, |indices| indices[i] as usize - 1);
-                    match values[row] {
-                        i32::MIN => seq.serialize_element(&())?,
-                        value => seq.serialize_element(&format_args!("{value}"))?,
+                for &value in selected(values, *order) {
+                    if value == i32::MIN {
+                        seq.serialize_element(&())?;
+                    } else {
+                        seq.serialize_element(&format_args!("{value}"))?;
+                    }
+                }
+            }
+            Self::Real(values, order) => {
+                for &value in selected(values, *order) {
+                    if is_na(value) {
+                        seq.serialize_element(&())?;
+                    } else {
+                        seq.serialize_element(&format_args!("{}", Decimal(value)))?;
+                    }
+                }
+            }
+            Self::Complex(values, order) => {
+                for &[re, im] in selected(values, *order) {
+                    if re.is_nan() || im.is_nan() {
+                        seq.serialize_element(&())?;
+                    } else {
+                        let sign = if im.is_sign_negative() { '-' } else { '+' };
+                        seq.serialize_element(&format_args!(
+                            "{}{sign}{}i",
+                            Decimal(re),
+                            Decimal(im.abs())
+                        ))?;
                     }
                 }
             }
@@ -217,6 +279,8 @@ fn direct_write_borrows_order_and_data_and_fails_closed_on_a_short_pipe() {
         text: std::ptr::null(),
         integers: source.as_ptr(),
         order: order.as_ptr(),
+        real: std::ptr::null(),
+        pairs: std::ptr::null(),
         size: source.len(),
     };
     // SAFETY: the two selected row numbers are valid and both arrays outlive the write.
@@ -227,6 +291,37 @@ fn direct_write_borrows_order_and_data_and_fails_closed_on_a_short_pipe() {
     assert_eq!(data.as_ptr(), source.as_ptr());
     assert_eq!(indices.as_ptr(), order.as_ptr());
     assert_eq!(serde_json::to_string(&cells).unwrap(), r#"[null,"-7"]"#);
+    let doubles = [f64::MAX, 42.0, -0.0];
+    let column = Display {
+        integers: std::ptr::null(),
+        real: doubles.as_ptr(),
+        ..column
+    };
+    // SAFETY: the three doubles share the validated order and live through serialization.
+    let real = unsafe { Values::borrow(&column, 2, false) }.unwrap();
+    let Values::Real(data, Some(indices)) = real else {
+        panic!()
+    };
+    assert_eq!(data.as_ptr(), doubles.as_ptr());
+    assert_eq!(indices.as_ptr(), order.as_ptr());
+    assert_eq!(
+        serde_json::to_string(&real).unwrap(),
+        r#"["-0","1.7976931348623157e308"]"#
+    );
+    let pairs = [[1.0, -0.0], [42.0, 3.0], [0.0, f64::NAN]];
+    let column = Display {
+        real: std::ptr::null(),
+        pairs: pairs.as_ptr(),
+        ..column
+    };
+    // SAFETY: the three pairs and their order remain live throughout this call.
+    let complex = unsafe { Values::borrow(&column, 2, false) }.unwrap();
+    let Values::Complex(data, Some(indices)) = complex else {
+        panic!()
+    };
+    assert_eq!(data.as_ptr(), pairs.as_ptr());
+    assert_eq!(indices.as_ptr(), order.as_ptr());
+    assert_eq!(serde_json::to_string(&complex).unwrap(), r#"[null,"1-0i"]"#);
     let mut buffer = [0; 8];
     let table = Table {
         marker: "abc",

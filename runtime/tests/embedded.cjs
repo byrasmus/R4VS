@@ -260,6 +260,41 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     assert.match((await debugLine('c')).output, /\[1\] 41/);
     send('readline("private")', 'agent');
     assert.match((await read()).result.error, /No active Console/);
+    await t.test('Stop releases a waiting socket reader without losing the session', async t => {
+      const server = require('node:net').createServer();
+      let peer;
+      try {
+        server.listen(0, '127.0.0.1');
+        await once(server, 'listening');
+        const connected = once(server, 'connection');
+        // Outlast the parent test so a read timeout cannot release a queued Stop.
+        send(`s <- socketConnection("127.0.0.1", port = ${server.address().port},
+          blocking = TRUE, open = "r+b", timeout = 60)`);
+        assert.equal((await read()).result.error, null);
+        [peer] = await connected;
+        const execution = await run(`local({
+          on.exit(close(s))
+          writeBin(as.raw(1), s)
+          readLines(s, n = 1L)
+        })`);
+        assert.deepEqual((await once(peer, 'data', {signal: t.signal}))[0], Buffer.from([1]));
+        // Keep the peer silent and open until R unwinds the read.
+        const closed = once(peer, 'end', {signal: t.signal});
+        send({execution, owner, interrupt: true}, 'agent');
+        assert.ok((await read()).rejected);
+        const start = performance.now();
+        send({execution, owner, interrupt: true});
+        assert.ok((await read()).accepted);
+        await interrupted(execution);
+        t.diagnostic('Socket Stop through R result ' + (performance.now() - start).toFixed(2) + ' ms');
+        await closed;
+        send('cat(Sys.getpid(), x)');
+        assert.equal((await read()).output, ready.pid + ' 42');
+      } finally {
+        peer?.destroy();
+        server.close();
+      }
+    });
     const loop = await run('step <- 0L; repeat {step <- step + 1L; if (step == 1L) readline("ready?")}');
     assert.equal((await read()).prompt, 1);
     send({...response, execution: loop, answer: 'yes'});

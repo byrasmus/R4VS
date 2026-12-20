@@ -1106,6 +1106,20 @@ test.suite('R sessions', {concurrency}, () => {
     assert.match((await r.read()).output, /tools:r4vs[^]*character\(0\)/);
   });
 
+  test('View reaches the last row of a compact R data frame at the integer boundary', async t => {
+    const r = await start(t);
+    const table = viewer(r);
+    r.send('d <- data.frame(id = seq_len(.Machine$integer.max)); View(d)');
+    const opened = (await r.read()).result;
+    assert.ifError(opened.error);
+    assert.equal(opened.table.total, 2147483647);
+    const last = await table({row: 2147483547});
+    assert.ifError(last.error);
+    assert.equal(last.table.names.at(-1), '2147483647');
+    assert.equal(last.table.columns[0].cells.at(-1), '2147483647');
+    assert.equal((await table({row: 0})).table.names[0], '1');
+  });
+
   test('viewer reads resident vectors without exporting or duplicating a column', {timeout: 30000}, async t => {
     const r = await start(t);
     const table = viewer(r);

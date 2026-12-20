@@ -489,6 +489,84 @@ fn view_call(name: &str) -> String {
     }
 }
 
+// Keep native scroll coordinates below browser layout limits and within the
+// exact integer range of single-precision CSS pixels, even at 200% zoom.
+const TRACK_PIXELS: usize = 8_000_000;
+
+#[derive(Default)]
+struct ScrollTrack {
+    // Whole rows or columns preceding the native scroll area.
+    origin: usize,
+    previous: usize,
+}
+
+impl ScrollTrack {
+    // A scroll event may combine multiple wheel ticks or page movements.
+    // Keep at least a screen of native motion even in a collapsed pane.
+    fn native_step(viewport: usize) -> usize {
+        (3 * viewport).max(1024)
+    }
+
+    fn extent(total: usize, unit: usize) -> usize {
+        total.min(TRACK_PIXELS / unit) * unit
+    }
+
+    // Keep room for native wheel and page movement on either side of the
+    // target. The logical pixel distance can exceed Wasm's 32-bit usize.
+    fn seek(&mut self, item: usize, viewport: usize, unit: usize, total: usize) -> usize {
+        let last = total.saturating_sub(viewport.div_ceil(unit));
+        let item = item.min(last);
+        let extra = total.saturating_sub(TRACK_PIXELS / unit);
+        if item == last {
+            self.origin = extra;
+            self.previous = Self::extent(total, unit).saturating_sub(viewport);
+            return self.previous;
+        }
+        let travel = last - extra;
+        let guard = (2 * Self::native_step(viewport))
+            .div_ceil(unit)
+            .min(travel / 2);
+        let offset = (item as u64 * travel as u64 / last.max(1) as u64) as usize;
+        let offset = offset.clamp(guard, travel - guard);
+        self.origin = item.saturating_sub(offset).min(extra);
+        self.previous = (item - self.origin) * unit;
+        self.previous
+    }
+
+    fn follow(&mut self, pos: usize, viewport: usize, unit: usize, total: usize) -> usize {
+        let end = Self::extent(total, unit).saturating_sub(viewport);
+        // CSSOM rounds the client size and truncates fractional offsets at zoom.
+        let pos = if pos > 0 && end.saturating_sub(pos) <= 2 {
+            end
+        } else {
+            pos
+        };
+        let extra = total.saturating_sub(TRACK_PIXELS / unit);
+        if extra == 0 || pos == 0 || pos == end {
+            self.origin = (pos as u64 * extra as u64 / end.max(1) as u64) as usize;
+        } else {
+            self.origin = self.origin.min(extra);
+            // A thumb jump traverses the remaining logical range in that direction.
+            let step = Self::native_step(viewport);
+            if pos.abs_diff(self.previous) > step {
+                if pos > self.previous {
+                    self.origin += ((extra - self.origin) as u64 * (pos - self.previous) as u64
+                        / (end - self.previous) as u64) as usize;
+                } else {
+                    self.origin = (self.origin as u64 * pos as u64 / self.previous as u64) as usize;
+                }
+            }
+            if (pos < step && self.origin > 0) || (end - pos < step && self.origin < extra) {
+                let top = self.seek(self.origin + pos / unit, viewport, unit, total);
+                self.previous = (top + pos % unit).min(end);
+                return self.previous;
+            }
+        }
+        self.previous = pos;
+        pos
+    }
+}
+
 // Picks the start of the next loaded window, or None while the loaded one still covers
 // the visible range and a margin. All values count rows or columns.
 fn next_window(
@@ -934,6 +1012,35 @@ mod tests {
         assert!(html.contains("&lt;svg&gt;"));
         assert!(!html.contains("<script>"));
     }
+    #[test]
+    fn scroll_tracks_preserve_native_steps_and_reach_the_last_item() {
+        let total = i32::MAX as usize;
+        for unit in [22, 88] {
+            let mut track = ScrollTrack::default();
+            assert_eq!(track.follow(44, 24, unit, total), 44);
+            assert_eq!(track.follow(944, 24, unit, total), 944);
+            assert_eq!(track.origin, 0);
+            let height = 317;
+            let end = ScrollTrack::extent(total, unit) - height;
+            for pos in (0..30_000).step_by(44) {
+                assert_eq!(track.follow(pos, height, unit, total), pos);
+                assert_eq!(track.origin, 0);
+            }
+            let middle = track.follow(end / 2, height, unit, total);
+            let first = track.origin + middle / unit;
+            assert!((total / 3..2 * (total / 3)).contains(&first));
+            let next = track.follow(middle + unit, height, unit, total);
+            assert_eq!(track.origin + next / unit, first + 1);
+            let top = track.seek(1_234_567, height, unit, total);
+            let offset = track.follow(top, height, unit, total);
+            assert_eq!(track.origin + offset / unit, 1_234_567);
+            let bottom = track.follow(end - 1, height, unit, total);
+            assert_eq!(track.origin + (bottom + height) / unit, total);
+            assert_eq!(track.follow(0, height, unit, total), 0);
+            assert_eq!(track.origin, 0);
+        }
+    }
+
     #[test]
     fn table_windows_follow_scrolling_and_stop_at_the_edges() {
         assert_eq!(next_window(0..20, 10, 0..100, 100, 1000), None);

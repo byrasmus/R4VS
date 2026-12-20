@@ -326,6 +326,94 @@ struct Table {
 }
 
 impl Table {
+    // Prefetch often changes only the margins. Verify the painted rectangle
+    // before keeping any DOM across R replies, including for active bindings.
+    fn same_cells(&self, old: &Self, rows: &Range<usize>, cols: &Range<usize>) -> bool {
+        if self.automatic != old.automatic
+            || self.total != old.total
+            || self.cols != old.cols
+            || rows.is_empty()
+            || cols.is_empty()
+            || self.row > rows.start
+            || self.loaded_rows().end < rows.end
+            || self.col > cols.start
+            || self.loaded_cols().end < cols.end
+        {
+            return false;
+        }
+        let a = rows.start - self.row..rows.end - self.row;
+        let b = rows.start - old.row..rows.end - old.row;
+        self.names[a.clone()] == old.names[b.clone()]
+            && cols.clone().all(|index| {
+                let x = &self.columns[index - self.col];
+                let y = &old.columns[index - old.col];
+                x.name == y.name
+                    && x.kind == y.kind
+                    && x.shape == y.shape
+                    && x.cells[a.clone()] == y.cells[b.clone()]
+            })
+    }
+
+    fn write_rows(&self, html: &mut String, rows: Range<usize>, cols: &Range<usize>) {
+        for row in rows {
+            let i = row - self.row;
+            let name = &self.names[i];
+            write!(
+                html,
+                "<tr><th scope='row' title='{0}'>{0}</th>",
+                escape(name)
+            )
+            .unwrap();
+            for column in &self.columns[cols.start - self.col..cols.end - self.col] {
+                let number = matches!(column.kind.as_str(), "numeric" | "integer");
+                match &column.cells[i] {
+                    Some(text) if number => {
+                        write!(
+                            html,
+                            "<td class='number' title='{0}'>{0}</td>",
+                            escape(text)
+                        )
+                    }
+                    Some(text)
+                        if matches!(column.kind.as_str(), "factor" | "logical" | "ordered") =>
+                    {
+                        write!(
+                            html,
+                            "<td><span class='category' title='{0}'>{0}</span></td>",
+                            escape(text)
+                        )
+                    }
+                    Some(text) => write!(html, "<td title='{0}'>{0}</td>", escape(text)),
+                    None if number => write!(html, "<td class='number missing'>NA</td>"),
+                    None => write!(html, "<td class='missing'>NA</td>"),
+                }
+                .unwrap();
+            }
+            html.push_str("</tr>");
+        }
+    }
+
+    fn column_width(&self, index: usize) -> usize {
+        if self.cols > WINDOW_COLS {
+            return COLUMN_WIDTH;
+        }
+        let col = &self.columns[index - self.col];
+        let min = match col.shape.as_str() {
+            "number" => 64,
+            "time" => 152,
+            _ => 96,
+        };
+        min.max(30 + 7 * col.name.chars().take(20).count())
+    }
+
+    fn column_left(&self, column: usize, origin: usize) -> usize {
+        if self.cols > WINDOW_COLS {
+            column.saturating_sub(origin) * COLUMN_WIDTH
+        } else {
+            (self.col..column).map(|i| self.column_width(i)).sum()
+        }
+    }
+
     fn name_width(&self) -> usize {
         if self.automatic {
             (self.total.to_string().len() * 7 + 16).max(34)
@@ -604,6 +692,10 @@ struct Ui {
     visited: Vec<(String, Option<String>)>,
     place: usize,
     table: Option<Table>,
+    vertical: super::ScrollTrack,
+    horizontal: super::ScrollTrack,
+    painted_rows: Range<usize>,
+    painted_cols: Range<usize>,
     sort: Option<(usize, bool)>,
     filters: Vec<Filter>,
     card_row: usize,
@@ -618,8 +710,6 @@ const HEADER_HEIGHT: usize = 52;
 const COLUMN_WIDTH: usize = 88;
 const WINDOW_ROWS: usize = 100;
 const WINDOW_COLS: usize = 30;
-// Browsers clip elements taller than about 33 million pixels.
-const MAX_ROWS: usize = 1_200_000;
 
 thread_local! { static UI: RefCell<Ui> = RefCell::default(); }
 
@@ -706,10 +796,8 @@ fn show_and_focus(name: &str) {
     focus(&format!("tab-{name}"));
 }
 
-fn visible(offset: i32, length: i32, unit: usize) -> Range<usize> {
-    let offset = offset.max(0) as usize;
-    let length = length.max(0) as usize;
-    offset / unit..(offset + length).div_ceil(unit)
+fn visible(origin: usize, offset: usize, length: usize, unit: usize) -> Range<usize> {
+    origin + offset / unit..origin + (offset + length).div_ceil(unit)
 }
 
 fn ask_help(topic: &str) {
@@ -923,37 +1011,70 @@ impl Ui {
         }
     }
 
+    fn viewport(&mut self) -> (Range<usize>, Range<usize>) {
+        let Some(table) = &self.table else {
+            return (0..0, 0..0);
+        };
+        let grid = el("grid");
+        if grid.hidden() {
+            return (self.card_row..self.card_row + step(), table.loaded_cols());
+        }
+        let height = (grid.client_height() as usize).saturating_sub(HEADER_HEIGHT);
+        let width = (grid.client_width() as usize).saturating_sub(table.name_width());
+        let top = grid.scroll_top().max(0) as usize;
+        let left = grid.scroll_left().max(0) as usize;
+        let origin = (self.vertical.origin, self.horizontal.origin);
+        let y = self.vertical.follow(top, height, ROW_HEIGHT, table.rows);
+        if top != y {
+            grid.set_scroll_top(y as i32);
+        }
+        let rows = visible(self.vertical.origin, y, height, ROW_HEIGHT);
+        let cols = if table.cols <= WINDOW_COLS {
+            let mut edge = 0;
+            let mut start = table.col;
+            let mut end = table.col;
+            for col in table.loaded_cols() {
+                if edge < left + width {
+                    end = col + 1;
+                }
+                edge += table.column_width(col);
+                if edge <= left {
+                    start = col + 1;
+                }
+            }
+            start..end
+        } else {
+            let x = self
+                .horizontal
+                .follow(left, width, COLUMN_WIDTH, table.cols);
+            if left != x {
+                grid.set_scroll_left(x as i32);
+            }
+            visible(self.horizontal.origin, x, width, COLUMN_WIDTH)
+        };
+        if origin != (self.vertical.origin, self.horizontal.origin) {
+            self.painted_rows = 0..0;
+            self.painted_cols = 0..0;
+        }
+        (rows, cols)
+    }
+
     // Loads the rows and columns around the viewport. One request runs at a time.
     fn load_table(&mut self) {
         if self.loading || !self.ready || el("data").hidden() {
             return;
         }
+        let (rows, cols) = self.viewport();
+        self.fetch_window(rows, cols);
+    }
+
+    fn fetch_window(&mut self, rows: Range<usize>, cols: Range<usize>) {
         let Some(table) = &self.table else {
             self.request_table(0, 0);
             return;
         };
-        let grid = el("grid");
-        let rows = if grid.hidden() {
-            self.card_row..self.card_row + step()
-        } else {
-            visible(
-                grid.scroll_top(),
-                grid.client_height() - HEADER_HEIGHT as i32,
-                ROW_HEIGHT,
-            )
-        };
-        let cols = if grid.hidden() || table.cols <= WINDOW_COLS {
-            table.loaded_cols()
-        } else {
-            visible(
-                grid.scroll_left(),
-                grid.client_width() - table.name_width() as i32,
-                COLUMN_WIDTH,
-            )
-        };
-        let total = table.rows.min(MAX_ROWS);
-        let row = next_window(rows, 10, table.loaded_rows(), WINDOW_ROWS, total);
-        let col = if grid.hidden() {
+        let row = next_window(rows, 10, table.loaded_rows(), WINDOW_ROWS, table.rows);
+        let col = if el("grid").hidden() || table.cols <= WINDOW_COLS {
             None
         } else {
             next_window(cols, 2, table.loaded_cols(), WINDOW_COLS, table.cols)
@@ -986,8 +1107,10 @@ impl Ui {
     }
 
     fn reload_table_from_top(&mut self) {
+        self.painted_rows = 0..0;
         disabled("reset-data", false);
         self.card_row = 0;
+        self.vertical = Default::default();
         el("grid").set_scroll_top(0);
         self.stale = true;
         el("data-size").set_inner_text("Waiting for R…");
@@ -1005,8 +1128,43 @@ impl Ui {
 
     fn receive_table(&mut self, table: Table, generation: Option<u32>, failed: bool) {
         self.loading = false;
+        // A delayed scroll reply can belong to a position we have already left.
+        // A changed result size must be applied first so the browser can clamp it.
+        if !failed
+            && !table.open
+            && !self.stale
+            && generation.is_some()
+            && self
+                .table
+                .as_ref()
+                .is_some_and(|old| old.rows == table.rows && old.cols == table.cols)
+        {
+            let (rows, cols) = self.viewport();
+            let missed = |view: Range<usize>, loaded: Range<usize>| {
+                !view.is_empty()
+                    && !loaded.is_empty()
+                    && (view.end <= loaded.start || loaded.end <= view.start)
+            };
+            self.stale = missed(rows, table.loaded_rows())
+                || (!el("grid").hidden() && missed(cols, table.loaded_cols()));
+        }
         if self.stale && !table.open {
             self.load_table();
+            return;
+        }
+        // A replaced binding can shrink past the requested window. Re-read
+        // from the start before exposing an empty or partial slice as current.
+        if !failed
+            && !table.open
+            && ((table.row > 0 && table.row >= table.rows)
+                || (table.col > 0 && (table.col >= table.cols || table.cols <= WINDOW_COLS)))
+        {
+            self.vertical = Default::default();
+            self.horizontal = Default::default();
+            self.card_row = 0;
+            el("grid").set_scroll_top(0);
+            el("grid").set_scroll_left(0);
+            self.request_table(0, 0);
             return;
         }
         el("grid").remove_attribute("aria-busy").unwrap();
@@ -1018,6 +1176,8 @@ impl Ui {
             self.sort = None;
             self.filters.clear();
             self.card_row = 0;
+            self.vertical = Default::default();
+            self.horizontal = Default::default();
             column_tools(false, false);
             mode(false);
             field("data-filter").set_value("");
@@ -1045,9 +1205,6 @@ impl Ui {
         if table.rows != table.total {
             write!(size, " · {} matching", table.rows).unwrap();
         }
-        if table.rows > MAX_ROWS {
-            write!(size, " · first {MAX_ROWS} shown").unwrap();
-        }
         el("data-size").set_inner_text(&size);
         el("data-size").set_title(&size);
         el("data-title").set_title(&table.title);
@@ -1057,17 +1214,62 @@ impl Ui {
         } else {
             "No matching rows. Try changing the filters."
         });
+        // Even a zoomed-out display must have scroll travel beyond the first
+        // transport window. Allow for a partial item on each edge.
+        let grid = el("grid").style();
+        for (axis, limit, exceeds) in [
+            (
+                "max-height",
+                HEADER_HEIGHT + (WINDOW_ROWS - 1) * ROW_HEIGHT,
+                table.rows > WINDOW_ROWS,
+            ),
+            (
+                "max-width",
+                table.name_width() + (WINDOW_COLS - 1) * COLUMN_WIDTH,
+                table.cols > WINDOW_COLS,
+            ),
+        ] {
+            if exceeds {
+                grid.set_property(axis, &format!("{limit}px")).unwrap();
+            } else {
+                grid.remove_property(axis).unwrap();
+            }
+        }
+        let sheet = el("sheet").style();
+        let height = super::ScrollTrack::extent(table.rows, ROW_HEIGHT) + HEADER_HEIGHT;
+        let width = table.name_width()
+            + if table.cols <= WINDOW_COLS {
+                table.column_left(table.loaded_cols().end, 0)
+            } else {
+                super::ScrollTrack::extent(table.cols, COLUMN_WIDTH)
+            };
+        sheet
+            .set_property("height", &format!("{height}px"))
+            .unwrap();
+        sheet.set_property("width", &format!("{width}px")).unwrap();
+        let reuse = !table.open
+            && generation.is_some()
+            && (table.cols > WINDOW_COLS || !changed)
+            && !el("grid").hidden()
+            && self.table.as_ref().is_some_and(|old| {
+                (old.row != table.row || old.col != table.col)
+                    && table.same_cells(old, &self.painted_rows, &self.painted_cols)
+            });
+        if !reuse {
+            self.painted_rows = 0..0;
+            self.painted_cols = 0..0;
+        }
         self.table = Some(table);
         self.controls(changed);
-        self.draw_table();
+        self.draw_table(false);
         if let Some(generation) = generation {
             send(Action::Displayed { generation });
         }
         if failed {
             self.table_error("The last refresh failed. Showing previous results.");
-            return;
+        } else {
+            self.load_table();
         }
-        self.load_table();
     }
 
     fn table_error(&mut self, error: &str) {
@@ -1082,39 +1284,95 @@ impl Ui {
         }
     }
 
-    fn draw_table(&self) {
+    fn draw_table(&mut self, scrolling: bool) {
+        if self.table.is_none() || el("data").hidden() {
+            return;
+        }
+        let (rows, cols) = self.viewport();
+        if scrolling && !self.loading && self.ready {
+            self.fetch_window(rows.clone(), cols.clone());
+        }
         let Some(table) = &self.table else { return };
+        self.pager();
         if el("grid").hidden() {
-            self.pager();
             self.cards();
             return;
         }
+        let covered = |painted: &Range<usize>, view: &Range<usize>, total: usize| {
+            painted.start <= view.start && painted.end >= view.end.min(total)
+        };
+        if covered(&self.painted_rows, &rows, table.rows)
+            && covered(&self.painted_cols, &cols, table.cols)
+            && (!self.painted_rows.is_empty() || !self.painted_cols.is_empty())
+        {
+            return;
+        }
+        let crop = |view: Range<usize>, loaded: Range<usize>, margin| {
+            let start = view
+                .start
+                .saturating_sub(margin)
+                .clamp(loaded.start, loaded.end);
+            start..(view.end + margin).clamp(start, loaded.end)
+        };
+        let mut rows = crop(rows, table.loaded_rows(), 5);
+        let mut cols = crop(cols, table.loaded_cols(), 2);
+        if (table.rows != 0 && rows.is_empty()) || (table.cols != 0 && cols.is_empty()) {
+            return;
+        }
+        // Keep alternating stripes on the same logical rows.
+        if rows.start > table.row && rows.start % 2 == 1 {
+            rows.start -= 1;
+        }
+        rows.start = rows.start.max(self.vertical.origin);
+        cols.start = cols.start.max(self.horizontal.origin);
+        let cells = el("cells");
+        let top = (rows.start - self.vertical.origin) * ROW_HEIGHT;
+        cells
+            .style()
+            .set_property("top", &format!("{top}px"))
+            .unwrap();
+        let old = std::mem::replace(&mut self.painted_rows, rows.clone());
+        // Keep the header, focus and overlapping rows in place on vertical scroll.
+        if cols == self.painted_cols && rows.start < old.end && old.start < rows.end {
+            let body = cells.query_selector("tbody").unwrap().unwrap();
+            for _ in old.start..rows.start {
+                body.first_element_child().unwrap().remove();
+            }
+            for _ in rows.end..old.end {
+                body.last_element_child().unwrap().remove();
+            }
+            for (edge, entering) in [
+                ("afterbegin", rows.start..old.start),
+                ("beforeend", old.end..rows.end),
+            ] {
+                if !entering.is_empty() {
+                    let mut html = String::new();
+                    table.write_rows(&mut html, entering, &cols);
+                    body.insert_adjacent_html(edge, &html).unwrap();
+                }
+            }
+            return;
+        }
+        self.painted_cols = cols.clone();
         let row_label = if table.automatic { "#" } else { "Row name" };
         let mut html = String::new();
-        let mut sheet_width = table.name_width();
+        let left = table.column_left(cols.start, self.horizontal.origin);
+        let width =
+            table.name_width() + (cols.clone()).map(|i| table.column_width(i)).sum::<usize>();
         if table.cols <= WINDOW_COLS {
-            write!(html, "<colgroup><col width='{sheet_width}'>").unwrap();
-            for col in &table.columns {
-                let min = match col.shape.as_str() {
-                    "number" => 64,
-                    "time" => 152,
-                    _ => 96,
-                };
-                let width = min.max(30 + 7 * col.name.chars().take(20).count());
-                write!(html, "<col width='{width}'>").unwrap();
-                sheet_width += width;
+            write!(html, "<colgroup><col width='{}'>", table.name_width()).unwrap();
+            for index in cols.clone() {
+                write!(html, "<col width='{}'>", table.column_width(index)).unwrap();
             }
             html.push_str("</colgroup>");
-        } else {
-            sheet_width += table.cols * COLUMN_WIDTH;
         }
         write!(
             html,
             "<thead><tr><th scope='col' aria-label='Row'>{row_label}</th>"
         )
         .unwrap();
-        for (i, column) in table.columns.iter().enumerate() {
-            let index = table.col + i;
+        for index in cols.clone() {
+            let column = &table.columns[index - table.col];
             let (order, arrow) = match self.sort {
                 Some((current, down)) if current == index => {
                     if down {
@@ -1140,88 +1398,50 @@ impl Ui {
             .unwrap();
         }
         html.push_str("</tr></thead><tbody>");
-        for (i, name) in table.names.iter().enumerate() {
-            write!(
-                html,
-                "<tr><th scope='row' title='{0}'>{0}</th>",
-                escape(name)
-            )
-            .unwrap();
-            for column in &table.columns {
-                let number = matches!(column.kind.as_str(), "numeric" | "integer");
-                match &column.cells[i] {
-                    Some(text) if number => {
-                        write!(
-                            html,
-                            "<td class='number' title='{0}'>{0}</td>",
-                            escape(text)
-                        )
-                    }
-                    Some(text)
-                        if matches!(column.kind.as_str(), "factor" | "logical" | "ordered") =>
-                    {
-                        write!(
-                            html,
-                            "<td><span class='category' title='{0}'>{0}</span></td>",
-                            escape(text)
-                        )
-                    }
-                    Some(text) => write!(html, "<td title='{0}'>{0}</td>", escape(text)),
-                    None if number => write!(html, "<td class='number missing'>NA</td>"),
-                    None => write!(html, "<td class='missing'>NA</td>"),
-                }
-                .unwrap();
-            }
-            html.push_str("</tr>");
-        }
+        table.write_rows(&mut html, rows, &cols);
         html.push_str("</tbody>");
 
         let focused = el("data").owner_document().unwrap().active_element();
         let focused = focused
             .filter(|element| element.closest("#cells").unwrap().is_some())
-            .and_then(|element| element.get_attribute("data-index"));
-        let cells = el("cells");
+            .and_then(|element| {
+                ["data-index", "data-filter-col"]
+                    .into_iter()
+                    .find_map(|attr| {
+                        element
+                            .get_attribute(attr)
+                            .map(|index| format!("[{attr}='{index}']"))
+                    })
+            });
         cells.set_inner_html(&html);
-        if let Some(index) = focused
-            && let Some(button) = cells
-                .query_selector(&format!("[data-index='{index}']"))
-                .unwrap()
-        {
-            let _ = button.unchecked_into::<HtmlElement>().focus();
-        }
-        let place = |id: &str, name: &str, pixels: usize| {
-            el(id)
+        let place = |name: &str, pixels: usize| {
+            cells
                 .style()
                 .set_property(name, &format!("{pixels}px"))
                 .unwrap();
         };
-        place("cells", "top", table.row * ROW_HEIGHT);
-        place("cells", "left", table.col * COLUMN_WIDTH);
-        place(
-            "sheet",
-            "height",
-            table.rows.min(MAX_ROWS) * ROW_HEIGHT + HEADER_HEIGHT,
-        );
-        place("sheet", "width", sheet_width);
-        place("cells", "--row-name", table.name_width());
-        place(
-            "cells",
-            "width",
-            if table.cols <= WINDOW_COLS {
-                sheet_width
-            } else {
-                table.name_width() + table.columns.len() * COLUMN_WIDTH
-            },
-        );
+        place("left", left);
+        place("--row-name", table.name_width());
+        place("width", width);
         cells
             .class_list()
-            .toggle_with_force("fit", table.cols <= WINDOW_COLS)
+            .toggle_with_force("fit", table.cols == cols.len())
             .unwrap();
         cells
             .class_list()
             .toggle_with_force("indexed", table.automatic)
             .unwrap();
-        self.pager();
+        if let Some(selector) = focused {
+            if let Some(button) = cells.query_selector(&selector).unwrap() {
+                let options = web_sys::FocusOptions::new();
+                options.set_prevent_scroll(true);
+                let _ = button
+                    .unchecked_into::<HtmlElement>()
+                    .focus_with_options(&options);
+            } else {
+                focus("grid");
+            }
+        }
     }
 
     fn load_packages(&mut self) {
@@ -1892,10 +2112,7 @@ pub fn mount_zoom() {
 #[wasm_bindgen]
 pub fn grid_resized() {
     if !el("grid").hidden() {
-        UI.with_borrow_mut(|ui| {
-            ui.pager();
-            ui.load_table();
-        });
+        UI.with_borrow_mut(|ui| ui.draw_table(true));
     }
 }
 
@@ -2364,6 +2581,8 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 }
                 ui.filters = filters.unwrap_or_default();
                 ui.card_row = 0;
+                ui.vertical = Default::default();
+                ui.horizontal = Default::default();
                 column_tools(table.facet.is_some(), table.facet.is_some());
                 field("data-filter").set_value(search);
                 ui.sort = sort.map(|col| (col, down.unwrap_or_default()));
@@ -3106,12 +3325,7 @@ pub fn mount() {
             });
         }
     });
-    listen(&el("grid"), "scroll", |_: web_sys::Event| {
-        UI.with_borrow_mut(|ui| {
-            ui.pager();
-            ui.load_table();
-        })
-    });
+    listen(&el("grid"), "scroll", |_: web_sys::Event| grid_resized());
     listen(&el("data-filter"), "input", |_: web_sys::Event| {
         UI.with_borrow_mut(Ui::reload_table_from_top)
     });

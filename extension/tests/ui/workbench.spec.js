@@ -72,6 +72,7 @@ test.beforeEach(async ({page}) => {
             'copyPlot',
             'openFile',
             'table',
+            'displayed',
             'stopshiny',
             'shortcuts',
             'plot',
@@ -1415,6 +1416,111 @@ test('A small table fills the pane and a dismissed summary cannot reopen it', as
   await expect(page.locator('#distribution')).toBeHidden();
   await reply({...table, open: false});
   await expect(grid).not.toHaveAttribute('aria-busy', 'true');
+});
+
+test('Grid reaches both distant edges and skips a delayed window after a second jump', async ({page}) => {
+  const rows = 2147483647;
+  const cols = 1000000;
+  const reply = async (row, col, generation) => {
+    const names = Array.from({length: 100}, (_, i) => String(row + i + 1));
+    const columns = Array.from({length: 30}, (_, i) => ({
+      name: 'v' + (col + i + 1),
+      kind: 'integer',
+      shape: 'number',
+      cells: names
+    }));
+    const table = {
+      title: 'big',
+      open: generation === 1,
+      rows,
+      total: rows,
+      cols,
+      row,
+      col,
+      automatic: true,
+      names,
+      columns
+    };
+    await page.evaluate(message => window.postMessage(message, location.origin), {type: 'table', table, generation});
+  };
+  const grid = page.locator('#grid');
+  const displayed = () => page.evaluate(() => window.displayed?.generation);
+  const request = () => page.evaluate(() => [window.table?.row, window.table?.col]);
+  await reply(0, 0, 1);
+  await expect.poll(displayed).toBe(1);
+  const retained = grid.locator('tbody tr:nth-child(11) th');
+  await expect(retained).toHaveText('11');
+  const label = await retained.elementHandle();
+  await grid.evaluate(g => g.scrollTo(0, 8 * 22));
+  await expect(page.locator('#range')).toHaveText(/^Rows 9–/);
+  expect(await label.evaluate(el => el.isConnected && el.innerText === '11')).toBe(true);
+  await grid.evaluate(g => g.scrollTo(0, g.scrollHeight / 2));
+  await expect(grid).toHaveAttribute('aria-busy', 'true');
+  const [middle] = await request();
+  expect(middle).toBeGreaterThan(1000000000);
+  await grid.evaluate(g => g.scrollTo(g.scrollWidth, g.scrollHeight));
+  await expect(page.locator('#range')).toHaveText(/–2147483647 of 2147483647$/);
+  await reply(middle, 0, 2);
+  await expect.poll(request).toEqual([rows - 100, cols - 30]);
+  expect(await displayed()).toBe(1);
+  await reply(rows - 100, cols - 30, 3);
+  await expect.poll(displayed).toBe(3);
+  await expect(grid).not.toHaveAttribute('aria-busy', 'true');
+  await expect(grid.getByRole('button', {name: 'Sort by v1000000'})).toBeInViewport();
+  const last = grid.locator('tbody tr:last-child td:last-child');
+  await expect(last).toHaveText(String(rows));
+  await expect(last).toBeInViewport();
+  await expect(page.locator('#later')).toBeDisabled();
+  await grid.evaluate(g => g.scrollTo(0, 0));
+  await expect.poll(request).toEqual([0, 0]);
+  await reply(0, 0, 4);
+  await expect.poll(displayed).toBe(4);
+  await expect(grid.locator('tbody tr:first-child th')).toHaveText('1');
+  await expect(grid.locator('tbody tr:first-child th')).toBeInViewport();
+
+  // The R binding shrinks while a horizontal read is pending.
+  await grid.evaluate(g => g.scrollTo(g.scrollWidth, 0));
+  await expect.poll(request).toEqual([0, cols - 30]);
+  const small = {title: 'big', open: false, rows: 1, total: 1, cols: 1, row: 0, automatic: true, names: ['1']};
+  const post = (generation, col, columns) =>
+    page.evaluate(message => window.postMessage(message, location.origin), {
+      type: 'table',
+      generation,
+      table: {...small, col, columns}
+    });
+  await post(5, cols - 30, []);
+  await expect.poll(request).toEqual([0, 0]);
+  expect(await displayed()).toBe(4);
+  await post(6, 0, [{name: 'new', kind: 'integer', shape: 'number', cells: ['42']}]);
+  await expect.poll(displayed).toBe(6);
+  await expect(grid.locator('td')).toHaveText('42');
+  await expect(grid.getByRole('button', {name: 'Sort by new'})).toBeInViewport();
+});
+
+test('Grid can reach a final partial window even on a zoomed-out oversized display', async ({page}) => {
+  await page.setViewportSize({width: 3500, height: 3000});
+  const grid = page.locator('#grid');
+  await grid.evaluate(g => (g.style.zoom = '0.9'));
+  const show = (row, col) => {
+    const names = Array.from({length: 100}, (_, i) => String(row + i + 1));
+    const columns = Array.from({length: 30}, (_, i) => ({
+      name: 'v' + (col + i + 1),
+      kind: 'integer',
+      shape: 'number',
+      cells: names
+    }));
+    const table = {title: 'd', open: !row, rows: 101, total: 101, cols: 31, row, col, automatic: true, names, columns};
+    return page.evaluate(table => window.postMessage({type: 'table', table}, location.origin), table);
+  };
+  await show(0, 0);
+  await page.getByRole('button', {name: 'Maximize table'}).click();
+  await grid.evaluate(g => g.scrollTo(g.scrollWidth, g.scrollHeight));
+  await expect.poll(() => page.evaluate(() => [window.table?.row, window.table?.col])).toEqual([1, 1]);
+  await show(1, 1);
+  await expect(grid.getByRole('button', {name: 'Sort by v31'})).toBeInViewport();
+  const last = grid.locator('tbody tr:last-child td:last-child');
+  await expect(last).toHaveText('101');
+  await expect(last).toBeInViewport();
 });
 
 test('Grid geometry follows the actual visible rows when expanding and restoring', async ({page}) => {

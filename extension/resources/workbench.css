@@ -619,6 +619,7 @@ textarea {
   flex: 1;
   min-height: 76px;
   overflow: auto;
+  overflow-anchor: none;
   scrollbar-width: thin;
 }
 #grid[aria-busy='true'] {
@@ -627,6 +628,7 @@ textarea {
 #sheet {
   position: relative;
   min-width: 100%;
+  overflow: clip;
 }
 #cells {
   position: absolute;

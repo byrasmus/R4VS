@@ -52,7 +52,7 @@ exports.run = async () => {
     const result = await vscode.lm.invokeTool('r4vs_session_status', {input: {}, toolInvocationToken: undefined});
     return JSON.parse(result.content[0].value);
   };
-  const {session, busy, revision, workingDirectory, directoryChoices} = await status();
+  const {session, busy, workingDirectory, directoryChoices} = await status();
   assert.match(session, /^[0-9a-f]{32}$/);
   // Copilot sees where R stands while the Console is shared. Without a workspace R starts in the
   // script's folder, spelled like R's own paths, and the bar offers that folder for both choices.
@@ -87,6 +87,8 @@ exports.run = async () => {
     Workbench.prototype.rInstalls = installs;
     await settings.update('sharedSurfaces', shared, vscode.ConfigurationTarget.Global);
   }
+  // Changing what is shared expired the earlier revision.
+  const {revision} = await status();
   // VS Code enumerates contributed tools even when their Chat condition is false.
   await assert.rejects(
     vscode.lm.invokeTool('r4vs_debug', {
@@ -143,6 +145,29 @@ exports.run = async () => {
   assert.equal(preview.artifact, preview.job);
   assert.equal(preview.artifactVersion, preview.version);
   assert.equal(preview.stale, false);
+  // A caret in a chunk offers the whole body. A smaller selection or an edit expires that target.
+  const reportDoc = await vscode.workspace.openTextDocument(report);
+  const reportText = reportDoc.getText().replaceAll('\r\n', '\n');
+  const bodyStart = reportText.indexOf('\n', reportText.indexOf('```{r')) + 1;
+  const bodyEnd = reportText.indexOf('```', bodyStart);
+  const chunks = new Workbench(vscode.Uri.file(path.resolve(__dirname, '../..')), () => true);
+  const caret = {active: true, visible: true};
+  const wholeChunk = {version: reportDoc.version, start: bodyStart, end: bodyEnd, chunk: true, whole: true};
+  chunks.panels.set(caret, reportDoc);
+  chunks.selectSource(caret, wholeChunk);
+  assert.equal(chunks.currentChunk, undefined, 'only a report has chunks');
+  chunks.reports.set(caret, {});
+  chunks.selectSource(caret, wholeChunk);
+  const {id: chunkId, version: chunkVersion} = chunks.currentChunk;
+  assert.equal(chunkVersion, reportDoc.version);
+  const approvedChunk = chunks.sourceTarget(chunkId, true);
+  assert.equal(approvedChunk.code, reportText.slice(bodyStart, bodyEnd));
+  assert.equal(approvedChunk.whole, true);
+  chunks.selectSource(caret, {...wholeChunk, end: bodyStart + 1, whole: undefined});
+  assert.equal(chunks.currentChunk, undefined, 'a smaller selection never widens to the chunk');
+  assert.throws(() => chunks.sourceTarget(chunkId, true), /changed Source selection/);
+  chunks.selectSource(caret, {...wholeChunk, version: reportDoc.version - 1});
+  assert.equal(chunks.currentChunk, undefined, 'an edited report needs a fresh target');
   try {
     await settings.update('rPath', fixture + '.missing', vscode.ConfigurationTarget.Global);
     const reset = (await status()).preview;
@@ -164,6 +189,18 @@ exports.run = async () => {
     });
   await assert.rejects(runSelection({source: 1}), /changed Source selection/);
   await assert.rejects(runSelection({source: 1, code: 'stop("wrong code")'}), /either a Source selection or code/);
+  // The target can change after the tool checked it. Nothing may then reach R.
+  const {sourceTarget} = Workbench.prototype;
+  const sourceId = Object.getOwnPropertyDescriptor(Workbench.prototype, 'sourceId');
+  try {
+    Workbench.prototype.sourceTarget = () => ({code: 'stop("stale chunk ran")', whole: true});
+    Object.defineProperty(Workbench.prototype, 'sourceId', {configurable: true, get: () => 8});
+    await assert.rejects(runSelection({source: 7}), /Source changed before execution/);
+  } finally {
+    Workbench.prototype.sourceTarget = sourceTarget;
+    Object.defineProperty(Workbench.prototype, 'sourceId', sourceId);
+  }
+  assert.equal((await status()).revision, revision, 'a stale chunk is never dispatched');
   // Exercise history and the native image part locally, without a model or a consent prompt.
   const ui = new Workbench(vscode.Uri.file(path.resolve(__dirname, '../..')));
   let pending = Promise.withResolvers();
@@ -287,19 +324,23 @@ exports.run = async () => {
     assert.equal(trial.debugStop.output, 'værdi');
     assert.throws(() => currentStop.send('n'), /moved/);
     trial.endCallback(6);
-    const sourceOwner = {...owner, source: true};
+    const sourceOwner = {...owner, sourceVersion: source.version};
     assert.ok(trial.callback(sourceOwner, {id: 7, running: true}));
     assert.ok(
       trial.callback(sourceOwner, {id: 7, prompt: 1, kind: 'debug', question: 'Browse[1]>', segment: '42', scope})
     );
     await focused(panel);
     const beforeEdit = trial.debugStop;
+    assert.equal(beforeEdit.sourceChanged, false);
+    assert.equal(trial.panelState(panel).request.scope.sourceVersion, source.version);
     const edit = trial.editSource(source, new vscode.Range(0, 0, 0, 1), '#', panel);
     assert.equal(trial.debugStop, undefined);
     assert.throws(() => beforeEdit.send('n'), /moved/);
     assert.ok(await edit);
     await focused(panel);
     const selectedStop = trial.debugStop;
+    assert.equal(selectedStop.sourceChanged, true);
+    assert.equal(selectedStop.sourceVersion, beforeEdit.sourceVersion);
     assert.notEqual(beforeEdit.stop, selectedStop.stop);
     assert.equal(selectedStop.output, '42');
     const surfaces = settings.inspect('sharedSurfaces').globalValue;
@@ -650,6 +691,12 @@ exports.run = async () => {
       pagePanel.dispose();
       // Closing the side panel can leave focus outside the workbench, which status requires.
       await vscode.commands.executeCommand('workbench.action.focusFirstEditorGroup');
+      // The active tab is reported after the panel closes.
+      const settled = Date.now() + 5000;
+      while (vscode.window.tabGroups.activeTabGroup.activeTab?.input?.viewType !== 'r4vs.workbench') {
+        assert.ok(Date.now() < settled, 'The workbench tab did not become active');
+        await new Promise(resolve => setImmediate(resolve));
+      }
     }
     await settings.update('sharedSurfaces', [], vscode.ConfigurationTarget.Global);
     const current = await status();

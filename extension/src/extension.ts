@@ -426,10 +426,11 @@ export function activate(context: vscode.ExtensionContext) {
     origin: 'user' | 'agent',
     token?: vscode.CancellationToken,
     source?: vscode.TextDocument,
-    sender?: vscode.WebviewPanel
+    sender?: vscode.WebviewPanel,
+    approvedSource?: number
   ): Promise<Reply> {
     const target = session;
-    const selection = typeof input === 'object' && 'console' in input && input.source;
+    const selection = typeof input === 'object' && 'console' in input && input.sourceLine !== undefined;
     const fromSource = origin === 'agent' ? !!source : !!selection;
     const command = selection && !ui.embedded ? input.console : input;
     const cancel = typeof command === 'object' && 'cancel' in command;
@@ -444,6 +445,8 @@ export function activate(context: vscode.ExtensionContext) {
       }
     }
     if (session !== target || token?.isCancellationRequested) throw new Error('Cancelled or stale R session.');
+    if (approvedSource !== undefined && approvedSource !== ui.sourceId)
+      throw new Error('Source changed before execution. Review the current target again.');
     if (sender && !cancel && (!source || !ui.connected(sender, source)))
       throw new Error('The submitting tab closed or changed project.');
     // Releasing an orphaned prompt only drops a token in Rust. It never writes to R.
@@ -491,7 +494,7 @@ export function activate(context: vscode.ExtensionContext) {
     };
     const owner =
       consoleInput && sender && source && origin === 'user'
-        ? {owner: command.owner, panel: sender, doc: source, source: command.source}
+        ? {owner: command.owner, panel: sender, doc: source, sourceVersion: selection ? source.version : undefined}
         : undefined;
     const answer = dispatch(command, origin, 'execute', consoleInput ? accepted : undefined, owner);
     const entry = {
@@ -557,7 +560,7 @@ export function activate(context: vscode.ExtensionContext) {
     const shared = settings().get<string[]>('sharedSurfaces');
     if (!Array.isArray(shared) || !shared.includes(surface)) throw new Error('Sharing disabled for this surface.');
   }
-  function checkExecution(input: Execution): {code: string; doc?: vscode.TextDocument} {
+  function checkExecution(input: Execution): {code: string; doc?: vscode.TextDocument; whole?: boolean} {
     if (input.session !== toolSession() || input.revision !== ui.executionRevision || busy() || ui.awaitingInput)
       throw new Error('Busy or changed R session or plot. Refresh status and confirm the target again.');
     if (input.create !== undefined) {
@@ -812,6 +815,7 @@ export function activate(context: vscode.ExtensionContext) {
           });
         const plot = sharedSurfaces?.includes('plot') ? ui.plotId : undefined;
         const selected = plot ? ui.plotTarget() : undefined;
+        const chunk = sharedSurfaces?.includes('source') ? ui.currentChunk : undefined;
         return toolResult({
           session,
           revision: ui.executionRevision,
@@ -827,7 +831,8 @@ export function activate(context: vscode.ExtensionContext) {
           plot,
           shiny: sharedSurfaces?.includes('shiny') ? shiny.status() : undefined,
           build: packageBuild,
-          source: sharedSurfaces?.includes('source') ? ui.sourceId : undefined,
+          source: sharedSurfaces?.includes('source') && !chunk ? ui.sourceId : undefined,
+          chunk,
           feedback: sharedSurfaces?.includes('source') ? ui.feedbackStatus : undefined,
           preview,
           page: selected?.page,
@@ -868,7 +873,7 @@ export function activate(context: vscode.ExtensionContext) {
         const frame = target.scope?.frame;
         const message =
           input.action === 'stack'
-            ? 'Share function names and available call-site lines for all frames. No arguments or local values.'
+            ? 'Share function names, available call-site lines and the executed Source version for all frames. No arguments or local values.'
             : input.action === 'locals'
               ? 'Share every binding name, kind and available plain scalar display value in frame #' +
                 frame +
@@ -894,7 +899,13 @@ export function activate(context: vscode.ExtensionContext) {
         if (token.isCancellationRequested) throw new Error('Cancelled.');
         if (input.action === 'inspect') return toolResult({stop: input.stop, output: target.output});
         if (input.action === 'stack')
-          return toolResult({stop: input.stop, frame: target.scope!.frame, frames: target.scope!.frames});
+          return toolResult({
+            stop: input.stop,
+            frame: target.scope!.frame,
+            frames: target.scope!.frames,
+            sourceVersion: target.sourceVersion,
+            sourceChanged: target.sourceChanged
+          });
         if (input.action === 'locals')
           return toolResult({
             stop: input.stop,
@@ -1083,10 +1094,10 @@ export function activate(context: vscode.ExtensionContext) {
               }
             };
           }
-          const {code, lines} = ui.sourceTarget(input.source);
+          const {code, lines, whole} = ui.sourceTarget(input.source);
           return {
             confirmationMessages: {
-              title: 'Share the selected Source code with Copilot?',
+              title: whole ? 'Share this entire R chunk with Copilot?' : 'Share the selected Source code with Copilot?',
               message: new vscode.MarkdownString()
                 .appendText(label + ' · Selected lines: ' + lines + '\n')
                 .appendCodeblock(code, 'r')
@@ -1220,13 +1231,15 @@ export function activate(context: vscode.ExtensionContext) {
     }),
     vscode.lm.registerTool<Execution>('r4vs_execute', {
       prepareInvocation({input}) {
-        const {code} = checkExecution(input);
+        const {code, whole} = checkExecution(input);
         const selected = ui.plotId ? ui.plotTarget() : undefined;
         return {
           confirmationMessages: {
-            title: input.create
-              ? 'Create ' + input.create + ' in the live R Environment?'
-              : 'Run R with your account permissions?',
+            title: whole
+              ? 'Run the entire chunk in the live R session?'
+              : input.create
+                ? 'Create ' + input.create + ' in the live R Environment?'
+                : 'Run R with your account permissions?',
             message: new vscode.MarkdownString()
               .appendText(
                 label +
@@ -1243,7 +1256,7 @@ export function activate(context: vscode.ExtensionContext) {
       async invoke({input}, token) {
         const {code, doc} = checkExecution(input);
         const approval = approvalRevision;
-        const reply = await run(code, 'agent', token, doc);
+        const reply = await run(code, 'agent', token, doc, undefined, input.source);
         if (doc && input.source !== ui.sourceId)
           throw new Error('R already ran. Source changed. Refresh status and inspect the result separately.');
         if (token.isCancellationRequested || approval !== approvalRevision || input.session !== toolSession())

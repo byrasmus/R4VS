@@ -26,6 +26,18 @@ pub(super) fn step() -> usize {
     select_box("step").value().parse().unwrap_or(15)
 }
 
+// Replacing a text node on every scroll invalidates ancestor selectors in the workbench.
+pub(super) fn label(id: &str, text: &str) {
+    let element = el(id);
+    if let Some(node) = element.first_child() {
+        if node.node_value().as_deref() != Some(text) {
+            node.set_node_value(Some(text));
+        }
+    } else {
+        element.set_text_content(Some(text));
+    }
+}
+
 pub(super) fn mode(cards: bool) {
     el("grid").set_hidden(cards);
     el("cards").set_hidden(!cards);
@@ -81,18 +93,18 @@ impl Ui {
             grid.set_scroll_top(top as i32);
         }
         self.painted_rows = 0..0;
-        self.draw_table(true);
+        self.scroll_table();
     }
 
     pub(super) fn pager(&self) {
         let Some(table) = &self.table else { return };
         let rows = table.rows;
         let first = self.first_row().min(rows.saturating_sub(1));
-        let size = step();
-        let count = if el("grid").hidden() {
-            size
+        let grid = el("grid");
+        let count = if grid.hidden() {
+            step()
         } else {
-            ((el("grid").client_height().max(0) as usize).saturating_sub(HEADER_HEIGHT)
+            ((grid.client_height().max(0) as usize).saturating_sub(HEADER_HEIGHT)
                 + self.vertical.previous % ROW_HEIGHT)
                 / ROW_HEIGHT
         };
@@ -105,15 +117,16 @@ impl Ui {
                 (first + count.max(1)).min(rows)
             )
         };
-        el("range").set_text_content(Some(&range));
-        let page = first / size;
+        label("range", &range);
         // Grid scrolling is continuous. Only Cards has discrete pages.
-        let position = if el("grid").hidden() {
-            format!("{} / {}", page + 1, rows.div_ceil(size).max(1))
+        if grid.hidden() {
+            label(
+                "position",
+                &format!("{} / {}", first / count + 1, rows.div_ceil(count).max(1)),
+            );
         } else {
-            "Jump by".to_owned()
-        };
-        el("position").set_text_content(Some(&position));
+            label("position", "Jump by");
+        }
         disabled("earlier", first == 0);
         disabled("later", first + count >= rows);
     }
@@ -392,7 +405,7 @@ pub(super) fn viewer_events() {
             };
             grid.set_scroll_left(left as i32);
             ui.painted_cols = 0..0;
-            ui.draw_table(true);
+            ui.scroll_table();
             focus("grid");
         });
     });

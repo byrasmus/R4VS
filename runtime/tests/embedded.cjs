@@ -101,8 +101,8 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
       child.stdin.write(JSON.stringify({v, id: ++id, session: target, command, origin}) + '\n');
       return id;
     }
-    async function run(console, source = false) {
-      const execution = send({owner, console, source});
+    async function run(console, sourceLine) {
+      const execution = send({owner, console, sourceLine});
       assert.equal((await read()).continuation, false);
       assert.deepEqual(await read(), {v, session, id: execution, owner, running: true});
       return execution;
@@ -153,9 +153,9 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     assert.equal(result.result.error, null);
     assert.doesNotMatch(result.output, /Browse/);
     assert.match(result.output, /hej ø$/);
-    send({owner, console: 'browser()', source: true}, 'agent');
+    send({owner, console: 'browser()', sourceLine: 1}, 'agent');
     assert.match((await read()).rejected, /foreign Console/);
-    send({owner, console: 'x <- 0; sum(', source: true});
+    send({owner, console: 'x <- 0; sum(', sourceLine: 1});
     assert.equal((await read()).continuation, false);
     assert.ok((await read()).result.error);
     send('cat(x, Sys.getpid())');
@@ -232,10 +232,10 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     assert.equal(binding('værdi').sample, '42');
     const resumed = await debugLine('c');
     assert.match(resumed.output, /\[1\] 42/);
-    await run('debugonce(f);\nf(9)', true);
+    await run('debugonce(f);\nf(9)', 17);
     stop = await read();
     assert.equal(stop.kind, 'debug');
-    assert.equal(stop.scope.frames[0].name, 'f');
+    assert.deepEqual(stop.scope.frames[0], {name: 'f', line: 18});
     send({owner: owner + 1, execution: stop.id, prompt: stop.prompt, answer: 'c'});
     assert.match((await read()).rejected, /owner|foreign|stale/i);
     send({owner, execution: stop.id, prompt: stop.prompt, interrupt: true});
@@ -342,7 +342,7 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     await interrupted(resumedLoop);
     // Both stops are in the same function and execution. Only the prompt
     // changes when the interrupt handler returns to the next call.
-    const executionWithHandler = await run('tryCatch(f(5), interrupt=function(e) cat("caught")); f(40)', true);
+    const executionWithHandler = await run('tryCatch(f(5), interrupt=function(e) cat("caught")); f(40)', 1);
     stop = await read();
     assert.equal(binding('værdi').sample, '6');
     const prior = {owner, execution: executionWithHandler, prompt: stop.prompt};
@@ -371,6 +371,32 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     assert.match((await debugLine('c', 'agent')).output, /\[1\] 42/);
     send('cat(Sys.getpid(), x, touched)');
     assert.equal((await read()).output, ready.pid + ' 42 FALSE');
+    await run(
+      '# ø\n#line 200 "other.R"\ninner <- function() browser()\nouter <- function() {\n  inner()\n}\nouter()',
+      30
+    );
+    stop = await read();
+    assert.deepEqual(stop.scope.frames, [
+      {name: 'inner', line: 34},
+      {name: 'outer', line: 36}
+    ]);
+    assert.equal((await debugLine('c')).result.error, null);
+    // The nested call still refers to the previous parse, even though
+    // both source references can be named <text>.
+    await run('outer()', 80);
+    stop = await read();
+    assert.deepEqual(stop.scope.frames, [
+      {name: 'inner', line: null},
+      {name: 'outer', line: 80}
+    ]);
+    assert.equal((await debugLine('c')).result.error, null);
+    await run('wrapper <- function() {\n  tmp <-\n    inner()\n}\nwrapper(\n)', 12);
+    stop = await read();
+    assert.deepEqual(stop.scope.frames, [
+      {name: 'inner', line: null},
+      {name: 'wrapper', line: 16}
+    ]);
+    assert.equal((await debugLine('c')).result.error, null);
     await t.test('manual Stop rolls back SQLite before returning to the same Console', async t => {
       send('cat(requireNamespace("RSQLite", quietly = TRUE))');
       if ((await read()).output !== 'TRUE') return t.skip('Requires RSQLite');

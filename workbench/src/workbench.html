@@ -1,6 +1,12 @@
 <svg width="0" height="0" aria-hidden="true" class="icons">
   <defs>
     <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4 20 12 7 20Z" fill="currentColor" /></symbol>
+    <symbol id="i-above" viewBox="0 0 24 24">
+      <path d="M5 4h14l-7 9z" fill="currentColor" opacity="0.55" />
+      <path d="M5 16h14v4H5z" fill="currentColor" />
+    </symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
+    <symbol id="i-outline" viewBox="0 0 24 24"><path d="M4 6h16M8 12h12M8 18h12" /></symbol>
     <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 6 6 6-6 6m9 0h7" /></symbol>
     <symbol id="i-box" viewBox="0 0 24 24"><path d="m3 7 9-5 9 5v10l-9 5-9-5zm0 0 9 5 9-5m-9 5v10M8 5l9 5" /></symbol>
     <symbol id="i-search" viewBox="0 0 24 24">
@@ -75,11 +81,32 @@
         >
       </div>
       <span class="space"></span>
+      <div id="report-tools" hidden>
+        <button id="insert-chunk" title="Insert Chunk (Ctrl+Alt+I)" aria-label="Insert Chunk"
+          ><svg><use href="#i-plus" /></svg>Chunk</button
+        >
+        <button
+          id="section-previous"
+          title="Go to Previous Section or Chunk (Ctrl+PageUp)"
+          aria-label="Go to previous section or chunk"
+          ><svg><use href="#i-chevron" /></svg
+        ></button>
+        <button
+          id="section-next"
+          title="Go to Next Section or Chunk (Ctrl+PageDown)"
+          aria-label="Go to next section or chunk"
+          ><svg><use href="#i-chevron" /></svg
+        ></button>
+        <button id="outline-toggle" title="Show document outline (Ctrl+Shift+O)" aria-pressed="false"
+          ><svg><use href="#i-outline" /></svg>Outline</button
+        >
+      </div>
       <button id="execute" title="Execute line or selection" aria-label="Execute line or selection" disabled
         ><svg><use href="#i-play" /></svg>Run</button
       >
     </header>
     <div id="editor">
+      <div id="chunk-bands" aria-hidden="true"></div>
       <pre id="gutter" aria-hidden="true"></pre><pre id="paint" aria-hidden="true"></pre>
       <textarea
         id="script"
@@ -91,6 +118,8 @@
         autocomplete="off"
         autocapitalize="off"
       ></textarea>
+      <fieldset id="chunk-actions" aria-label="R chunks" disabled></fieldset>
+      <nav id="outline" aria-label="Document outline" hidden></nav>
       <pre id="measure" aria-hidden="true"></pre>
       <aside id="hints" aria-label="R code assistance" hidden></aside>
     </div>

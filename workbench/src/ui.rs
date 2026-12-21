@@ -57,6 +57,8 @@ enum Action<'a> {
         end: u32,
         #[serde(skip_serializing_if = "Option::is_none")]
         chunk: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        whole: Option<bool>,
     },
     Clear {
         session: &'a str,
@@ -164,6 +166,8 @@ enum Action<'a> {
         session: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         version: Option<u32>,
+        #[serde(rename = "sourceLine", skip_serializing_if = "Option::is_none")]
+        source_line: Option<usize>,
         prompt: bool,
         continuation: Option<u32>,
         cancel: bool,
@@ -209,6 +213,8 @@ struct DebugScope {
     frame: u32,
     frames: Vec<StackFrame>,
     objects: Vec<Binding>,
+    #[serde(rename = "sourceVersion")]
+    source_version: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -354,41 +360,44 @@ impl Table {
             })
     }
 
+    fn write_cells(&self, html: &mut String, i: usize, cols: &Range<usize>) {
+        for column in &self.columns[cols.start - self.col..cols.end - self.col] {
+            let number = matches!(column.kind.as_str(), "numeric" | "integer");
+            match &column.cells[i] {
+                Some(text) if number => {
+                    write!(
+                        html,
+                        "<td class='number' title='{0}'>{0}</td>",
+                        escape(text)
+                    )
+                }
+                Some(text) if matches!(column.kind.as_str(), "factor" | "logical" | "ordered") => {
+                    write!(
+                        html,
+                        "<td><span class='category' title='{0}'>{0}</span></td>",
+                        escape(text)
+                    )
+                }
+                Some(text) => write!(html, "<td title='{0}'>{0}</td>", escape(text)),
+                None if number => write!(html, "<td class='number missing'>NA</td>"),
+                None => write!(html, "<td class='missing'>NA</td>"),
+            }
+            .unwrap();
+        }
+    }
+
     fn write_rows(&self, html: &mut String, rows: Range<usize>, cols: &Range<usize>) {
         for row in rows {
             let i = row - self.row;
             let name = &self.names[i];
-            write!(
-                html,
-                "<tr><th scope='row' title='{0}'>{0}</th>",
-                escape(name)
-            )
-            .unwrap();
-            for column in &self.columns[cols.start - self.col..cols.end - self.col] {
-                let number = matches!(column.kind.as_str(), "numeric" | "integer");
-                match &column.cells[i] {
-                    Some(text) if number => {
-                        write!(
-                            html,
-                            "<td class='number' title='{0}'>{0}</td>",
-                            escape(text)
-                        )
-                    }
-                    Some(text)
-                        if matches!(column.kind.as_str(), "factor" | "logical" | "ordered") =>
-                    {
-                        write!(
-                            html,
-                            "<td><span class='category' title='{0}'>{0}</span></td>",
-                            escape(text)
-                        )
-                    }
-                    Some(text) => write!(html, "<td title='{0}'>{0}</td>", escape(text)),
-                    None if number => write!(html, "<td class='number missing'>NA</td>"),
-                    None => write!(html, "<td class='missing'>NA</td>"),
-                }
-                .unwrap();
-            }
+            // Stripe by logical row, even when the first row is removed.
+            html.push_str(if row % 2 == 1 {
+                "<tr class='even'>"
+            } else {
+                "<tr>"
+            });
+            write!(html, "<th scope='row' title='{0}'>{0}</th>", escape(name)).unwrap();
+            self.write_cells(html, i, cols);
             html.push_str("</tr>");
         }
     }
@@ -649,7 +658,7 @@ struct Ui {
     hints: assistance::Hints,
     version: u32,
     dirty: Option<crate::source::Edit>,
-    selection: Option<(u32, u32, u32)>,
+    selection: Option<(u32, u32, u32, bool)>,
     pending: bool,
     save: Option<Action<'static>>,
     // A build waits like Save, so it never runs files older than Source shows.
@@ -670,6 +679,9 @@ struct Ui {
     debug_scope: Option<DebugScope>,
     restore_frame: bool,
     submitted: Option<String>,
+    // The chunks left in a run of several and the command now running.
+    queue: Option<Queue>,
+    outline: String,
     history: Vec<Command>,
     cursor: usize,
     draft: String,
@@ -850,6 +862,21 @@ fn set_input(value: &str) {
     area("input").set_value(value);
 }
 
+enum RunTarget {
+    Console,
+    Statement { advance: bool },
+    // The chunk whose button was pressed, or the one holding the caret.
+    Chunk(Option<u32>),
+}
+
+struct Queue {
+    session: String,
+    version: u32,
+    left: std::collections::VecDeque<usize>,
+    command: Option<u32>,
+    done: bool,
+}
+
 mod assistance;
 mod build;
 mod export;
@@ -858,16 +885,35 @@ mod report;
 mod viewer;
 use viewer::{column_tools, mode, step, viewer_events};
 
+enum Submission<'a> {
+    Source(Range<usize>),
+    Console(String),
+    Command(&'a str),
+    Cancel,
+}
+
 impl Ui {
     fn publish_selection(&mut self, (start, end): (u32, u32)) {
-        let selected = start < end && !self.pending && el("conflict").hidden();
-        let next = selected.then_some((self.version, start, end));
+        let current = !self.pending && el("conflict").hidden();
+        let whole = (current && start == end)
+            .then(|| self.source.current_chunk(start, end))
+            .flatten();
+        let (from, to) = whole.as_ref().map_or((start, end), |body| {
+            (
+                self.source.offset(body.start) as u32,
+                self.source.offset(body.end) as u32,
+            )
+        });
+        let selected = current && from < to;
+        // Selecting exactly the body and leaving a caret inside it have different scopes.
+        let next = selected.then_some((self.version, from, to, whole.is_some()));
         if self.selection != next {
             self.selection = next;
             send(Action::Selection {
                 version: self.version,
-                start,
-                end: if selected { end } else { start },
+                start: from,
+                end: if selected { to } else { from },
+                whole: whole.as_ref().map(|_| true),
                 chunk: (selected && self.source.literate).then(|| {
                     self.source
                         .code(self.source.byte(start), self.source.byte(end))
@@ -878,6 +924,14 @@ impl Ui {
     }
 
     fn sync_edit(&mut self) {
+        if let Some(version) = self
+            .debug_scope
+            .as_ref()
+            .and_then(|scope| scope.source_version)
+            && (self.dirty.is_some() || version != self.version)
+        {
+            el("frame-status").set_inner_text("Source changed");
+        }
         if self.pending || !el("conflict").hidden() {
             return;
         }
@@ -911,7 +965,9 @@ impl Ui {
         }
     }
 
-    fn execute(&mut self, source: bool, advance: bool) {
+    fn execute(&mut self, target: RunTarget) {
+        let source = !matches!(target, RunTarget::Console);
+        let advance = matches!(target, RunTarget::Statement { advance: true });
         if self.submitted.is_some() || !self.ready && (source || self.continuation.is_none()) {
             return;
         }
@@ -920,12 +976,33 @@ impl Ui {
             return;
         }
         let editor = area(if source { "script" } else { "input" });
-        let (code, draft, next) = if source {
+        if source {
             if self.source.text.is_empty() {
                 return;
             }
             let start = editor.selection_start().unwrap().unwrap();
             let end = editor.selection_end().unwrap().unwrap();
+            let (start, end) = if let RunTarget::Chunk(chosen) = target {
+                if self.pending {
+                    el("state").set_inner_text(
+                        "Waiting for edits. Run the chunk again when synchronized.",
+                    );
+                    return;
+                }
+                let Some(body) = self
+                    .source
+                    .current_chunk(chosen.unwrap_or(start), chosen.unwrap_or(end))
+                else {
+                    el("state").set_inner_text("Place the cursor inside a complete R chunk");
+                    return;
+                };
+                (
+                    self.source.offset(body.start) as u32,
+                    self.source.offset(body.end) as u32,
+                )
+            } else {
+                (start, end)
+            };
             let Some(range) = self
                 .source
                 .code(self.source.byte(start), self.source.byte(end))
@@ -935,41 +1012,105 @@ impl Ui {
             };
             let offset = self.source.offset(range.start) as u32;
             let (code, next) = execution(
-                &self.source.text[range],
+                &self.source.text[range.clone()],
                 start - offset,
                 end - offset,
                 advance,
             );
-            (code.to_owned(), String::new(), next.map(|n| n + offset))
+            let code = range.start + code.start..range.start + code.end;
+            if self.source.text[code.clone()].trim().is_empty() {
+                return;
+            }
+            self.submit(Submission::Source(code));
+            if let Some(n) = next {
+                editor.set_selection_range(n + offset, n + offset).unwrap();
+            }
         } else {
             let value = editor.value();
-            (value.clone(), value, None)
-        };
-        if code.trim().is_empty() && self.continuation.is_none() {
-            return;
-        }
-        self.submit(&code, draft, source.then_some(self.version));
-        if let Some(n) = next {
-            editor.set_selection_range(n, n).unwrap();
+            if !value.trim().is_empty() || self.continuation.is_some() {
+                self.submit(Submission::Console(value));
+            }
         }
     }
 
-    fn submit(&mut self, code: &str, draft: String, version: Option<u32>) {
+    // Runs chunks one at a time so each keeps its own Console entry and source line.
+    fn run_chunks(&mut self, bytes: std::ops::Range<usize>) {
+        if self.submitted.is_some() || !self.ready {
+            return;
+        }
+        if self.pending {
+            el("state")
+                .set_inner_text("Waiting for edits. Run the chunks again when synchronized.");
+            return;
+        }
+        let left: std::collections::VecDeque<_> = self.source.evaluated(bytes).collect();
+        if left.is_empty() {
+            el("state").set_inner_text("No R chunks to run here");
+            return;
+        }
+        self.queue = Some(Queue {
+            session: self.session.clone(),
+            version: self.version,
+            left,
+            command: None,
+            done: true,
+        });
+        self.next_chunk();
+    }
+
+    // An error, Stop, an edit or another session ends the run. Nothing is replayed.
+    fn next_chunk(&mut self) {
+        let Some(mut queue) = self.queue.take_if(|q| q.done && self.ready) else {
+            return;
+        };
+        if self.submitted.is_some() || queue.session != self.session {
+            return;
+        }
+        let Some(start) = queue.left.pop_front() else {
+            return;
+        };
+        if queue.version != self.version || self.pending {
+            el("state").set_inner_text("Report changed. The remaining chunks did not run.");
+            return;
+        }
+        self.execute(RunTarget::Chunk(Some(start as u32)));
+        if self.submitted.is_some() {
+            queue.command = None;
+            queue.done = false;
+            self.queue = Some(queue);
+        }
+    }
+
+    fn submit(&mut self, submission: Submission) {
+        let (code, source_line) = match &submission {
+            Submission::Source(range) => (
+                &self.source.text[range.clone()],
+                Some(self.source.row(range.start) + 1),
+            ),
+            Submission::Console(value) => (value.as_str(), None),
+            Submission::Command(code) => (*code, None),
+            Submission::Cancel => ("", None),
+        };
         el("state").set_inner_text("Waiting for R…");
         send(Action::Execute {
             code,
             session: &self.session,
-            version,
-            prompt: !draft.is_empty(),
+            version: source_line.map(|_| self.version),
+            source_line,
+            prompt: matches!(submission, Submission::Console(_)),
             continuation: self.continuation,
             cancel: self.continuation.is_some() && code.trim().is_empty(),
         });
-        self.submitted = Some(draft);
+        self.submitted = Some(match submission {
+            Submission::Console(value) => value,
+            Submission::Cancel => area("input").value(),
+            _ => String::new(),
+        });
     }
 
     fn cancel_input(&mut self) {
         if self.continuation.is_some() && self.submitted.is_none() {
-            self.submit("", area("input").value(), None);
+            self.submit(Submission::Cancel);
         }
     }
 
@@ -1007,7 +1148,7 @@ impl Ui {
             && let Some(item) = self.objects.get(index)
         {
             let code = view_call(&item.name);
-            self.submit(&code, String::new(), None);
+            self.submit(Submission::Command(&code));
         }
     }
 
@@ -1073,11 +1214,11 @@ impl Ui {
             self.request_table(0, 0);
             return;
         };
-        let row = next_window(rows, 10, table.loaded_rows(), WINDOW_ROWS, table.rows);
+        let row = next_window(rows, table.loaded_rows(), WINDOW_ROWS, table.rows);
         let col = if el("grid").hidden() || table.cols <= WINDOW_COLS {
             None
         } else {
-            next_window(cols, 2, table.loaded_cols(), WINDOW_COLS, table.cols)
+            next_window(cols, table.loaded_cols(), WINDOW_COLS, table.cols)
         };
         if !self.stale && row.is_none() && col.is_none() {
             return;
@@ -1089,7 +1230,7 @@ impl Ui {
         self.stale = false;
         self.loading = true;
         el("grid").set_attribute("aria-busy", "true").unwrap();
-        el("data-size").set_inner_text("Loading rows…");
+        viewer::label("data-size", "Loading rows…");
         disabled("export-data", true);
         send(Action::Table {
             filters: &self.filters,
@@ -1140,13 +1281,20 @@ impl Ui {
                 .is_some_and(|old| old.rows == table.rows && old.cols == table.cols)
         {
             let (rows, cols) = self.viewport();
-            let missed = |view: Range<usize>, loaded: Range<usize>| {
-                !view.is_empty()
-                    && !loaded.is_empty()
-                    && (view.end <= loaded.start || loaded.end <= view.start)
+            let old = self.table.as_ref().unwrap();
+            let missed = |view: Range<usize>, current: Range<usize>, incoming: Range<usize>| {
+                if view.is_empty() || incoming.is_empty() {
+                    return false;
+                }
+                // Reversing during prefetch must not uncover cells we already have.
+                let covers =
+                    |window: &Range<usize>| window.start <= view.start && window.end >= view.end;
+                view.end <= incoming.start
+                    || incoming.end <= view.start
+                    || (covers(&current) && !covers(&incoming))
             };
-            self.stale = missed(rows, table.loaded_rows())
-                || (!el("grid").hidden() && missed(cols, table.loaded_cols()));
+            self.stale = missed(rows, old.loaded_rows(), table.loaded_rows())
+                || (!el("grid").hidden() && missed(cols, old.loaded_cols(), table.loaded_cols()));
         }
         if self.stale && !table.open {
             self.load_table();
@@ -1170,7 +1318,7 @@ impl Ui {
         el("grid").remove_attribute("aria-busy").unwrap();
         el("data-error").set_hidden(true);
         disabled("export-data", false);
-        el("data-title").set_inner_text(&table.title);
+        viewer::label("data-title", &table.title);
         if table.open {
             self.stale = false;
             self.sort = None;
@@ -1205,15 +1353,18 @@ impl Ui {
         if table.rows != table.total {
             write!(size, " · {} matching", table.rows).unwrap();
         }
-        el("data-size").set_inner_text(&size);
+        viewer::label("data-size", &size);
         el("data-size").set_title(&size);
         el("data-title").set_title(&table.title);
         el("no-rows").set_hidden(table.rows != 0);
-        el("no-rows").set_inner_text(if table.total == 0 {
-            "This table has no rows."
-        } else {
-            "No matching rows. Try changing the filters."
-        });
+        viewer::label(
+            "no-rows",
+            if table.total == 0 {
+                "This table has no rows."
+            } else {
+                "No matching rows. Try changing the filters."
+            },
+        );
         // Even a zoomed-out display must have scroll travel beyond the first
         // transport window. Allow for a partial item on each edge.
         let grid = el("grid").style();
@@ -1261,14 +1412,15 @@ impl Ui {
         }
         self.table = Some(table);
         self.controls(changed);
-        self.draw_table(false);
+        let (rows, cols) = self.viewport();
+        self.draw_table(rows.clone(), cols.clone());
         if let Some(generation) = generation {
             send(Action::Displayed { generation });
         }
         if failed {
             self.table_error("The last refresh failed. Showing previous results.");
-        } else {
-            self.load_table();
+        } else if self.ready && !el("data").hidden() {
+            self.fetch_window(rows, cols);
         }
     }
 
@@ -1284,94 +1436,19 @@ impl Ui {
         }
     }
 
-    fn draw_table(&mut self, scrolling: bool) {
+    fn scroll_table(&mut self) {
         if self.table.is_none() || el("data").hidden() {
             return;
         }
         let (rows, cols) = self.viewport();
-        if scrolling && !self.loading && self.ready {
-            self.fetch_window(rows.clone(), cols.clone());
+        self.draw_table(rows.clone(), cols.clone());
+        if self.ready && !self.loading {
+            self.fetch_window(rows, cols);
         }
-        let Some(table) = &self.table else { return };
-        self.pager();
-        if el("grid").hidden() {
-            self.cards();
-            return;
-        }
-        let covered = |painted: &Range<usize>, view: &Range<usize>, total: usize| {
-            painted.start <= view.start && painted.end >= view.end.min(total)
-        };
-        if covered(&self.painted_rows, &rows, table.rows)
-            && covered(&self.painted_cols, &cols, table.cols)
-            && (!self.painted_rows.is_empty() || !self.painted_cols.is_empty())
-        {
-            return;
-        }
-        let crop = |view: Range<usize>, loaded: Range<usize>, margin| {
-            let start = view
-                .start
-                .saturating_sub(margin)
-                .clamp(loaded.start, loaded.end);
-            start..(view.end + margin).clamp(start, loaded.end)
-        };
-        let mut rows = crop(rows, table.loaded_rows(), 5);
-        let mut cols = crop(cols, table.loaded_cols(), 2);
-        if (table.rows != 0 && rows.is_empty()) || (table.cols != 0 && cols.is_empty()) {
-            return;
-        }
-        // Keep alternating stripes on the same logical rows.
-        if rows.start > table.row && rows.start % 2 == 1 {
-            rows.start -= 1;
-        }
-        rows.start = rows.start.max(self.vertical.origin);
-        cols.start = cols.start.max(self.horizontal.origin);
-        let cells = el("cells");
-        let top = (rows.start - self.vertical.origin) * ROW_HEIGHT;
-        cells
-            .style()
-            .set_property("top", &format!("{top}px"))
-            .unwrap();
-        let old = std::mem::replace(&mut self.painted_rows, rows.clone());
-        // Keep the header, focus and overlapping rows in place on vertical scroll.
-        if cols == self.painted_cols && rows.start < old.end && old.start < rows.end {
-            let body = cells.query_selector("tbody").unwrap().unwrap();
-            for _ in old.start..rows.start {
-                body.first_element_child().unwrap().remove();
-            }
-            for _ in rows.end..old.end {
-                body.last_element_child().unwrap().remove();
-            }
-            for (edge, entering) in [
-                ("afterbegin", rows.start..old.start),
-                ("beforeend", old.end..rows.end),
-            ] {
-                if !entering.is_empty() {
-                    let mut html = String::new();
-                    table.write_rows(&mut html, entering, &cols);
-                    body.insert_adjacent_html(edge, &html).unwrap();
-                }
-            }
-            return;
-        }
-        self.painted_cols = cols.clone();
-        let row_label = if table.automatic { "#" } else { "Row name" };
-        let mut html = String::new();
-        let left = table.column_left(cols.start, self.horizontal.origin);
-        let width =
-            table.name_width() + (cols.clone()).map(|i| table.column_width(i)).sum::<usize>();
-        if table.cols <= WINDOW_COLS {
-            write!(html, "<colgroup><col width='{}'>", table.name_width()).unwrap();
-            for index in cols.clone() {
-                write!(html, "<col width='{}'>", table.column_width(index)).unwrap();
-            }
-            html.push_str("</colgroup>");
-        }
-        write!(
-            html,
-            "<thead><tr><th scope='col' aria-label='Row'>{row_label}</th>"
-        )
-        .unwrap();
-        for index in cols.clone() {
+    }
+
+    fn write_headers(&self, html: &mut String, table: &Table, cols: Range<usize>) {
+        for index in cols {
             let column = &table.columns[index - table.col];
             let (order, arrow) = match self.sort {
                 Some((current, down)) if current == index => {
@@ -1397,6 +1474,159 @@ impl Ui {
             )
             .unwrap();
         }
+    }
+
+    fn shift_columns(
+        &self,
+        table: &Table,
+        body: &web_sys::Element,
+        rows: Range<usize>,
+        prior: &Range<usize>,
+        cols: &Range<usize>,
+    ) {
+        let focus_before = body.owner_document().unwrap().active_element();
+        let mut html = String::new();
+        let mut update = |tr: &web_sys::Element, row: Option<usize>| {
+            let label = tr.first_element_child().unwrap();
+            for _ in prior.start..cols.start {
+                label.next_element_sibling().unwrap().remove();
+            }
+            for _ in cols.end..prior.end {
+                tr.last_element_child().unwrap().remove();
+            }
+            for (anchor, edge, entering) in [
+                (&label, "afterend", cols.start..prior.start),
+                (tr, "beforeend", prior.end..cols.end),
+            ] {
+                if entering.is_empty() {
+                    continue;
+                }
+                html.clear();
+                if let Some(i) = row {
+                    table.write_cells(&mut html, i, &entering);
+                } else {
+                    self.write_headers(&mut html, table, entering);
+                }
+                anchor.insert_adjacent_html(edge, &html).unwrap();
+            }
+        };
+        update(
+            &el("cells").query_selector("thead tr").unwrap().unwrap(),
+            None,
+        );
+        let mut next = body.first_element_child();
+        for row in rows {
+            let tr = next.unwrap();
+            update(&tr, Some(row - table.row));
+            next = tr.next_element_sibling();
+        }
+        if focus_before.is_some_and(|button| !button.is_connected()) {
+            focus("grid");
+        }
+    }
+
+    fn draw_table(&mut self, rows: Range<usize>, cols: Range<usize>) {
+        let Some(table) = &self.table else { return };
+        self.pager();
+        if el("grid").hidden() {
+            self.cards();
+            return;
+        }
+        let covered = |painted: &Range<usize>, view: &Range<usize>, total: usize| {
+            painted.start <= view.start && painted.end >= view.end.min(total)
+        };
+        let keep_rows = covered(&self.painted_rows, &rows, table.rows);
+        let keep_cols = covered(&self.painted_cols, &cols, table.cols);
+        if keep_rows
+            && keep_cols
+            && (!self.painted_rows.is_empty() || !self.painted_cols.is_empty())
+        {
+            return;
+        }
+        // A diagonal scroll can leave just one of the two painted margins.
+        let crop = |view: Range<usize>, loaded: Range<usize>, origin: usize| {
+            let start = view
+                .start
+                .saturating_sub(3)
+                .max(origin)
+                .clamp(loaded.start, loaded.end);
+            start..(view.end + 3).clamp(start, loaded.end)
+        };
+        let rows = if keep_rows {
+            self.painted_rows.clone()
+        } else {
+            crop(rows, table.loaded_rows(), self.vertical.origin)
+        };
+        let cols = if keep_cols {
+            self.painted_cols.clone()
+        } else {
+            crop(cols, table.loaded_cols(), self.horizontal.origin)
+        };
+        if (table.rows != 0 && rows.is_empty()) || (table.cols != 0 && cols.is_empty()) {
+            return;
+        }
+        let cells = el("cells");
+        let place = |name: &str, pixels: usize| {
+            cells
+                .style()
+                .set_property(name, &format!("{pixels}px"))
+                .unwrap();
+        };
+        place("top", (rows.start - self.vertical.origin) * ROW_HEIGHT);
+        let old = std::mem::replace(&mut self.painted_rows, rows.clone());
+        let prior = std::mem::replace(&mut self.painted_cols, cols.clone());
+        if cols != prior || old.is_empty() {
+            place(
+                "left",
+                table.column_left(cols.start, self.horizontal.origin),
+            );
+            place(
+                "width",
+                table.name_width() + cols.clone().map(|i| table.column_width(i)).sum::<usize>(),
+            );
+        }
+        // Keep the overlap in place. Small tables have a variable-width colgroup
+        // that must be laid out again when the set of columns changes.
+        let shift = table.cols > WINDOW_COLS && cols.start < prior.end && prior.start < cols.end;
+        if (cols == prior || shift) && rows.start < old.end && old.start < rows.end {
+            let body = cells.query_selector("tbody").unwrap().unwrap();
+            for _ in old.start..rows.start {
+                body.first_element_child().unwrap().remove();
+            }
+            for _ in rows.end..old.end {
+                body.last_element_child().unwrap().remove();
+            }
+            if cols != prior {
+                let overlap = rows.start.max(old.start)..rows.end.min(old.end);
+                self.shift_columns(table, &body, overlap, &prior, &cols);
+            }
+            for (edge, entering) in [
+                ("afterbegin", rows.start..old.start),
+                ("beforeend", old.end..rows.end),
+            ] {
+                if !entering.is_empty() {
+                    let mut html = String::new();
+                    table.write_rows(&mut html, entering, &cols);
+                    body.insert_adjacent_html(edge, &html).unwrap();
+                }
+            }
+            return;
+        }
+        let row_label = if table.automatic { "#" } else { "Row name" };
+        let mut html = String::new();
+        if table.cols <= WINDOW_COLS {
+            write!(html, "<colgroup><col width='{}'>", table.name_width()).unwrap();
+            for index in cols.clone() {
+                write!(html, "<col width='{}'>", table.column_width(index)).unwrap();
+            }
+            html.push_str("</colgroup>");
+        }
+        write!(
+            html,
+            "<thead><tr><th scope='col' aria-label='Row'>{row_label}</th>"
+        )
+        .unwrap();
+        self.write_headers(&mut html, table, cols.clone());
         html.push_str("</tr></thead><tbody>");
         table.write_rows(&mut html, rows, &cols);
         html.push_str("</tbody>");
@@ -1414,15 +1644,7 @@ impl Ui {
                     })
             });
         cells.set_inner_html(&html);
-        let place = |name: &str, pixels: usize| {
-            cells
-                .style()
-                .set_property(name, &format!("{pixels}px"))
-                .unwrap();
-        };
-        place("left", left);
         place("--row-name", table.name_width());
-        place("width", width);
         cells
             .class_list()
             .toggle_with_force("fit", table.cols == cols.len())
@@ -1479,7 +1701,7 @@ impl Ui {
         } else {
             format!("library({name})")
         };
-        self.submit(&code, String::new(), None);
+        self.submit(Submission::Command(&code));
     }
 
     fn library(&self) {
@@ -1637,12 +1859,20 @@ impl Ui {
                 let name = escape(&frame.name);
                 let line = frame
                     .line
-                    .map(|line| format!(" · call line {line}"))
+                    .map(|line| match scope.source_version {
+                        Some(version) => format!(" · call line {line} (v{version})"),
+                        None => format!(" · call line {line}"),
+                    })
                     .unwrap_or_default();
                 write!(options, "<option value='{id}'>#{id}  {name}{line}</option>").unwrap();
             }
             status.set_inner_text(if scope.frames.is_empty() {
                 "Frame unavailable"
+            } else if scope
+                .source_version
+                .is_some_and(|v| v != self.version || self.pending)
+            {
+                "Source changed"
             } else if scope.frame > 1 {
                 "Caller"
             } else {
@@ -2112,7 +2342,7 @@ pub fn mount_zoom() {
 #[wasm_bindgen]
 pub fn grid_resized() {
     if !el("grid").hidden() {
-        UI.with_borrow_mut(|ui| ui.draw_table(true));
+        UI.with_borrow_mut(Ui::scroll_table);
     }
 }
 
@@ -2222,10 +2452,11 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             script.set_value(&text);
             script.set_selection_range(pos, pos).unwrap();
             let cursor = assistance::selection();
-            ui.publish_selection(cursor);
             ui.source.update(text);
+            ui.publish_selection(cursor);
             ui.hints.dismiss();
             ui.source_viewport();
+            ui.draw_outline();
             ui.sync_edit();
             ui.feedback(true, cursor);
         }
@@ -2430,6 +2661,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 }
             }
             disabled("execute", !ui.ready);
+            disabled("chunk-actions", !ui.ready);
             if off || phase == "restarting" {
                 // A restart keeps the Console's lines, History and draft, like RStudio.
                 if off && !keep_console {
@@ -2474,6 +2706,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 ui.history();
                 ui.environment();
             }
+            ui.next_chunk();
         }
         Message::History { mut commands } => {
             // After Clear Console the host can restore more than one local window.
@@ -2491,6 +2724,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             cpu_ms,
             plot_pages,
         } => {
+            let completed = status == "completed";
             if let Some(command) = ui.history.last_mut().filter(|command| command.id == id) {
                 command.status = status;
                 command.duration_ms = duration_ms;
@@ -2500,10 +2734,18 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                     el(&format!("outcome-{id}")).set_inner_text(&command.outcome());
                 }
             }
+            if let Some(queue) = ui.queue.as_mut().filter(|q| q.command == Some(id)) {
+                queue.done = completed;
+                if !completed {
+                    ui.queue = None;
+                }
+                ui.next_chunk();
+            }
         }
         Message::Rejected { session } => {
             if ui.session == session {
                 ui.submitted = None;
+                ui.queue = None;
             }
         }
         Message::Command(command) => {
@@ -2513,6 +2755,11 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             if ui.table.is_some() {
                 el("data-size").set_inner_text("Previous results · waiting for R…");
                 disabled("export-data", true);
+            }
+            if command.submitted
+                && let Some(queue) = &mut ui.queue
+            {
+                queue.command = Some(command.id);
             }
             let submitted_prompt = command.submitted
                 && ui
@@ -2739,9 +2986,11 @@ fn clear_console() {
 // which implements insertText for text areas. Report a refusal instead of dropping the key.
 fn type_text(editor: &HtmlTextAreaElement, text: &str, action: &str) -> bool {
     let document: web_sys::HtmlDocument = editor.owner_document().unwrap().unchecked_into();
+    UI.with_borrow_mut(|ui| ui.hints.typing = true);
     let typed = document
         .exec_command_with_show_ui_and_value("insertText", false, text)
         .unwrap_or(false);
+    UI.with_borrow_mut(|ui| ui.hints.typing = false);
     if !typed {
         append("error", &format!("Could not {action} here."));
     }
@@ -2844,8 +3093,21 @@ fn dispatch(operation: Operation, id: &str) {
     match operation {
         Operation::Run { advance } => {
             show("console");
-            UI.with_borrow_mut(|ui| ui.execute(true, advance));
+            UI.with_borrow_mut(|ui| ui.execute(RunTarget::Statement { advance }));
         }
+        Operation::RunChunk => {
+            show("console");
+            UI.with_borrow_mut(|ui| ui.execute(RunTarget::Chunk(None)));
+        }
+        Operation::RunNextChunk => report::run_next(),
+        Operation::RunChunksAbove => report::run_above(None),
+        Operation::RunAllChunks => {
+            show("console");
+            UI.with_borrow_mut(|ui| ui.run_chunks(0..ui.source.text.len()));
+        }
+        Operation::InsertChunk => report::insert_chunk(),
+        Operation::Section { down } => report::section(down),
+        Operation::Outline => report::toggle_outline(),
         Operation::InsertAssignment => insert_operator(id, false),
         Operation::InsertPipe => insert_operator(id, true),
         Operation::CommentLines => toggle_comment_lines(),
@@ -2913,6 +3175,12 @@ fn keyboard(event: KeyboardEvent) {
         ui.shortcuts.as_ref()?.lookup(surface, &key, modifiers)
     });
     if let Some(command) = command {
+        if command.report() {
+            let moves = matches!(command, Operation::Section { .. });
+            if (event.repeat() && !moves) || !UI.with_borrow(|ui| ui.source.literate) {
+                return;
+            }
+        }
         dispatch(command, &id);
         event.prevent_default();
         event.stop_propagation();
@@ -3004,7 +3272,7 @@ fn keyboard(event: KeyboardEvent) {
         }
         ("input", "Enter") if !event.shift_key() => {
             if !event.repeat() {
-                UI.with_borrow_mut(|ui| ui.execute(false, false))
+                UI.with_borrow_mut(|ui| ui.execute(RunTarget::Console))
             }
         }
         ("input", "Escape") if profile && UI.with_borrow(|ui| ui.continuation.is_some()) => {

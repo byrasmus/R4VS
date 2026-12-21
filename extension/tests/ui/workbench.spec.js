@@ -90,6 +90,82 @@ test.beforeEach(async ({page}) => {
   await expect(page.locator('#desk')).toHaveAttribute('data-phase', 'ready');
 });
 
+test('Run Chunk targets only the closed R body and keeps the caret and Console draft', async ({page}) => {
+  const script = page.locator('#script');
+  const prefix = '🌊\n```{python}\nstop()\n```\n```{r test}\n';
+  const body = 'x <- "Æø🧪"\nprint(x)\n';
+  const text = prefix + body + '```\nProse\n```{r}\nstop()';
+  const place = (start, end = start) => script.evaluate((s, range) => s.setSelectionRange(...range), [start, end]);
+  await page.evaluate(
+    text => window.postMessage({type: 'document', text, crlf: false, literate: true, version: 3}, location.origin),
+    text
+  );
+  await expect(script).toHaveValue(text);
+  await page.locator('#input').fill('keep draft');
+  await script.focus();
+  await place(text.indexOf('stop'));
+  await script.press('Control+Shift+Enter');
+  await expect(page.locator('#state')).toContainText('complete R chunk');
+  await place(text.lastIndexOf('stop'));
+  await script.press('Control+Shift+Enter');
+  expect(await page.evaluate(() => window.execute?.code)).toBeUndefined();
+  // Like RStudio, the button sits on the chunk itself. Only a closed R chunk has one.
+  const action = page.locator('#chunk-actions button');
+  await expect(action).toHaveCount(1);
+  await expect(action).toHaveAccessibleName('Run chunk at line 5');
+  const line = await page.locator('#gutter').evaluate(g => {
+    const range = document.createRange();
+    range.setStart(g.firstChild, g.innerText.indexOf('5'));
+    range.setEnd(g.firstChild, g.innerText.indexOf('5') + 1);
+    return range.getBoundingClientRect().y;
+  });
+  expect(Math.abs((await action.boundingBox()).y - line)).toBeLessThan(4);
+  // The band spans the fences of every chunk, whatever its language.
+  const bands = await page
+    .locator('#chunk-bands div')
+    .evaluateAll(all => all.map(b => b.getBoundingClientRect().toJSON()));
+  const row = (await action.boundingBox()).height;
+  expect(bands.map(b => Math.round(b.height / row))).toEqual([3, 4, 2]);
+  expect(Math.abs(bands[1].y - (await action.boundingBox()).y)).toBeLessThan(1);
+  // Render and the chunks' own buttons replace the script's Run button.
+  await expect(page.locator('#execute')).toBeHidden();
+  const outside = await script.evaluate(s => s.selectionStart);
+  await action.click();
+  await expect
+    .poll(() => page.evaluate(() => window.execute))
+    .toMatchObject({code: body, version: 3, sourceLine: 6, prompt: false});
+  expect(await script.evaluate(s => s.selectionStart)).toBe(outside);
+  await expect(script).toBeFocused();
+  await page.evaluate(() => {
+    window.execute = undefined;
+    window.postMessage({type: 'rejected', session: 'fixture'}, location.origin);
+    window.postMessage({type: 'state', phase: 'busy', session: 'fixture', label: 'R'}, location.origin);
+  });
+  await expect(action).toBeDisabled();
+  await page.evaluate(() => {
+    window.postMessage({type: 'state', phase: 'ready', session: 'fixture', label: 'R'}, location.origin);
+  });
+  await expect(action).toBeEnabled();
+  const start = prefix.length;
+  await place(start, start + 1);
+  await expect
+    .poll(() => page.evaluate(() => window.selection))
+    .toEqual({type: 'selection', version: 3, start, end: start + 1, chunk: true});
+  await place(start + 2);
+  await expect
+    .poll(() => page.evaluate(() => window.selection))
+    .toEqual({type: 'selection', version: 3, start, end: start + body.length, chunk: true, whole: true});
+  await script.press('Control+Alt+c');
+  await expect
+    .poll(() => page.evaluate(() => window.execute))
+    .toMatchObject({code: body, version: 3, session: 'fixture', prompt: false});
+  expect(await script.evaluate(s => s.selectionStart)).toBe(start + 2);
+  await expect(script).toBeFocused();
+  await expect(page.locator('#input')).toHaveValue('keep draft');
+  await place(0);
+  await expect.poll(() => page.evaluate(() => window.selection.end)).toBe(0);
+});
+
 test('report preview keeps the last page, blocks active markup and toggles in Source', async ({page}) => {
   const post = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
   const state = {
@@ -559,6 +635,7 @@ test('a refused Console continuation keeps the editable draft and its original p
 
 test('Environment follows the selected paused frame and restores the global inventory', async ({page}) => {
   const post = data => page.evaluate(data => window.postMessage(data, location.origin), data);
+  await post({type: 'document', text: 'x <- 40\ng(x)', version: 9, crlf: false});
   const state = (phase, request) =>
     post({
       type: 'state',
@@ -579,6 +656,7 @@ test('Environment follows the selected paused frame and restores the global inve
       question: 'Browse[1]>',
       segment: prompt === 1 ? 'At g(x)' : undefined,
       scope: {
+        sourceVersion: 9,
         frames,
         frame,
         objects: [
@@ -601,7 +679,8 @@ test('Environment follows the selected paused frame and restores the global inve
   await expect(page.locator('#warning')).toContainText('different environment');
   await expect(objects).toContainText('41');
   await expect(objects.locator('button')).toHaveCount(0);
-  await expect(picker.locator('option')).toHaveText(['#1 g · call line 2', '#2 f <b>']);
+  await expect(picker.locator('option')).toHaveText(['#1 g · call line 2 (v9)', '#2 f <b>']);
+  await expect(page.locator('#frame-status')).toHaveText('Call stack');
   await page.locator('#answer').fill('x + 1');
   await picker.selectOption('2');
   expect(await page.evaluate(() => window.respond)).toMatchObject({
@@ -620,7 +699,13 @@ test('Environment follows the selected paused frame and restores the global inve
   await expect(page.locator('#answer')).toBeDisabled();
   await expect(page.locator('#debug-next')).toBeHidden();
   await expect(page.locator('#interrupt')).toBeEnabled();
+  await page.evaluate(() => (window.holdEdit = true));
+  await page.locator('#script').fill('# changed\nx <- 40\ng(x)');
+  await expect(page.locator('#frame-status')).toHaveText('Source changed');
+  await post({type: 'ack', version: 10});
   await pause(3, 1, '41');
+  await expect(page.locator('#frame-status')).toHaveText('Source changed');
+  await expect(picker.locator('option').first()).toHaveText('#1 g · call line 2 (v9)');
   await expect(page.locator('#answer')).toHaveValue('x + 1');
   await state('ready');
   await expect(picker).toBeHidden();
@@ -813,6 +898,77 @@ test('Source drains a queued save only after the right host acknowledgement', as
   await expect(script).toHaveValue('x');
 });
 
+test('A report has RStudio sections, chunk insertion and a run of the chunks above', async ({page}) => {
+  const script = page.locator('#script');
+  const send = message => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const text =
+    '---\ntitle: "Æ"\n---\n# En\n**fed** og *k*\n```{r}\na <- 1\n```\n```{r, eval=FALSE}\nno\n```\n## To\n```{r}\nb <- 2\n```\n```{r}\nc\n```\n';
+  await send({type: 'document', text, crlf: false, literate: true, version: 3});
+  await expect(script).toHaveValue(text);
+  // The colored text must cover the typed text exactly.
+  expect(await page.locator('#paint').evaluate(p => p.textContent)).toBe(text);
+  await expect(page.locator('#paint .mark')).toHaveText(['title', '# En\n', '**fed**', '## To\n']);
+  await page.locator('#outline-toggle').click();
+  await expect(page.locator('#outline button')).toHaveText(['En', 'To']);
+  await page.locator('#outline').getByText('To').click();
+  const at = () => script.evaluate(s => s.selectionStart);
+  expect(await at()).toBe(text.indexOf('## To'));
+  await script.press('Control+PageUp');
+  expect(await at()).toBe(text.indexOf('```{r, eval'));
+  await page.locator('#section-next').click();
+  await page.locator('#section-next').click();
+  expect(await at()).toBe(text.indexOf('```{r}\nb'));
+  // Each chunk keeps its own submission. The next waits until R has finished and is ready.
+  const code = () => page.evaluate(() => window.execute?.code);
+  const command = (id, status) => ({type: 'command', id, origin: 'user', text: 'x', started: '12:00', status});
+  const state = phase => send({type: 'state', phase, session: 'fixture', label: 'R'});
+  const run = async id => {
+    await send({...command(id, 'running'), submitted: true, fromSource: true});
+    await state('busy');
+  };
+  await page.getByRole('button', {name: 'Run chunks above line 16'}).click();
+  await expect.poll(code).toBe('a <- 1\n');
+  await run(1);
+  await state('ready');
+  expect(await code()).toBe('a <- 1\n');
+  await state('busy');
+  await send({type: 'finished', id: 1, status: 'completed'});
+  expect(await code()).toBe('a <- 1\n');
+  await state('ready');
+  await expect.poll(code).toBe('b <- 2\n');
+  await run(2);
+  await send({type: 'finished', id: 2, status: 'completed'});
+  await state('ready');
+  await expect(page.locator('#desk')).toHaveAttribute('data-phase', 'ready');
+  expect(await code()).toBe('b <- 2\n');
+  // An error ends the run.
+  await page.getByRole('button', {name: 'Run chunks above line 16'}).click();
+  await expect.poll(code).toBe('a <- 1\n');
+  await run(3);
+  await send({type: 'finished', id: 3, status: 'error'});
+  await state('ready');
+  await expect(page.locator('#desk')).toHaveAttribute('data-phase', 'ready');
+  expect(await code()).toBe('a <- 1\n');
+  await script.focus();
+  await script.evaluate((s, i) => s.setSelectionRange(i, i), text.length);
+  await script.press('Control+Alt+i');
+  await expect(script).toHaveValue(text + '```{r}\n\n```');
+  expect(await at()).toBe(text.length + 7);
+  // The lines arrive as one edit, so one undo in VS Code removes the chunk.
+  await expect
+    .poll(() => page.evaluate(() => window.edit))
+    .toMatchObject({from: text.length, to: text.length, text: '```{r}\n\n```'});
+  const again = await page.evaluate(() => {
+    const {version} = window.edit;
+    window.edit = undefined;
+    window.dispatchEvent(new MessageEvent('message', {data: {type: 'ack', version: version + 1}}));
+    return window.edit;
+  });
+  expect(again).toBeUndefined();
+  await script.press('Control+z');
+  await expect(script).toHaveValue(text);
+});
+
 test('Source suggests live values and navigates and renames local calls in one undo', async ({page}) => {
   const script = page.locator('#script');
   const hints = page.locator('#hints');
@@ -827,8 +983,14 @@ test('Source suggests live values and navigates and renames local calls in one u
   await expect.poll(() => page.evaluate(() => window.feedback.environment)).toBe(false);
   await page.evaluate(() => window.postMessage({type: 'snapshot', count: 1}, location.origin));
   await expect.poll(() => page.evaluate(() => window.feedback.environment)).toBe(true);
-  await script.press('ArrowLeft');
-  await script.press('ArrowRight');
+  // The caret is announced asynchronously and closes an open suggestion.
+  for (const [key, caret] of [
+    ['ArrowLeft', 2],
+    ['ArrowRight', 3]
+  ]) {
+    await script.press(key);
+    await expect.poll(() => page.evaluate(() => window.feedback.caret)).toBe(caret);
+  }
   await script.press('ArrowDown');
   await script.press('Tab');
   await expect(script).toHaveValue('vægt');
@@ -1042,7 +1204,7 @@ test('Source publishes only the UTF-16 range used by Run Selection', async ({pag
   expect(await page.evaluate(() => window.execute?.code)).toBeUndefined();
   await page.locator('#conflict').evaluate(el => (el.hidden = true));
   await script.press('Control+Enter');
-  await expect.poll(() => page.evaluate(() => window.execute)).toMatchObject({code, version: 9});
+  await expect.poll(() => page.evaluate(() => window.execute)).toMatchObject({code, version: 9, sourceLine: 2});
   await expect(script).toBeFocused();
   await script.press('ArrowLeft');
   await expect
@@ -1438,7 +1600,7 @@ test('Grid reaches both distant edges and skips a delayed window after a second 
       name: 'v' + (col + i + 1),
       kind: 'integer',
       shape: 'number',
-      cells: names
+      cells: names.map(row => row + '/' + (col + i + 1))
     }));
     const table = {
       title: 'big',
@@ -1462,30 +1624,59 @@ test('Grid reaches both distant edges and skips a delayed window after a second 
   const retained = grid.locator('tbody tr:nth-child(11) th');
   await expect(retained).toHaveText('11');
   const label = await retained.elementHandle();
-  await grid.evaluate(g => g.scrollTo(0, 8 * 22));
+  const stripe = el => getComputedStyle(el.nextElementSibling).backgroundColor;
+  const before = await label.evaluate(stripe);
+  expect(await grid.locator('tbody tr:nth-child(10) th').evaluate(stripe)).not.toBe(before);
+  // Only the vertical margin expires. Keep the overlapping rows and their stripes.
+  await grid.evaluate(g => g.scrollTo(88, 8 * 22));
   await expect(page.locator('#range')).toHaveText(/^Rows 9–/);
   expect(await label.evaluate(el => el.isConnected && el.innerText === '11')).toBe(true);
+  expect(await label.evaluate(stripe)).toBe(before);
+  const cell = await grid.getByRole('cell', {name: '11/6', exact: true}).elementHandle();
+  const sort = grid.getByRole('button', {name: 'Sort by v6', exact: true});
+  await sort.focus();
+  await grid.evaluate(g => g.scrollTo(5 * 88, 8 * 22));
+  await expect(grid.getByRole('button', {name: 'Sort by v10', exact: true})).toBeInViewport();
+  await expect(sort).toBeFocused();
+  expect(await cell.evaluate(el => el.isConnected && el.innerText === '11/6')).toBe(true);
+  await expect(grid.getByRole('cell', {name: '11/10', exact: true})).toBeInViewport();
+  await grid.evaluate(g => g.scrollTo(0, 8 * 22));
+  await expect(grid.getByRole('cell', {name: '11/1', exact: true})).toBeInViewport();
+  await grid.evaluate(g => g.scrollTo(0, 40 * 22));
+  await expect(page.locator('#range')).toHaveText(/^Rows 41–/);
+  await expect(grid.getByRole('cell', {name: '42/1', exact: true})).toBeInViewport();
+  await grid.evaluate(g => g.scrollTo(0, 70 * 22));
+  await expect(grid).toHaveAttribute('aria-busy', 'true');
+  const [ahead] = await request();
+  await grid.evaluate((g, row) => g.scrollTo(0, (row - 3) * 22), ahead);
+  await expect(page.locator('#range')).toContainText('Rows ' + (ahead - 2) + '–');
+  await reply(ahead, 0, 2);
+  await expect.poll(request).toEqual([0, 0]);
+  expect(await displayed()).toBe(1);
+  await expect(grid.getByRole('rowheader', {name: String(ahead - 1), exact: true})).toBeInViewport();
+  await reply(0, 0, 3);
+  await expect.poll(displayed).toBe(3);
   await grid.evaluate(g => g.scrollTo(0, g.scrollHeight / 2));
   await expect(grid).toHaveAttribute('aria-busy', 'true');
   const [middle] = await request();
   expect(middle).toBeGreaterThan(1000000000);
   await grid.evaluate(g => g.scrollTo(g.scrollWidth, g.scrollHeight));
   await expect(page.locator('#range')).toHaveText(/–2147483647 of 2147483647$/);
-  await reply(middle, 0, 2);
+  await reply(middle, 0, 4);
   await expect.poll(request).toEqual([rows - 100, cols - 30]);
-  expect(await displayed()).toBe(1);
-  await reply(rows - 100, cols - 30, 3);
-  await expect.poll(displayed).toBe(3);
+  expect(await displayed()).toBe(3);
+  await reply(rows - 100, cols - 30, 5);
+  await expect.poll(displayed).toBe(5);
   await expect(grid).not.toHaveAttribute('aria-busy', 'true');
   await expect(grid.getByRole('button', {name: 'Sort by v1000000'})).toBeInViewport();
   const last = grid.locator('tbody tr:last-child td:last-child');
-  await expect(last).toHaveText(String(rows));
+  await expect(last).toHaveText(rows + '/' + cols);
   await expect(last).toBeInViewport();
   await expect(page.locator('#later')).toBeDisabled();
   await grid.evaluate(g => g.scrollTo(0, 0));
   await expect.poll(request).toEqual([0, 0]);
-  await reply(0, 0, 4);
-  await expect.poll(displayed).toBe(4);
+  await reply(0, 0, 6);
+  await expect.poll(displayed).toBe(6);
   await expect(grid.locator('tbody tr:first-child th')).toHaveText('1');
   await expect(grid.locator('tbody tr:first-child th')).toBeInViewport();
 
@@ -1499,11 +1690,11 @@ test('Grid reaches both distant edges and skips a delayed window after a second 
       generation,
       table: {...small, col, columns}
     });
-  await post(5, cols - 30, []);
+  await post(7, cols - 30, []);
   await expect.poll(request).toEqual([0, 0]);
-  expect(await displayed()).toBe(4);
-  await post(6, 0, [{name: 'new', kind: 'integer', shape: 'number', cells: ['42']}]);
-  await expect.poll(displayed).toBe(6);
+  expect(await displayed()).toBe(6);
+  await post(8, 0, [{name: 'new', kind: 'integer', shape: 'number', cells: ['42']}]);
+  await expect.poll(displayed).toBe(8);
   await expect(grid.locator('td')).toHaveText('42');
   await expect(grid.getByRole('button', {name: 'Sort by new'})).toBeInViewport();
 });

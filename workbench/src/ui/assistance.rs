@@ -8,8 +8,20 @@ pub(super) struct Hints {
     cursor: Option<(u32, u32)>,
     hover: Option<usize>,
     composing: bool,
+    // A command is typing text that can span lines.
+    pub(super) typing: bool,
+    chunks: Chunks,
     viewport: Viewport,
     pending: Option<(String, String)>,
+}
+
+// The drawn chunks. Rows become pixels through the line height.
+#[derive(Default, PartialEq)]
+struct Chunks {
+    line: i32,
+    blocks: Vec<std::ops::Range<usize>>,
+    // The fence row and body offset of each toolbar, and whether it can run the chunks above.
+    heads: Vec<(usize, usize, bool)>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -156,7 +168,7 @@ impl Ui {
         }
     }
 
-    pub(super) fn draw_source(&self) {
+    pub(super) fn draw_source(&mut self) {
         let Viewport {
             height,
             line: h,
@@ -188,6 +200,60 @@ impl Ui {
             .set_property("transform", &format!("translateY({y}px)"))
             .unwrap();
         gutter.set_text_content(Some(&numbers));
+        let (bands, actions) = (el("chunk-bands"), el("chunk-actions"));
+        for layer in [&bands, &actions] {
+            layer
+                .style()
+                .set_property("transform", &format!("translateY({}px)", -top))
+                .unwrap();
+        }
+        let rows = first as usize..last as usize;
+        let chunks = Chunks {
+            line: h,
+            blocks: self.source.chunk_blocks(rows.clone()).collect(),
+            heads: self.source.chunk_heads(rows).collect(),
+        };
+        // Keep the button under the pointer or focus while unrelated text changes.
+        if self.hints.chunks == chunks {
+            return;
+        }
+        bands.set_inner_html(&"<div></div>".repeat(chunks.blocks.len()));
+        let mut html = String::new();
+        for (row, start, above) in &chunks.heads {
+            let line = row + 1;
+            html.push_str("<span>");
+            if *above {
+                write!(
+                    html,
+                    "<button data-above='{start}' title='Run All Chunks Above' \
+                     aria-label='Run chunks above line {line}'><svg><use href='#i-above'/></svg></button>"
+                )
+                .unwrap();
+            }
+            write!(
+                html,
+                "<button data-chunk='{start}' title='Run Current Chunk' \
+                 aria-label='Run chunk at line {line}'><svg><use href='#i-play'/></svg></button></span>"
+            )
+            .unwrap();
+        }
+        actions.set_inner_html(&html);
+        // The webview's content policy refuses style attributes in markup.
+        let place = |layer: &HtmlElement, i: usize, row: usize, rows: usize| {
+            let item: HtmlElement = layer.children().item(i as u32).unwrap().unchecked_into();
+            for (name, rows) in [("top", row), ("height", rows)] {
+                item.style()
+                    .set_property(name, &format!("{}px", rows as i32 * h))
+                    .unwrap();
+            }
+        };
+        for (i, block) in chunks.blocks.iter().enumerate() {
+            place(&bands, i, block.start, block.len());
+        }
+        for (i, (row, ..)) in chunks.heads.iter().enumerate() {
+            place(&actions, i, *row, 1);
+        }
+        self.hints.chunks = chunks;
     }
 
     fn suggestion(&self, byte: usize, hover: bool) -> Option<Card> {
@@ -637,7 +703,13 @@ pub(super) fn mount() {
                 .unwrap();
             let cursor = selection();
             let script = area("script");
-            let delta = if event.is_trusted() && !event.is_composing() && cursor.0 == cursor.1 {
+            // Chromium reports each inserted line on its own after inserting all of them, so
+            // only a real key press describes the whole change.
+            let delta = if event.is_trusted()
+                && !ui.hints.typing
+                && !event.is_composing()
+                && cursor.0 == cursor.1
+            {
                 match event.input_type().as_str() {
                     "insertText" => event.data().filter(|s| !s.is_empty()),
                     "insertLineBreak" => Some("\n".into()),
@@ -655,6 +727,7 @@ pub(super) fn mount() {
                 ui.dirty = Some(ui.dirty.map_or(edit, |prior| prior.then(edit)));
             }
             ui.draw_source();
+            ui.draw_outline();
             ui.hints.cursor = Some(cursor);
             ui.show_card(ui.source.byte(cursor.0), false);
             ui.sync_edit();

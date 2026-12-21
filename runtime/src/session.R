@@ -244,11 +244,8 @@ function(input) {
   }
 
   unavailable <- new.env(parent = emptyenv())
-  debug_scope <- function(frame) {
+  debug_scope <- function(frame, frames, calls, source_line, parsed, index) {
     if (!inspect) return("null")
-    # Snapshot before tryCatch adds its own frames. Drop this helper's call.
-    frames <- as.list(sys.frames())
-    calls <- as.list(sys.calls())
     tryCatch(
       {
         root <- match(TRUE, vapply(frames, identical, logical(1), .GlobalEnv))
@@ -256,12 +253,28 @@ function(input) {
         if (is.na(root) || top < root) return("null")
         indices <- if (top == root) root else seq.int(top, root + 1L)
         if (frame < 1L || frame > length(indices)) return("null")
+        file <- attr(parsed, "srcfile", exact = TRUE)
         stack <- lapply(indices, function(i) {
           call <- calls[[i]]
           head <- .subset2(call, 1L)
           name <- if (i == root) ".GlobalEnv" else if (is.symbol(head) && !is.object(head)) as.character(head) else "<call>"
           ref <- attr(call, "srcref", exact = TRUE)
-          line <- if (is.integer(ref) && length(unclass(ref))) .subset2(ref, 1L)
+          line <- NULL
+          if (is.null(source_line)) {
+            if (is.integer(ref) && length(unclass(ref))) line <- .subset2(ref, 1L)
+          } else if (i > root) {
+            # eval() drops the top-level call's reference. Only the exact
+            # expression currently being evaluated can borrow its parse entry.
+            direct <- i == root + 1L && identical(call, parsed[[index]])
+            if (direct) ref <- attr(parsed, "srcref", exact = TRUE)[[index]]
+            # A previously defined function can carry a different <text> file.
+            # Fields 7 and 8 give physical lines even after a #line directive.
+            # Nested references can span the whole enclosing assignment.
+            if ((direct || (is.environment(file) && identical(attr(ref, "srcfile", exact = TRUE), file))) &&
+              is.integer(ref) && length(unclass(ref)) >= 8L &&
+              (direct || identical(.subset2(ref, 7L), .subset2(ref, 8L))))
+              line <- source_line - 1 + .subset2(ref, 7L)
+          }
           list(name = name, line = if (isTRUE(line > 0L)) line)
         })
         env <- frames[[indices[[frame]]]]
@@ -566,11 +579,15 @@ function(input) {
   disarm <- function() if (interruptible) .Call(routines()$disarm)
 
   run <- function(command, line) {
-    source <- is.list(command) && !is.null(command$source)
+    source_line <- if (is.list(command)) command[["sourceLine"]]
+    source <- !is.null(source_line)
     console <- source || (is.list(command) && !is.null(command$console))
     if (console) command <- if (source) command$source else command$console
     if (is.character(command)) {
-      parsed <- tryCatch(parse(text = command), error = identity)
+      parsed <- tryCatch(
+        if (source) parse(text = command, keep.source = TRUE) else parse(text = command),
+        error = identity
+      )
       if (console) {
         # A missing native parser must not publish the draft as a command.
         more <- if (source || !inherits(parsed, "error")) FALSE else
@@ -636,8 +653,14 @@ function(input) {
           if (!is.null(view)) view$open <<- FALSE
           if (inherits(parsed, "error")) stop(parsed)
           cpu <- unclass(base::proc.time())[1:2]
-          if (callbacks) .Call("r4vs_console", debug_scope)
-          for (expr in parsed) {
+          if (callbacks) .Call("r4vs_console", function(frame) {
+            # Capture before the inspection helper and its error handlers add frames.
+            frames <- as.list(sys.frames())
+            calls <- as.list(sys.calls())
+            debug_scope(frame, frames, calls, source_line, parsed, index)
+          })
+          for (index in seq_along(parsed)) {
+            expr <- parsed[[index]]
             value <- withVisible(eval(expr, .GlobalEnv))
             if (!value$visible) next
             if (inherits(value$value, "help_files_with_topic") && length(value$value))

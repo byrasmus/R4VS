@@ -35,7 +35,7 @@ enum Command {
         start: usize,
         owner: NonZeroU32,
         continuation: Option<u32>,
-        source: bool,
+        source_line: Option<NonZeroU32>,
     },
     Cancel {
         owner: NonZeroU32,
@@ -536,8 +536,8 @@ impl<W: Write> Session<'_, W> {
             console: EncodedText<'a>,
             owner: NonZeroU32,
             continuation: Option<u32>,
-            #[serde(default)]
-            source: bool,
+            #[serde(rename = "sourceLine")]
+            source_line: Option<NonZeroU32>,
         }
         let request: Request = serde_json::from_slice(&frame)?;
         if request.v != VERSION || request.session != self.id || request.id <= self.last_request {
@@ -562,10 +562,10 @@ impl<W: Write> Session<'_, W> {
             console: EncodedText(text),
             owner,
             continuation,
-            source,
+            source_line,
         }) = serde_json::from_str(raw)
         {
-            // Only the escaped source reaches R. Routing metadata stays here.
+            // The original escaped code and its starting line reach R. Routing stays here.
             let start = text.get().as_ptr() as usize - frame.as_ptr() as usize;
             frame.truncate(start + text.get().len());
             Command::Console {
@@ -573,7 +573,7 @@ impl<W: Write> Session<'_, W> {
                 start,
                 owner,
                 continuation,
-                source,
+                source_line,
             }
         } else if let Ok(command) = serde_json::from_str(raw) {
             command
@@ -841,20 +841,21 @@ fn supervise(
                 start,
                 owner,
                 continuation,
-                source,
+                source_line,
             } => {
                 if !matches!(origin, Origin::User)
-                    || (*source && (continuation.is_some() || session.callbacks.is_none()))
+                    || (source_line.is_some()
+                        && (continuation.is_some() || session.callbacks.is_none()))
                     || continuation.map(|token| (*owner, token)) != prompt
                 {
                     session.reject(request_id, "Stale or foreign Console prompt")?;
                     continue;
                 }
-                session.input.write_all(if *source {
-                    br#"{"source":"#
+                if let Some(line) = source_line {
+                    write!(session.input, r#"{{"sourceLine":{line},"source":"#)?;
                 } else {
-                    br#"{"console":"#
-                })?;
+                    session.input.write_all(br#"{"console":"#)?;
+                }
                 session.input.write_all(&frame[*start..])?;
                 session.input.write_all(b"}")?;
                 session.flush_request()?;

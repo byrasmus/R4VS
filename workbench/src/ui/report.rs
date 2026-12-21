@@ -176,6 +176,9 @@ impl Preview {
 pub(super) fn open() {
     el("desk").class_list().add_1("literate").unwrap();
     el("report-controls").set_hidden(false);
+    el("report-tools").set_hidden(false);
+    // Each chunk carries its own Run button and Render handles the document.
+    el("execute").set_hidden(true);
     el("viewer-empty").set_hidden(true);
     el("report-view").set_hidden(false);
     area("script")
@@ -198,6 +201,104 @@ pub(super) fn refresh() {
     });
 }
 
+// The caret as a byte in the draft.
+fn caret(ui: &Ui) -> (usize, usize) {
+    let (start, end) = assistance::selection();
+    (ui.source.byte(start), ui.source.byte(end))
+}
+
+pub(super) fn run_above(chunk: Option<u32>) {
+    show("console");
+    UI.with_borrow_mut(|ui| {
+        let at = chunk.map_or_else(|| caret(ui).0, |start| ui.source.byte(start));
+        // The chunk holding the caret is not above it.
+        let end = ui.source.code(at, at).map_or(at, |body| body.start);
+        ui.run_chunks(0..end);
+    });
+}
+
+pub(super) fn run_next() {
+    show("console");
+    let row = UI.with_borrow_mut(|ui| {
+        let from = caret(ui).0 + 1;
+        let next = ui.source.evaluated(from..ui.source.text.len()).next();
+        let Some(start) = next else {
+            el("state").set_inner_text("No R chunks below");
+            return None;
+        };
+        ui.execute(RunTarget::Chunk(Some(start as u32)));
+        ui.submitted
+            .is_some()
+            .then(|| ui.source.row(ui.source.byte(start as u32)))
+    });
+    if let Some(row) = row {
+        assistance::jump(row, 0);
+    }
+}
+
+pub(super) fn insert_chunk() {
+    let editor = area("script");
+    let (start, _) = assistance::selection();
+    let Some((text, caret)) = UI.with_borrow(|ui| {
+        let (from, to) = caret(ui);
+        ui.source.new_chunk(from, to)
+    }) else {
+        el("state").set_inner_text("Place the cursor in text or in an R chunk");
+        return;
+    };
+    focus("script");
+    if type_text(&editor, &text, "insert a chunk") {
+        // Everything before the caret in the new text is ASCII.
+        let at = start + caret as u32;
+        editor.set_selection_range(at, at).unwrap();
+    }
+}
+
+pub(super) fn section(down: bool) {
+    let row = UI.with_borrow(|ui| {
+        let row = ui.source.row(caret(ui).0);
+        ui.source.section(row, down)
+    });
+    if let Some(row) = row {
+        assistance::jump(row, 0);
+    }
+}
+
+pub(super) fn toggle_outline() {
+    let show = el("outline").hidden();
+    el("outline").set_hidden(!show);
+    el("outline-toggle")
+        .set_attribute("aria-pressed", if show { "true" } else { "false" })
+        .unwrap();
+    UI.with_borrow_mut(Ui::draw_outline);
+}
+
+impl Ui {
+    pub(super) fn draw_outline(&mut self) {
+        let list = el("outline");
+        if list.hidden() {
+            return;
+        }
+        let mut html = String::new();
+        for (row, level, title) in self.source.outline() {
+            let title = escape(title);
+            write!(
+                html,
+                "<button class='level-{level}' data-row='{row}' title='{title}'>{title}</button>"
+            )
+            .unwrap();
+        }
+        if html.is_empty() {
+            html.push_str("<p>No headings</p>");
+        }
+        // Typing below a heading leaves the list alone.
+        if self.outline != html {
+            list.set_inner_html(&html);
+            self.outline = html;
+        }
+    }
+}
+
 fn error_line() -> Option<usize> {
     el("preview-error")
         .text_content()?
@@ -210,6 +311,28 @@ fn error_line() -> Option<usize> {
 }
 
 pub(super) fn mount() {
+    listen(&el("chunk-actions"), "click", |e: MouseEvent| {
+        if let Some(start) = row_index(&e, "data-chunk") {
+            focus("script");
+            show("console");
+            UI.with_borrow_mut(|ui| ui.execute(RunTarget::Chunk(Some(start as u32))));
+        }
+    });
+    listen(&el("chunk-actions"), "click", |e: MouseEvent| {
+        if let Some(start) = row_index(&e, "data-above") {
+            focus("script");
+            run_above(Some(start as u32));
+        }
+    });
+    listen(&el("outline"), "click", |e: MouseEvent| {
+        if let Some(row) = row_index(&e, "data-row") {
+            assistance::jump(row, 0);
+        }
+    });
+    click("insert-chunk", insert_chunk);
+    click("section-previous", || section(false));
+    click("section-next", || section(true));
+    click("outline-toggle", toggle_outline);
     click("preview-jump", || {
         let Some(row) = error_line() else { return };
         if !UI.with_borrow(|ui| ui.pending) {

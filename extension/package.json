@@ -319,7 +319,7 @@
         "toolReferenceName": "rSession",
         "icon": "$(pulse)",
         "userDescription": "Find the active R session, its working directory, Source selection, selected plot, Shiny state, package build and open Data Viewer without sending their contents.",
-        "modelDescription": "First step for questions about what is on screen in R4VS, including 'my selection', 'min markering', 'my plot', 'mit plot', 'jeg kan ikke lide overskriften', axes, tables, my environment, mit miljø or an R variable. Get the live session, revision, Source selection identifier, selected plot, viewer and available surfaces. When waitingFor is debug with a stop, use r4vs_debug with that stop and an available action. Otherwise stop if busy. When waitingFor is console, let the user finish or cancel their expression in its original tab. Otherwise use r4vs_inspect on an idle session. Never ask the user for IDs, screenshots or pasted logs. Only the approved r4vs_shiny tool may start an isolated app. Use its action and shiny.revision from status. For package tests, checks and documentation use build with r4vs_build. Build state stays current while R is busy. workingDirectory is R's current folder when the Console is shared, and directoryChoices holds the project and saved script folders the Console bar offers. Change it only on request with r4vs_execute and setwd() on one of those folders or one the user named, the call the Console bar runs.",
+        "modelDescription": "First step for questions about what is on screen in R4VS, including 'my selection', 'min markering', 'my plot', 'mit plot', 'jeg kan ikke lide overskriften', axes, tables, my environment, mit miljø or an R variable. For 'run this chunk' or 'kør denne chunk' use chunk.id, which replaces source while the caret is in a closed R chunk. Get the live session, revision, Source selection identifier, selected plot, viewer and available surfaces. When waitingFor is debug with a stop, use r4vs_debug with that stop and an available action. Otherwise stop if busy. When waitingFor is console, let the user finish or cancel their expression in its original tab. Otherwise use r4vs_inspect on an idle session. Never ask the user for IDs, screenshots or pasted logs. Only the approved r4vs_shiny tool may start an isolated app. Use its action and shiny.revision from status. For package tests, checks and documentation use build with r4vs_build. Build state stays current while R is busy. workingDirectory is R's current folder when the Console is shared, and directoryChoices holds the project and saved script folders the Console bar offers. Change it only on request with r4vs_execute and setwd() on one of those folders or one the user named, the call the Console bar runs.",
         "when": "config.r4vs.agentTools && r4vs.active",
         "inputSchema": {
           "type": "object",
@@ -349,7 +349,7 @@
             "source": {
               "type": "integer",
               "minimum": 1,
-              "description": "For 'run my selection', copy source from idle session status and omit code. The exact selected text is shown for approval."
+              "description": "For 'run my selection', copy source from idle session status. For 'run this chunk' use chunk.id with the caret in a closed R chunk. Omit code. Review the complete body and verify live output separately from a clean render."
             },
             "create": {
               "type": "string",
@@ -468,7 +468,7 @@
             "source": {
               "type": "integer",
               "minimum": 1,
-              "description": "For a selected range only. Copy the selection identifier from idle r4vs_session_status."
+              "description": "Use source for a selection or chunk.id to inspect the whole current R chunk from idle r4vs_session_status."
             },
             "feedback": {
               "type": "integer",

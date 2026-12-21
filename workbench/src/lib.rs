@@ -309,10 +309,10 @@ fn statement(text: &str, position: usize) -> Range<usize> {
     }
 }
 
-fn execution(text: &str, start: u32, end: u32, advance: bool) -> (&str, Option<u32>) {
+fn execution(text: &str, start: u32, end: u32, advance: bool) -> (Range<usize>, Option<u32>) {
     let cursor = byte_at_utf16(text, start);
     if start != end {
-        return (&text[cursor..byte_at_utf16(text, end)], None);
+        return (cursor..byte_at_utf16(text, end), None);
     }
     let blank = |line: &str| line.trim().is_empty() || line.trim_start().starts_with('#');
     let above = text[..cursor].rfind('\n').map_or(0, |i| i + 1);
@@ -332,7 +332,7 @@ fn execution(text: &str, start: u32, end: u32, advance: bool) -> (&str, Option<u
         next += line.len();
     }
     (
-        &text[first..last],
+        first..last,
         (advance && last < text.len()).then(|| text[..next].encode_utf16().count() as u32),
     )
 }
@@ -571,21 +571,29 @@ impl ScrollTrack {
 // the visible range and a margin. All values count rows or columns.
 fn next_window(
     visible: Range<usize>,
-    margin: usize,
     loaded: Range<usize>,
     size: usize,
     total: usize,
 ) -> Option<usize> {
     let end = visible.end.min(total);
+    // Start the read with a third of the spare window still ahead.
+    let spare = size.saturating_sub(end.saturating_sub(visible.start));
+    let margin = spare / 3;
     let first = visible.start.saturating_sub(margin);
     let last = (end + margin).min(total);
     if loaded.start <= first && last <= loaded.end {
         return None;
     }
-    let spare = size.saturating_sub(end.saturating_sub(visible.start));
+    // Allow two steps back without immediately reloading the previous window.
+    let trail = (margin + 2).min(spare / 2);
+    let before = if first < loaded.start {
+        spare - trail
+    } else {
+        trail
+    };
     let start = visible
         .start
-        .saturating_sub(spare / 2)
+        .saturating_sub(before)
         .min(total.saturating_sub(size));
     // A viewport larger than one window cannot be covered. Never load the same window twice.
     (loaded.is_empty() || start != loaded.start).then_some(start)
@@ -973,19 +981,22 @@ mod tests {
     fn matches_observed_rstudio_cursor_and_utf16_selection() {
         let text = include_str!("../../fixtures/muscle.R").replace("\r\n", "\n");
         let (first, next) = execution(&text, 0, 0, true);
-        assert_eq!(first, "x <- 1:4");
+        assert_eq!(&text[first], "x <- 1:4");
         assert_eq!(next, Some(10));
         let (second, next) = execution(&text, 10, 10, true);
-        assert!(second.ends_with("mean(x)"));
+        assert!(text[second].ends_with("mean(x)"));
         let plot = next.unwrap();
-        assert_eq!(execution(&text, plot, plot, false), ("plot(x)", None));
-        assert_eq!(execution("🐧 ø <- 1", 3, 4, true), ("ø", None));
+        let (range, next) = execution(&text, plot, plot, false);
+        assert_eq!((&text[range], next), ("plot(x)", None));
+        let unicode = "🐧 ø <- 1";
+        let (range, next) = execution(unicode, 3, 4, true);
+        assert_eq!((&unicode[range], next), ("ø", None));
     }
     #[test]
     fn run_takes_the_whole_statement_at_the_cursor() {
         let run = |text: &str, at: &str| {
             let at = text.find(at).unwrap() as u32;
-            execution(text, at, at, true).0.to_owned()
+            text[execution(text, at, at, true).0].to_owned()
         };
         let call = "df <- data.frame(\n  x = 1:3, # )\n\n  y = \"(\"\n)";
         let text = format!("a\n{call}\nb");
@@ -1042,13 +1053,15 @@ mod tests {
 
     #[test]
     fn table_windows_follow_scrolling_and_stop_at_the_edges() {
-        assert_eq!(next_window(0..20, 10, 0..100, 100, 1000), None);
-        assert_eq!(next_window(75..95, 10, 0..100, 100, 1000), Some(35));
-        assert_eq!(next_window(980..1000, 10, 35..135, 100, 1000), Some(900));
-        assert_eq!(next_window(985..1005, 10, 900..1000, 100, 1000), None);
-        assert_eq!(next_window(0..20, 10, 0..4, 100, 4), None);
-        assert_eq!(next_window(0..20, 10, 0..0, 100, 0), None);
-        assert_eq!(next_window(0..150, 10, 0..100, 100, 1000), None);
+        assert_eq!(next_window(0..20, 0..100, 100, 1000), None);
+        assert_eq!(next_window(55..75, 0..100, 100, 1000), Some(27));
+        assert_eq!(next_window(53..73, 27..127, 100, 1000), None);
+        assert_eq!(next_window(52..72, 27..127, 100, 1000), Some(0));
+        assert_eq!(next_window(980..1000, 35..135, 100, 1000), Some(900));
+        assert_eq!(next_window(985..1005, 900..1000, 100, 1000), None);
+        assert_eq!(next_window(0..20, 0..4, 100, 4), None);
+        assert_eq!(next_window(0..20, 0..0, 100, 0), None);
+        assert_eq!(next_window(0..150, 0..100, 100, 1000), None);
     }
     #[test]
     fn viewed_names_cannot_escape_the_call() {

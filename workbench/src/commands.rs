@@ -3,6 +3,13 @@
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Operation {
     Run { advance: bool },
+    RunChunk,
+    RunNextChunk,
+    RunChunksAbove,
+    RunAllChunks,
+    InsertChunk,
+    Section { down: bool },
+    Outline,
     InsertAssignment,
     InsertPipe,
     CommentLines,
@@ -18,11 +25,36 @@ pub(super) enum Operation {
     RefreshPackages,
 }
 
+impl Operation {
+    // Only a report has chunks and sections. Elsewhere the key keeps its other meaning.
+    pub(super) fn report(self) -> bool {
+        use Operation::*;
+        matches!(
+            self,
+            RunChunk
+                | RunNextChunk
+                | RunChunksAbove
+                | RunAllChunks
+                | InsertChunk
+                | Section { .. }
+                | Outline
+        )
+    }
+}
+
 pub(super) const COMMANDS: &[(&str, Operation)] = {
     use Operation::*;
     &[
         ("executeCode", Run { advance: true }),
         ("executeCodeWithoutMovingCursor", Run { advance: false }),
+        ("executeCurrentChunk", RunChunk),
+        ("executeNextChunk", RunNextChunk),
+        ("executePreviousChunks", RunChunksAbove),
+        ("executeAllCode", RunAllChunks),
+        ("insertChunk", InsertChunk),
+        ("goToPrevSection", Section { down: false }),
+        ("goToNextSection", Section { down: true }),
+        ("toggleDocumentOutline", Outline),
         ("insertAssignmentOperator", InsertAssignment),
         ("insertPipeOperator", InsertPipe),
         ("commentUncomment", CommentLines),

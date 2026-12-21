@@ -20,6 +20,7 @@ impl Operation {
         use Surface::*;
         match self {
             Self::Run { .. } | Self::CommentLines => &[Source],
+            _ if self.report() => &[Source],
             Self::ClearConsole | Self::BlockExternalTerminal => &[Console],
             Self::Tab(_) | Self::FocusSource | Self::Explorer => {
                 &[Source, Console, Terminal, Other]
@@ -27,9 +28,7 @@ impl Operation {
             Self::HelpSearch | Self::Button(..) | Self::RefreshPackages => {
                 &[Source, Console, Other]
             }
-            Self::InsertPipe | Self::InsertAssignment | Self::Help | Self::SwitchEditor => {
-                &[Source, Console]
-            }
+            _ => &[Source, Console],
         }
     }
 }
@@ -119,8 +118,22 @@ impl Keymap {
                 None => default,
             };
             for value in keys.split('|') {
-                let chord = parse(value, mac)
-                    .ok_or_else(|| format!("Unsupported or reserved shortcut for {id}: {value}"))?;
+                // Allow the catalog's own Ctrl+Alt letters only when AltGraph is up.
+                // User-defined Ctrl+Alt text bindings stay reserved.
+                let own = !mac && action.report() && default.split('|').any(|key| key == value);
+                let letter = value.strip_prefix("Ctrl+Alt+").filter(|_| own);
+                let chord = match letter {
+                    Some(letter) => {
+                        let key = letter.trim_start_matches("Shift+");
+                        let shift = if key == letter { 0 } else { SHIFT };
+                        Some(Chord {
+                            modifiers: CTRL | ALT | shift,
+                            key: key.to_ascii_lowercase(),
+                        })
+                    }
+                    None => parse(value, mac),
+                }
+                .ok_or_else(|| format!("Unsupported or reserved shortcut for {id}: {value}"))?;
                 if let Some(other) = bindings.iter().find(|other| {
                     other.chord == chord
                         && other
@@ -177,6 +190,24 @@ mod tests {
                 (!mac).then_some(Operation::Tab("connections"))
             );
         }
+    }
+
+    #[test]
+    fn report_commands_keep_rstudio_letters_and_leave_altgr_to_the_user() {
+        let keys = Keymap::resolve(&[], false).unwrap();
+        for (key, modifiers, action) in [
+            ("i", CTRL | ALT, Operation::InsertChunk),
+            ("P", CTRL | ALT | SHIFT, Operation::RunChunksAbove),
+            ("n", CTRL | ALT, Operation::RunNextChunk),
+            ("r", CTRL | ALT, Operation::RunAllChunks),
+            ("PageDown", CTRL, Operation::Section { down: true }),
+            ("O", CTRL | SHIFT, Operation::Outline),
+        ] {
+            assert_eq!(keys.lookup(Surface::Source, key, modifiers), Some(action));
+            assert_eq!(keys.lookup(Surface::Console, key, modifiers), None);
+        }
+        let own = [("insertChunk".into(), "Ctrl+Alt+E".into())];
+        assert!(Keymap::resolve(&own, false).is_err());
     }
 
     #[test]
@@ -260,7 +291,17 @@ mod tests {
         // Ctrl and Cmd are never swapped, and extra modifiers or AltGr match nothing.
         assert_eq!(shortcut(Source, "Enter", CTRL, mac), None);
         assert_eq!(shortcut(Source, "Enter", META, win), None);
-        assert_eq!(shortcut(Source, "Enter", CTRL | SHIFT, win), None);
+        for (platform, primary) in [(mac, META), (win, CTRL)] {
+            assert_eq!(
+                shortcut(Source, "Enter", primary | SHIFT, platform),
+                Some(RunChunk)
+            );
+            assert_eq!(
+                shortcut(Source, "c", primary | ALT, platform),
+                Some(RunChunk)
+            );
+            assert_eq!(shortcut(Console, "c", primary | ALT, platform), None);
+        }
         assert_eq!(shortcut(Source, "M", META | SHIFT, mac), Some(InsertPipe));
         assert_eq!(shortcut(Console, "M", CTRL | SHIFT, mac), None);
         assert_eq!(shortcut(Console, "–", ALT, mac), Some(InsertAssignment));

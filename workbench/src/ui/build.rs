@@ -116,7 +116,7 @@ pub(super) fn start(action: &'static str, ui: &mut Ui) {
         let code = PANE.with_borrow(|pane| pane.load_all.clone());
         if let Some(code) = code {
             if ui.ready && ui.submitted.is_none() {
-                ui.submit(&code, String::new(), None);
+                ui.submit(Submission::Command(&code));
             } else {
                 el("build-status").set_inner_text("R is busy. Load All again when R is ready.");
             }

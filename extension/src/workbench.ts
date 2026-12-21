@@ -28,7 +28,7 @@ type Filter = {
 };
 export type Selection = {sort?: number; down: boolean; search: string; filters: Filter[]; facet?: number};
 type Window = Selection & {row: number; col: number; full?: boolean};
-type SourceRange = {version: number; start: number; end: number; chunk?: boolean};
+type SourceRange = {version: number; start: number; end: number; chunk?: boolean; whole?: boolean};
 type Feedback = {
   version: number;
   environment: boolean;
@@ -105,11 +105,16 @@ export type Query =
   | {forget: {plot: string}}
   | {export: {plot: string; format: PlotFormat; path: string} & PlotSize};
 export type ConsoleInput =
-  {owner: number; console: string; continuation?: number; source?: true} | {owner: number; cancel: number};
+  {owner: number; console: string; continuation?: number; sourceLine?: number} | {owner: number; cancel: number};
 export type ConsoleResponse = {owner: number; execution: number; prompt?: number} & (
   {answer: string} | {frame: number} | {interrupt: true}
 );
-export type ConsoleOwner = {owner: number; panel: vscode.WebviewPanel; doc: vscode.TextDocument; source?: true};
+export type ConsoleOwner = {
+  owner: number;
+  panel: vscode.WebviewPanel;
+  doc: vscode.TextDocument;
+  sourceVersion?: number;
+};
 type Callback = ConsoleOwner & {
   id: number;
   last: number;
@@ -422,7 +427,8 @@ export class Workbench implements vscode.CustomTextEditorProvider {
         version: range.version,
         start: range.start,
         end: range.end,
-        chunk: range.chunk === true
+        chunk: range.chunk === true,
+        whole: range.whole === true && range.chunk === true && this.reports.has(panel)
       });
     } else if (!this.sourceRanges.delete(panel)) return;
     if (panel.active) this.sourceRevision++;
@@ -457,13 +463,19 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       return this.sourceRevision;
   }
 
+  get currentChunk() {
+    const selected = this.selectedSource();
+    const id = this.sourceId;
+    if (selected?.range.whole && id !== undefined) return {id, version: selected.doc.version};
+  }
+
   sourceTarget(id: number | undefined, execute = false) {
     const selected = this.selectedSource();
     if (!selected || id === undefined || id !== this.sourceId)
       throw new Error('Missing or changed Source selection. Select the code again and refresh status.');
     if (/\.[qr]md$/i.test(selected.doc.uri.path) && !selected.range.chunk && execute)
       throw new Error('Select code inside a single R chunk.');
-    return this.sourceText(selected.doc, selected.range);
+    return {...this.sourceText(selected.doc, selected.range), whole: selected.range.whole};
   }
 
   private sourceText(doc: vscode.TextDocument, {start, end}: SourceRange) {
@@ -592,7 +604,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       !active ||
       active.detached ||
       this.applying.has(active.panel) ||
-      (active.source &&
+      (active.sourceVersion !== undefined &&
         !vscode.workspace.getConfiguration('r4vs').get<string[]>('sharedSurfaces')?.includes('source')) ||
       active.sending ||
       active.request?.kind !== 'debug' ||
@@ -606,6 +618,8 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       stop,
       output: active.request.segment!,
       scope: active.request.scope,
+      sourceVersion: active.sourceVersion,
+      sourceChanged: active.sourceVersion === undefined ? undefined : active.sourceVersion !== active.doc.version,
       send: (answer: string | number) => {
         if (this.debugStop?.stop !== stop) throw new Error('The debugger has moved.');
         return this.respond(active, answer, 'agent');
@@ -635,7 +649,12 @@ export class Workbench implements vscode.CustomTextEditorProvider {
         if (kind !== 'debug') return false;
         segment = (this.active.request?.segment ?? '') + (segment ?? '');
       }
-      const request = {prompt, kind, question, ...(kind === 'debug' && {segment, scope})};
+      const request = {
+        prompt,
+        kind,
+        question,
+        ...(kind === 'debug' && {segment, scope: scope && {...scope, sourceVersion: target.sourceVersion}})
+      };
       this.active = {...target, id, last: prompt, request, detached: this.active.detached};
     }
     this.notifyPanels(sameOutput);
@@ -1749,17 +1768,29 @@ export class Workbench implements vscode.CustomTextEditorProvider {
           }
           case 'execute': {
             if (typeof message.code !== 'string' || typeof message.session !== 'string') return;
+            if (
+              report &&
+              message.version !== undefined &&
+              (this.applying.has(panel) || message.version !== doc.version)
+            )
+              throw new Error('Report changed. Review the current R chunk and run again.');
             const {code, continuation} = message;
-            if (message.version !== undefined) {
+            if (message.version !== undefined || message.sourceLine !== undefined) {
               if (
                 viewer ||
-                (this.embedded && (this.applying.has(panel) || message.version !== doc.version)) ||
+                !Number.isSafeInteger(message.sourceLine) ||
+                message.sourceLine < 1 ||
+                !Number.isSafeInteger(message.version) ||
+                (this.embedded &&
+                  (this.applying.has(panel) ||
+                    message.version !== doc.version ||
+                    message.sourceLine > doc.lineCount)) ||
                 message.prompt ||
                 continuation ||
                 message.cancel
               )
                 throw new Error('Source changed. Review the selection and run it again.');
-              await this.run({owner, console: code, source: true}, doc, message.session, panel);
+              await this.run({owner, console: code, sourceLine: message.sourceLine}, doc, message.session, panel);
               break;
             }
             if (continuation !== undefined && !Number.isSafeInteger(continuation)) throw new Error('Invalid prompt.');

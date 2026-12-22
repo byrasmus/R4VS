@@ -1255,9 +1255,11 @@ test.suite('R sessions', {concurrency}, () => {
     assert.ifError((await r.read()).result.error);
     const read = await viewer(r)({facet: 0, full: true});
     assert.ifError(read.error);
+    assert.deepEqual(read.table.columns[0].cells, ['ø', 'ø', null]);
     assert.deepEqual(read.table.columns[1].cells, ['ø', '<ff>', null]);
     assert.deepEqual(read.table.facet.values, [['ø', 2]]);
     assert.match((await viewer(r)({facet: 1, full: true})).error, /utf-8/i);
+    assert.deepEqual((await viewer(r)({})).table.columns[0].cells, ['ø', 'ø', null]);
     r.send('cat(Sys.getpid())');
     assert.equal((await r.read()).output, String(r.pid));
   });

@@ -519,18 +519,7 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
         await t.test('Stop releases a SQLite writer waiting on another connection', async t => {
           const {execution, start} = await stopAtMarker(
             'locked',
-            `local({
-            holder <- dbConnect(SQLite(), file.path(tempdir(), "test.sqlite"))
-            on.exit({ dbRollback(holder); dbDisconnect(holder); sqliteSetBusyHandler(con, NULL) })
-            dbBegin(holder)
-            dbExecute(holder, "INSERT INTO sums VALUES (17)")
-            sqliteSetBusyHandler(con, function(attempt) withCallingHandlers({
-              if (attempt == 0L) file.create(file.path(tempdir(), "locked"))
-              Sys.sleep(0.01) # back off between lock retries
-              1L
-            }, interrupt = function(e) cat("lock interrupted")))
-            dbExecute(con, "INSERT INTO sums VALUES (99)")
-          })`,
+            `source(${JSON.stringify(path.resolve(import.meta.dirname, '../../fixtures/sqlite-lock.R'))}, local = TRUE)$value(con)`,
             t.signal
           );
           const result = await afterStop(execution);

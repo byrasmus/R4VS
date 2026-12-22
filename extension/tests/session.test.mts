@@ -429,29 +429,46 @@ test.suite('R sessions', {concurrency}, () => {
       dbDisconnect(locked)
       con <- dbConnect(SQLite(), ${file})
       dbExecute(con, "CREATE TABLE sums(n INTEGER)")
-      dbExecute(con, "CREATE TEMP TABLE sentinel AS SELECT 42 AS x")
-      enable(con)`);
+      dbExecute(con, "CREATE TEMP TABLE sentinel AS SELECT 42 AS x")`);
     assert.equal((await r.read()).result.error, null);
     try {
+      async function cancelAt(marker: string, command: string) {
+        const watcher = fs.watch(dir, {signal: AbortSignal.timeout(15000)});
+        const started = (async () => {
+          for await (const event of watcher) if (event.filename === marker) return;
+        })();
+        const id = r.send(command, 'agent');
+        await started;
+        const start = performance.now();
+        r.send({interrupt: id}, 'agent');
+        assert.equal((await r.read()).interrupting, id);
+        const reply = await r.read();
+        assert.equal(reply.id, id);
+        t.diagnostic('SQLite Stop after ' + marker + ' in ' + (performance.now() - start).toFixed(2) + ' ms');
+        return reply;
+      }
+      // Busy handling works before any SQLite extension is loaded.
+      const locked = await cancelAt(
+        'locked',
+        `source(${JSON.stringify(path.resolve(import.meta.dirname, '../../fixtures/sqlite-lock.R'))}, local = TRUE)$value(con)`
+      );
+      assert.equal(locked.output, 'lock interrupted');
+      assert.match(locked.result.error, /database is locked/);
+      r.send(`dbBegin(con)
+        invisible(dbExecute(con, "INSERT INTO sums VALUES (23)"))
+        cat(Sys.getpid(), dbGetQuery(con, "SELECT x FROM sentinel")$x, dbGetQuery(con, "SELECT n FROM sums")$n)
+        dbRollback(con)`);
+      assert.equal((await r.read()).output, r.pid + ' 42 23');
+      r.send('enable(con)');
+      assert.equal((await r.read()).result.error, null);
       // The rollback journal proves the first insert reached the SQLite VM.
-      const watcher = fs.watch(dir, {signal: AbortSignal.timeout(15000)});
-      const started = (async () => {
-        for await (const event of watcher) if (event.filename === 'test.sqlite-journal') return;
-      })();
-      const id = r.send(
+      const reply = await cancelAt(
+        'test.sqlite-journal',
         `dbExecute(con, "INSERT INTO sums SELECT 0 UNION ALL
         SELECT (WITH RECURSIVE seq(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM seq WHERE x<10000000)
-        SELECT SUM(x) FROM seq)")`,
-        'agent'
+        SELECT SUM(x) FROM seq)")`
       );
-      await started;
-      const start = performance.now();
-      r.send({interrupt: id}, 'agent');
-      assert.equal((await r.read()).interrupting, id);
-      const reply = await r.read();
-      assert.equal(reply.id, id);
       assert.match(reply.result.error, /interrupted/i);
-      t.diagnostic('SQLite statement interrupted in ' + (performance.now() - start).toFixed(1) + ' ms');
       // Cross the polling interval again to detect a sticky cancellation.
       r.send(`cat(Sys.getpid(), unlist(dbGetQuery(con, "WITH RECURSIVE seq(x) AS
         (VALUES(1) UNION ALL SELECT x+1 FROM seq WHERE x<10000)

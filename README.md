@@ -105,7 +105,21 @@ DBI::dbGetQuery(con, "SELECT load_extension(?, 'sqlite3_r4vs_init')",
                 params = list(getLoadedDLLs()[["r4vsview"]][["path"]]))
 ```
 
-Use Console Interrupt or cancel the running Copilot tool. Wait for R to respond and check the transaction state before continuing. SQLite can roll back a transaction. The handler covers SQLite VM work. It cannot stop a blocked driver, an external operation or the separate debugger trial's prompt channel.
+Use Console Interrupt or cancel the running Copilot tool. Wait for R to respond and check the transaction state before continuing. SQLite can roll back a transaction. The progress handler covers SQLite VM work. A lock wait can keep R busy even after Stop.
+
+### Interrupt a SQLite lock wait
+
+For a connection you control, RSQLite can return to R between lock retries. This is a separate opt-in that replaces the connection's busy handler or numeric timeout. Skip it if another tool manages that policy. It works without loading a SQLite extension.
+
+```r
+RSQLite::sqliteSetBusyHandler(con, function(attempt) {
+  if (attempt >= 150L) return(0L)
+  Sys.sleep(0.01)
+  1L
+})
+```
+
+This example waits 10 ms between retries for up to 150 retries per lock encounter. RSQLite can report `database is locked` for both an interrupt and an exhausted retry budget. Check the transaction and the affected rows before deciding whether to retry. To remove the handler, run `RSQLite::sqliteSetBusyHandler(con, NULL)`. Reapply any previous policy explicitly.
 
 ## Get involved
 

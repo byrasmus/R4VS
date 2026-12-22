@@ -893,8 +893,12 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     return this.plots[this.plotIndex] && this.revision;
   }
 
+  get plotPane() {
+    return this.plotSizes.get('pane');
+  }
+
   private paneImage(plot: Plot) {
-    const pane = this.plotSizes.get('pane');
+    const pane = this.plotPane;
     return !pane || sameSize(plot.size, pane) ? plot.png : undefined;
   }
 

@@ -37,8 +37,8 @@ async function start(t: TestContext, env = process.env, executable = binary) {
   assert.equal(v, 2);
   assert.ok(ready.pid > 0);
   let id = 0;
-  function send(command: unknown, origin = 'user', target = session, requestId = ++id) {
-    child.stdin.write(JSON.stringify({v, session: target, command, id: requestId, origin}) + '\n');
+  function send(command: unknown, origin = 'user', target = session, requestId = ++id, pane?: unknown) {
+    child.stdin.write(JSON.stringify({v, session: target, command, id: requestId, origin, pane}) + '\n');
     return requestId;
   }
   return {send, read, session, ready, pid: ready.pid, interrupt: ready.interrupt, stdout: child.stdout, exited};
@@ -501,6 +501,30 @@ test.suite('R sessions', {concurrency}, () => {
       r.send('dbDisconnect(con)');
       await r.read();
     }
+  });
+
+  test('first plots use the current pane for agent and Console submissions', async t => {
+    const r = await start(t);
+    const pane = {width: 450, height: 390, scale: 1.25, colors: [0x202020, 0xeeeeee]};
+    r.send('stop("must not run")', 'agent', r.session, undefined, {...pane, width: 0});
+    assert.match((await r.read()).rejected, /plot pane/);
+    r.send('plot(1)', 'agent', r.session, undefined, pane);
+    const first = await r.read();
+    assert.equal(first.result.plot, 'p1');
+    assert.deepEqual(first.result.render, pane);
+    r.send('plot(2)', 'user', r.session, undefined, {...pane, width: 10, height: 10});
+    assert.ok((await r.read()).result.error);
+    r.send('cat(Sys.getpid()); plot(2)');
+    const recovered = await r.read();
+    assert.equal(recovered.output, String(r.pid));
+    assert.deepEqual(recovered.result.render, pane);
+    const resized = {...pane, width: 520};
+    r.send({owner: 1, console: 'plot(2)'}, 'user', r.session, undefined, resized);
+    assert.equal((await r.read()).continuation, false);
+    const second = await r.read();
+    assert.equal(second.result.plot, 'p3');
+    assert.deepEqual(second.result.render, resized);
+    assert.equal(Buffer.from(second.image).readUInt32BE(16), resized.width);
   });
 
   test('plots stay in R memory and redraw or export at any size without files', async t => {

@@ -79,6 +79,12 @@ function(input) {
       stop("Invalid plot theme.")
     as.integer(value)
   }
+  plot_size <- function(request) {
+    list(
+      width = pixels(request$width), height = pixels(request$height), scale = scaling(request$scale),
+      colors = theme(request$colors)
+    )
+  }
   capture_device <- function(width, height, scale, transparent) {
     agg("show plots")
     ragg::agg_capture(
@@ -579,10 +585,12 @@ function(input) {
   # Instantiate this fixed dispatcher once per request. Reusing the closure can make R
   # compile every branch on the second request, even for a single plot redraw.
   dispatch <- quote(function(command, line) {
+    pane <- if (is.list(command)) command[["pane"]]
     source_line <- if (is.list(command)) command[["sourceLine"]]
     source <- !is.null(source_line)
     console <- source || (is.list(command) && !is.null(command$console))
     if (console) command <- if (source) command$source else command$console
+    else if (!is.null(pane)) command <- command$code
     if (is.character(command)) {
       parsed <- tryCatch(
         if (source) parse(text = command, keep.source = TRUE) else parse(text = command),
@@ -601,9 +609,11 @@ function(input) {
     table <- NULL
     owned <- capture <- NULL
     before <- plot_count
+    device_size <- screen
     old <- options(device = function(...) {
       # Draw in memory at the size of the visible Plots pane.
-      capture <<- capture_device(screen$width, screen$height, screen$scale, TRUE)
+      if (!is.null(pane)) device_size <<- plot_size(pane)
+      capture <<- capture_device(device_size$width, device_size$height, device_size$scale, TRUE)
       grDevices::dev.control(displaylist = "enable")
       owned <<- grDevices::dev.cur()
     })
@@ -680,10 +690,7 @@ function(input) {
           render = {
             request <- command$render
             plot <- recorded(request$plot)
-            size <- list(
-              width = pixels(request$width), height = pixels(request$height), scale = scaling(request$scale),
-              colors = theme(request$colors)
-            )
+            size <- plot_size(request)
             raster <- replay(
               function() capture_device(size$width, size$height, size$scale, !is.null(size$colors)), plot,
               function(capture) capture(native = TRUE)
@@ -743,8 +750,10 @@ function(input) {
             drawing <- grDevices::recordPlot()
             # An opened device with an empty display list shows nothing.
             if (is.null(failure) && length(drawing[[1L]])) {
-              rendered <- c(list(raster = capture(native = TRUE)), screen)
+              rendered <- c(list(raster = capture(native = TRUE)), device_size)
               image <- retain_plot(drawing)
+              # Keep the last usable size if a tiny pane prevented drawing.
+              screen <<- device_size
             }
           },
           finally = grDevices::dev.off(owned)

@@ -25,6 +25,7 @@ enum Command {
     Code {
         frame: Vec<u8>,
         start: usize,
+        pane: Option<Pane>,
     },
     Wait {
         wait: bool,
@@ -33,6 +34,7 @@ enum Command {
     Console {
         frame: Vec<u8>,
         start: usize,
+        pane: Option<Pane>,
         owner: NonZeroU32,
         continuation: Option<u32>,
         source_line: Option<NonZeroU32>,
@@ -127,6 +129,15 @@ enum Ask<'a> {
     Table(&'a Window),
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Pane {
+    width: u32,
+    height: u32,
+    scale: f64,
+    colors: Option<[u32; 2]>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request<'a> {
@@ -134,6 +145,8 @@ struct Request<'a> {
     session: String,
     id: u32,
     origin: Origin,
+    #[serde(borrow)]
+    pane: Option<&'a RawValue>,
     #[serde(borrow)]
     command: &'a RawValue,
 }
@@ -563,6 +576,23 @@ impl<W: Write> Session<'_, W> {
         let id = request.id;
         let origin = request.origin;
         let raw = request.command.get();
+        let pane = match request.pane.map(|p| serde_json::from_str::<Pane>(p.get())) {
+            None => None,
+            Some(Ok(p))
+                if (1..=100_000).contains(&p.width)
+                    && (1..=100_000).contains(&p.height)
+                    && p.scale > 0.0
+                    && p.scale <= 16.0
+                    && p.colors
+                        .is_none_or(|colors| colors.iter().all(|&c| c <= 0xffffff)) =>
+            {
+                Some(p)
+            }
+            _ => {
+                self.reject(id, "Invalid plot pane")?;
+                return Ok(None);
+            }
+        };
         // Keep escaped source in the original input allocation. Only validated
         // string or Console frames can reach the execution path unchanged.
         if !(raw.starts_with('"') || raw.starts_with('{')) || !valid_r_text(raw) {
@@ -572,7 +602,7 @@ impl<W: Write> Session<'_, W> {
         let command = if raw.starts_with('"') {
             let start = raw.as_ptr() as usize - frame.as_ptr() as usize;
             frame.truncate(start + raw.len());
-            Command::Code { frame, start }
+            Command::Code { frame, start, pane }
         } else if let Ok(Console {
             console: EncodedText(text),
             owner,
@@ -586,11 +616,14 @@ impl<W: Write> Session<'_, W> {
             Command::Console {
                 frame,
                 start,
+                pane,
                 owner,
                 continuation,
                 source_line,
             }
-        } else if let Ok(command) = serde_json::from_str(raw) {
+        } else if pane.is_none()
+            && let Ok(command) = serde_json::from_str(raw)
+        {
             command
         } else {
             self.reject(id, "Invalid query")?;
@@ -849,6 +882,7 @@ fn supervise(
             Command::Console {
                 frame,
                 start,
+                pane,
                 owner,
                 continuation,
                 source_line,
@@ -867,6 +901,10 @@ fn supervise(
                     session.input.write_all(br#"{"console":"#)?;
                 }
                 session.input.write_all(&frame[*start..])?;
+                if let Some(size) = pane {
+                    session.input.write_all(br#","pane":"#)?;
+                    serde_json::to_writer(&mut session.input, size)?;
+                }
                 session.input.write_all(b"}")?;
                 session.flush_request()?;
                 let Some((more, _)) = session.wait::<Option<bool>>(None)? else {
@@ -916,8 +954,16 @@ fn supervise(
                 }
                 continue;
             }
-            Command::Code { frame, start } => {
+            Command::Code { frame, start, pane } => {
+                if let Some(size) = pane {
+                    session.input.write_all(br#"{"pane":"#)?;
+                    serde_json::to_writer(&mut session.input, size)?;
+                    session.input.write_all(br#","code":"#)?;
+                }
                 session.input.write_all(&frame[*start..])?;
+                if pane.is_some() {
+                    session.input.write_all(b"}")?;
+                }
                 session.flush_request()?;
                 session.wait(None)?
             }
@@ -1063,7 +1109,7 @@ fn escaped_commands_keep_the_original_request_allocation() {
         .into_bytes();
         let pointer = wire.as_ptr();
         let (_, _, accepted) = session.accept(wire).unwrap().unwrap();
-        let (Command::Code { frame, start } | Command::Console { frame, start, .. }) = accepted
+        let (Command::Code { frame, start, .. } | Command::Console { frame, start, .. }) = accepted
         else {
             panic!("expected executable input");
         };

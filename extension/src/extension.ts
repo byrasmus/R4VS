@@ -412,7 +412,8 @@ export function activate(context: vscode.ExtensionContext) {
       (operation === 'read' && pending.size >= readCapacity)
     )
       throw new Error('R request buffer full. Try again when the current request finishes.');
-    const request = JSON.stringify({v: protocolVersion, session, id: ++id, origin, command});
+    const pane = operation === 'execute' ? ui.plotPane : undefined;
+    const request = JSON.stringify({v: protocolVersion, session, id: ++id, origin, pane, command});
     const {promise, resolve, reject} = Promise.withResolvers<Reply>();
     pending.set(id, {operation, origin, resolve, reject, parsed, target});
     input.write(request + '\n');

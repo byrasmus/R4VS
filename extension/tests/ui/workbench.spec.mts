@@ -2313,6 +2313,70 @@ test('Chunk results show under the chunk without changing the text or its undo h
   await expect(page.locator('#editor')).not.toHaveClass(/spaced/);
 });
 
+test('Scripts fold sections, functions and braces and have an outline like RStudio', async ({page}) => {
+  const text =
+    '# Data ----\nx <- 1\nif (x) {\n  2\n}\n## Under ----\nf <- function(a) {\n  a\n}\n# Model ----\nlapply(1, {\n  3\n})\n';
+  await page.evaluate(
+    text => window.postMessage({type: 'document', text, crlf: false, kind: 'script', version: 1}, location.origin),
+    text
+  );
+  const script = page.locator('#script');
+  const caret = (find: string) =>
+    script.evaluate((e: HTMLTextAreaElement, find) => {
+      e.focus();
+      e.setSelectionRange(e.value.indexOf(find), e.value.indexOf(find));
+    }, find);
+  const folds = page.locator('#folds span');
+  const closed = page.locator('#folds [aria-expanded=false]');
+  await expect(folds).toHaveCount(6);
+  await expect(page.locator('#chunk-tools')).toBeHidden();
+  await expect(page.locator('#execute')).toBeVisible();
+
+  // An else folds after its if, as on one line.
+  await page.evaluate(
+    text => window.postMessage({type: 'document', text, crlf: false, kind: 'script', version: 2}, location.origin),
+    'if (a) {\n  1\n} else {\n  2\n}\nslut\n'
+  );
+  await page.getByRole('button', {name: 'Collapse line 3'}).click();
+  await page.getByRole('button', {name: 'Collapse line 1'}).click();
+  await expect(page.locator('#folds code')).toHaveText('if (a) {⋯} else {⋯}');
+  await expect(page.locator('#folds span')).toHaveCount(1);
+  await page.locator('#folds code button').first().click();
+  await expect(page.locator('#folds code')).toHaveText('} else {⋯}');
+  await page.keyboard.press('Alt+Shift+o');
+  await page.evaluate(
+    text => window.postMessage({type: 'document', text, crlf: false, kind: 'script', version: 3}, location.origin),
+    text
+  );
+  await expect(folds).toHaveCount(6);
+
+  // The function around the caret folds. Other braces fold with their arrow only.
+  await caret('  a\n');
+  await page.keyboard.press('Alt+l');
+  await expect(page.locator('#folds code')).toHaveText('f <- function(a) {⋯}');
+  await page.keyboard.press('Alt+Shift+l');
+  await expect(closed).toHaveCount(0);
+  await caret('  2\n');
+  await page.keyboard.press('Alt+l');
+  await expect(page.locator('#folds code')).toHaveText('# Data ----⋯');
+  await page.keyboard.press('Alt+Shift+o');
+  await expect(closed).toHaveCount(0);
+  await page.keyboard.press('Alt+o');
+  await expect(closed).toHaveCount(2);
+  await page.keyboard.press('Alt+Shift+o');
+
+  await page.locator('#outline-toggle').click();
+  await expect(page.locator('#outline button')).toHaveText(['Data', 'Under', 'f', 'Model']);
+  await caret('  3\n');
+  await expect(page.locator('#caret-title')).toHaveText('Model');
+  await page.locator('#outline button', {hasText: 'f'}).click();
+  await expect(page.locator('#caret-title')).toHaveText('f(a)');
+  await page.locator('#caret-section').click();
+  await expect(page.locator('#section-menu button')).toHaveText(['Data', 'Under', 'f(a)', 'Model']);
+  await page.keyboard.press('Escape');
+  await expect(script).toHaveValue(text);
+});
+
 test('Sections and chunks fold like RStudio and never lose text', async ({page}) => {
   const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
   const text =
@@ -2523,7 +2587,11 @@ test('Long lines wrap where the field breaks them and every layer follows', asyn
   // A fixed column can be wider than the pane, which then scrolls sideways.
   await post({...settings, wordWrap: 'wordWrapColumn', wordWrapColumn: 200, lineNumbers: 'relative'});
   await expect.poll(() => sheet.evaluate(e => e.scrollWidth > e.clientWidth)).toBe(true);
-  await sheet.evaluate(e => (e.scrollTop = 0));
+  // The rows are painted in the frame after the scroll.
+  await sheet.evaluate(e => {
+    e.scrollTop = 0;
+    return new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+  });
   await clicks('kort');
   const numbers = async () => (await page.locator('#gutter').innerText()).split(/\s+/).filter(Boolean);
   await expect.poll(async () => (await numbers()).slice(0, 4)).toEqual(['2', '1', '3', '1']);

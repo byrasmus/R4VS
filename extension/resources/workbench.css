@@ -902,7 +902,7 @@ textarea {
 #editor {
   --outline: 0px;
   /* Where the text starts, after the line numbers and a report's fold arrows. */
-  --text: 38px;
+  --text: 50px;
   isolation: isolate;
 }
 #chunk-bands,
@@ -934,6 +934,9 @@ textarea {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--fg);
+}
+#outline .function {
+  color: var(--dim);
 }
 #outline .level-2 {
   padding-left: 16px;
@@ -1310,20 +1313,14 @@ textarea {
 #editor .space {
   display: block;
 }
-.literate #editor {
-  --text: 50px;
-}
 #editor[data-numbers='off'] {
-  --text: 6px;
+  --text: 18px;
   & #gutter {
     display: none;
   }
   & #folds {
     left: 1px;
   }
-}
-.literate #editor[data-numbers='off'] {
-  --text: 18px;
 }
 #folds {
   position: absolute;
@@ -2788,13 +2785,13 @@ main.literate {
   height: 12px;
 }
 #report-controls::before,
-#outline-toggle::before {
+.literate #outline-toggle::before {
   content: '';
   align-self: center;
   height: 16px;
   border-left: 1px solid var(--line);
 }
-#outline-toggle::before {
+.literate #outline-toggle::before {
   margin-right: 4px;
 }
 /* A button and the menu with its other choices. */

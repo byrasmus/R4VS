@@ -100,7 +100,18 @@ RStudio folds the front matter, chunks and sections. Its own fold ranges for a t
 - **Caret.** It never rests in hidden rows. Arrow keys pass a fold, a selection across it includes its text, an edit that reaches into it opens it, and Outline, an error or a call site opens it. RStudio leaves the caret in the folded text and draws it at the marker.
 - **Keys.** Alt+L, Shift+Alt+L, Alt+O and Shift+Alt+O, or the arrows beside the line numbers.
 
-Copilot: “kør den chunk jeg har foldet” still resolves through the caret and `chunk.id`, and shared Source is always the complete text. A fold changes no target, so it expires no approval. Open: the caret on a folded chunk's first line lies outside its body, so status names no chunk until the user opens it. Copilot can neither see nor change folds. RStudio also folds braces in R code and `# Section ----` in scripts.
+Copilot: “kør den chunk jeg har foldet” still resolves through the caret and `chunk.id`, and shared Source is always the complete text. A fold changes no target, so it expires no approval. Open: the caret on a folded chunk's first line lies outside its body, so status names no chunk until the user opens it. Copilot can neither see nor change folds.
+
+### Scripts
+
+A script folds `# Section ----` and `{ }`. The ranges, the part Alt+L folds, the outline and the titles in the status line were read from RStudio Desktop 2026.11.0 for three scripts and are the expected values in the Rust test.
+
+- **One pass.** The rescan that already finds brackets and functions also keeps each pair of braces, and each section comment with the number of braces around it. It restarts only where no bracket is open, no assignment waits for its value and no function waits for its body, so an edit costs its own part of the script.
+- **Ranges.** A section reaches to the next one on its level or above in the same braces. Another line folds from the outermost brace it leaves open, and the closing line stands after the marker. If that line starts another folded part, as `} else {` does, both stand on one line.
+- **Keys.** Alt+L folds the section, function or `test_that` around the caret. Other braces, such as those of `if`, fold with their arrow only. Ctrl+PageUp and Ctrl+PageDown scroll, because RStudio turns its section keys off in scripts.
+- **Outline and status line.** They name sections, functions with braces and tests. The status line and its list add the arguments. The outline leaves out functions without a name.
+
+Copilot: for “gør funktionen jeg står i hurtigere” status gives the caret and the shared Source is the complete script, so Copilot finds the function itself. A fold changes no target. Open: status does not name the section or function, and no signed-in trial has run.
 
 ## Chunk options in the report editor
 

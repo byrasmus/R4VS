@@ -153,8 +153,8 @@
         ><svg><use href="#i-search" /></svg
       ></button>
       <span class="space"></span>
-      <div id="report-tools" hidden>
-        <div id="chunk-tools" class="pair">
+      <div id="report-tools">
+        <div id="chunk-tools" class="pair" hidden>
           <button id="insert-chunk" title="Insert Chunk (Ctrl+Alt+I)" aria-label="Insert Chunk"
             ><svg><use href="#i-chunk" /></svg><span>Chunk</span></button
           ><button
@@ -167,7 +167,7 @@
             ><svg><use href="#i-chevron" /></svg
           ></button>
         </div>
-        <div class="pair">
+        <div id="section-tools" class="pair" hidden>
           <button
             id="section-previous"
             title="Go to Previous Section or Chunk (Ctrl+PageUp)"
@@ -391,14 +391,14 @@
       ><span id="caret-place" title="Line and column"></span
       ><button
         id="caret-section"
-        title="Go to a section or chunk"
+        title="Go to a section, chunk or function"
         aria-haspopup="menu"
         aria-expanded="false"
         aria-controls="section-menu"
         hidden
         ><span id="caret-title"></span><svg><use href="#i-chevron" /></svg></button
     ></footer>
-    <div id="section-menu" class="popover menu" role="menu" aria-label="Sections and chunks" hidden></div>
+    <div id="section-menu" class="popover menu" role="menu" aria-label="Sections, chunks and functions" hidden></div>
     <div id="file" class="panel" aria-labelledby="file-title" hidden>
       <div class="toolbar dataset">
         <svg><use href="#i-chart" /></svg>

@@ -5,8 +5,9 @@ use super::*;
 #[derive(PartialEq)]
 pub(super) struct Arrow {
     pub(super) row: usize,
-    // The visible line and the closing line drawn after it, when folded.
-    folded: Option<(String, String)>,
+    // When folded, the visible line and the closing line drawn after it. That line can start
+    // another fold, like } else {, and is then followed by its own.
+    folded: Vec<(usize, String)>,
 }
 
 impl Ui {
@@ -17,18 +18,23 @@ impl Ui {
             .filter(|row| gaps.hides(*row).is_none())
             .map(|row| Arrow {
                 row,
-                folded: self.folded(row).then(|| {
-                    let last = self.source.fold(row).unwrap_or(row);
-                    let line = self.source.line(row);
-                    let tail = if line.starts_with('#') {
-                        ""
-                    } else {
-                        self.source.line(last)
-                    };
-                    (line.to_owned(), tail.to_owned())
-                }),
+                folded: self.folded_line(row),
             })
             .collect()
+    }
+
+    fn folded_line(&self, row: usize) -> Vec<(usize, String)> {
+        let mut parts = Vec::new();
+        let mut next = Some((row, self.source.line(row)));
+        while let Some((row, text)) = next {
+            parts.push((row, text.to_owned()));
+            let last = self.source.fold(row).filter(|_| self.folded(row));
+            next = last.map(|last| (last, self.source.fold_end(row)));
+        }
+        if parts.len() < 2 {
+            parts.clear();
+        }
+        parts
     }
 
     fn folded(&self, row: usize) -> bool {
@@ -38,10 +44,11 @@ impl Ui {
 
     /// Applies RStudio's Collapse, Expand, Collapse All and Expand All at the caret.
     pub(super) fn fold(&mut self, close: bool, all: bool) {
-        let caret = self.source.row(self.source.byte(assistance::head()));
+        let at = self.source.byte(assistance::head());
+        let caret = self.source.row(at);
         let rows = match (close, all) {
             (true, true) => self.source.outer_folds(),
-            (true, false) => self.source.fold_around(caret).into_iter().collect(),
+            (true, false) => self.source.fold_around(at).into_iter().collect(),
             (false, true) => {
                 self.folds.clear();
                 Vec::new()
@@ -116,10 +123,13 @@ impl Ui {
             let last = (source.line_offset(row) == Some(*at as u32))
                 .then(|| source.fold(row))
                 .flatten();
-            if let Some(last) = last
-                && hidden.last().is_none_or(|run| run.end <= row)
-            {
-                hidden.push(row + 1..last + 1);
+            if let Some(last) = last {
+                match hidden.last_mut() {
+                    // The closing line of one fold can start the next.
+                    Some(run) if run.end == row + 1 => run.end = last + 1,
+                    Some(run) if run.end > row => {}
+                    _ => hidden.push(row + 1..last + 1),
+                }
             }
             last.is_some()
         });
@@ -163,28 +173,29 @@ impl Ui {
 pub(super) fn arrows_html(arrows: &[Arrow]) -> String {
     let mut html = String::new();
     for Arrow { row, folded } in arrows {
-        let title = if folded.is_some() {
-            "Expand"
-        } else {
-            "Collapse"
-        };
+        let open = folded.is_empty();
+        let title = if open { "Collapse" } else { "Expand" };
         write!(
             html,
             "<span><button data-fold='{row}' aria-expanded='{}' title='{title}' \
              aria-label='{title} line {}'><svg><use href='#i-chevron'/></svg></button>",
-            folded.is_none(),
+            open,
             row + 1
         )
         .unwrap();
-        if let Some((line, tail)) = folded {
-            write!(
-                html,
-                "<code><i>{}</i><button data-fold='{row}' tabindex='-1' title='Expand' \
-                 aria-hidden='true'>⋯</button>{}</code>",
-                escape(line),
-                escape(tail)
-            )
-            .unwrap();
+        if let Some((_, line)) = folded.first() {
+            write!(html, "<code><i>{}</i>", escape(line)).unwrap();
+            for parts in folded.windows(2) {
+                write!(
+                    html,
+                    "<button data-fold='{}' tabindex='-1' title='Expand' \
+                     aria-hidden='true'>⋯</button>{}",
+                    parts[0].0,
+                    escape(&parts[1].1)
+                )
+                .unwrap();
+            }
+            html.push_str("</code>");
         }
         html.push_str("</span>");
     }

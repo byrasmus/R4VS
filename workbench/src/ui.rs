@@ -3400,7 +3400,9 @@ fn keyboard(event: KeyboardEvent) {
     if let Some(command) = command {
         if command.report() {
             let moves = matches!(command, Operation::Section { .. });
-            if (event.repeat() && !moves) || !UI.with_borrow(|ui| ui.source.literate()) {
+            // Scripts have an outline and folds too. Their Ctrl+PageDown scrolls, as in RStudio.
+            let anywhere = matches!(command, Operation::Outline | Operation::Fold { .. });
+            if event.repeat() && !moves || !anywhere && !UI.with_borrow(|ui| ui.source.literate()) {
                 return;
             }
         }

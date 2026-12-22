@@ -136,8 +136,37 @@ const SECTIONS: [&str; 7] = [
     "subparagraph",
 ];
 
+// RStudio's section comments end with four or more of these signs, like # Data ----.
+fn is_rule(sign: char) -> bool {
+    matches!(
+        sign,
+        '#' | '-' | '=' | '─' | '━' | '֊' | '־' | '᐀' | '᠆' | '‐'..='―'
+    ) || matches!(
+        sign,
+        '⸗' | '⸚' | '⸺' | '⸻' | '⹀' | '〜' | '〰' | '゠' | '︱' | '︲' | '﹘' | '﹣' | '－'
+    )
+}
+
+// The level and title of a section comment. Level 0 lies in no other section. RStudio gives it
+// to more than six # and to a rule without a title.
+fn section_comment(comment: &str) -> Option<(usize, &str)> {
+    let comment = comment.trim_end();
+    let body = comment.trim_end_matches(is_rule);
+    let marks = comment.bytes().take_while(|b| *b == b'#').count();
+    let rule = comment[body.len()..].chars().count();
+    // One # opens the comment, and #' starts documentation.
+    if rule < if body.is_empty() { 5 } else { 4 } || comment.starts_with("#'") {
+        return None;
+    }
+    let title = body.trim_start_matches(|c| is_rule(c) || c.is_whitespace());
+    if title.is_empty() {
+        return Some((0, "(Untitled)"));
+    }
+    Some((if marks > 6 { 0 } else { marks }, title.trim_end()))
+}
+
 impl Kind {
-    // The level and title of a line that starts a section.
+    // The level and title of a line that starts a section in a report.
     fn heading(self, line: &str) -> Option<(usize, &str)> {
         if self == Kind::Markdown {
             let title = line.trim_start_matches('#');
@@ -199,6 +228,71 @@ fn sweave_end(line: &str) -> bool {
     rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('%'))
 }
 
+/// A pair of braces. RStudio names those of functions and tests and folds them at the caret.
+#[derive(Debug, PartialEq)]
+struct Braces {
+    start: usize,
+    end: usize,
+    // How far before them the name begins.
+    name: Option<usize>,
+}
+
+// Where the name of a function begins, or else the function itself. Alone on its line that is
+// the line, like in RStudio.
+fn name_start(text: &str, before: Range<usize>, at: usize) -> usize {
+    // The token before the function, not a comment that looks like one. A scan never restarts
+    // after an assignment sign, so the name cannot lie before the restart.
+    let sign = is_assignment(&text[before.clone()]);
+    let name = sign.then(|| assigned(&text[..before.end])).flatten();
+    let start = name.map_or(at, |name| name.as_ptr() as usize - text.as_ptr() as usize);
+    let line = text[..start].rfind('\n').map_or(0, |i| i + 1);
+    if text[line..start].trim().is_empty() {
+        line
+    } else {
+        start
+    }
+}
+
+fn is_assignment(token: &str) -> bool {
+    matches!(token, "<-" | "<<-" | "=")
+}
+
+// The name before the last assignment or argument sign, with its quotes.
+fn assigned(before: &str) -> Option<&str> {
+    let before = before.trim_end();
+    let signs = ["<<-", "<-", "="];
+    let name = signs.iter().find_map(|sign| before.strip_suffix(sign))?;
+    // It stands on the line of the sign. The function can follow on the next.
+    let name = name.trim_end_matches([' ', '\t']);
+    let quote = name.chars().last().filter(|c| "\"'`".contains(*c));
+    let start = match quote {
+        Some(quote) => name[..name.len() - 1].rfind(quote)?,
+        None => {
+            let ends = |c: char| !(c.is_alphanumeric() || "._$@".contains(c));
+            let sign = name.char_indices().rfind(|(_, c)| ends(*c));
+            sign.map_or(0, |(i, c)| i + c.len_utf8())
+        }
+    };
+    Some(&name[start..]).filter(|name| !name.is_empty())
+}
+
+/// A section, function or test in a script. The index is that of its heading or braces.
+struct Scope {
+    start: usize,
+    end: usize,
+    section: bool,
+    index: usize,
+}
+
+/// A line in the outline.
+#[derive(Debug, PartialEq)]
+pub struct Entry {
+    pub row: usize,
+    pub level: usize,
+    pub title: String,
+    pub section: bool,
+}
+
 #[derive(Default)]
 pub struct Source {
     pub text: String,
@@ -206,8 +300,12 @@ pub struct Source {
     chunks: Vec<Range<usize>>,
     // Whole chunks in every language, fences included.
     blocks: Vec<Range<usize>>,
-    // The line start of each Markdown heading and the end of the front matter.
+    // The line start of each heading, or in a script the start of each section comment and how
+    // many braces are open there and how far back the innermost is. Then the end of the front matter.
     headings: Vec<usize>,
+    nesting: Vec<(usize, usize)>,
+    // The braces in a script, in the order they open.
+    braces: Vec<Braces>,
     front: usize,
     lines: Vec<Line>,
     // Where the last edit's lines began before it, and the row of the first, if it kept their number.
@@ -667,8 +765,150 @@ impl Source {
         )
     }
 
-    /// The chunk or else the section that holds this byte, as its row and title.
+    // The innermost section, function or test in a script around a byte. The filter gets the
+    // start of the heading or brace.
+    fn scope_around(&self, byte: usize, keep: impl Fn(usize) -> bool) -> Option<Scope> {
+        let section = (0..self.headings.len()).rev().find_map(|index| {
+            let start = self.headings[index];
+            if self.lines[self.row(start)].byte > byte {
+                return None;
+            }
+            let end = self.section_end(index);
+            let inside = byte < end || byte == end && !self.text[end..].starts_with('#');
+            (inside && keep(start)).then_some(Scope {
+                start,
+                end,
+                section: true,
+                index,
+            })
+        });
+        let function = self
+            .braces
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, pair)| {
+                let (start, end) = (pair.start - pair.name?, pair.end);
+                let inside = start <= byte && byte <= end;
+                (inside && keep(pair.start)).then_some(Scope {
+                    start,
+                    end,
+                    section: false,
+                    index,
+                })
+            });
+        let inner = |scope: &Option<Scope>| scope.as_ref().map(|scope| scope.start);
+        if inner(&section) > inner(&function) {
+            section
+        } else {
+            function
+        }
+    }
+
+    // The title of a scope, with its arguments for the list of the status line. The outline
+    // leaves out functions without a name.
+    fn scope_title(&self, scope: &Scope, full: bool) -> Option<String> {
+        if scope.section {
+            let (_, title) = section_comment(self.comment(scope.start))?;
+            return Some(title.to_owned());
+        }
+        let head = &self.text[scope.start..self.braces[scope.index].start];
+        let code = |kind| !matches!(kind, Lexeme::Space | Lexeme::Newline | Lexeme::Comment);
+        let mut tokens = lex(head).filter(|(_, kind)| code(*kind));
+        // The end of the code before the function, without comments.
+        let mut before = 0;
+        let (range, _) = tokens.find(|(r, kind)| {
+            let found = matches!(kind, Lexeme::Name | Lexeme::Operator)
+                && ["function", "\\", "test_that"].contains(&&head[r.clone()]);
+            if !found {
+                before = r.end;
+            }
+            found
+        })?;
+        if &head[range.clone()] == "test_that" {
+            let (text, _) = tokens.find(|(_, kind)| *kind == Lexeme::Text)?;
+            let text = &head[text];
+            return Some(match full {
+                true => format!("test_that({text})"),
+                false => text.trim_matches(['"', '\'']).to_owned(),
+            });
+        }
+        let name = assigned(&head[..before]);
+        if !full {
+            return name.map(str::to_owned);
+        }
+        let args = parameters(&head[range.end..]).unwrap_or_default();
+        let args: Vec<_> = args.iter().map(|arg| formal(arg)).collect();
+        let args = args.join(", ");
+        Some(format!("{}({args})", name.unwrap_or("<function>")))
+    }
+
+    // The sections, functions and tests of a script, each one level below the one around it.
+    fn scopes(&self, full: bool) -> Vec<Entry> {
+        if self.literate() {
+            return Vec::new();
+        }
+        let sections = self
+            .headings
+            .iter()
+            .enumerate()
+            .map(|(index, start)| Scope {
+                start: *start,
+                end: self.section_end(index),
+                section: true,
+                index,
+            });
+        let functions = self.braces.iter().enumerate().filter_map(|(index, pair)| {
+            Some(Scope {
+                start: pair.start - pair.name?,
+                end: pair.end,
+                section: false,
+                index,
+            })
+        });
+        let mut scopes: Vec<_> = sections.chain(functions).collect();
+        scopes.sort_unstable_by_key(|scope| scope.start);
+        let mut around: Vec<usize> = Vec::new();
+        let entry = |scope: Scope| {
+            while around.pop_if(|end| *end <= scope.start).is_some() {}
+            let title = self.scope_title(&scope, full)?;
+            around.push(scope.end);
+            Some(Entry {
+                row: self.row(scope.start),
+                level: around.len().min(7),
+                title,
+                section: scope.section,
+            })
+        };
+        scopes.into_iter().filter_map(entry).collect()
+    }
+
+    /// The lines of the outline.
+    pub fn contents(&self) -> Vec<Entry> {
+        let heading = |(row, level, title): (usize, usize, &str)| Entry {
+            row,
+            level,
+            title: title.to_owned(),
+            section: true,
+        };
+        let mut contents = self.scopes(false);
+        contents.extend(self.outline().map(heading));
+        contents
+    }
+
+    /// Whether the document has a section, chunk, function or test to go to.
+    pub fn has_sections(&self) -> bool {
+        !self.headings.is_empty()
+            || !self.blocks.is_empty()
+            || self.braces.iter().any(|pair| pair.name.is_some())
+    }
+
+    /// The chunk, section or function that holds this byte, as its row and title.
     pub fn section_at(&self, byte: usize) -> Option<(usize, String)> {
+        if !self.literate() {
+            let scope = self.scope_around(byte, |_| true)?;
+            return Some((self.row(scope.start), self.scope_title(&scope, true)?));
+        }
         let index = self.blocks.partition_point(|r| r.end <= byte);
         if self.blocks.get(index).is_some_and(|r| r.start <= byte) {
             return Some(self.chunk_title(index));
@@ -679,8 +919,10 @@ impl Source {
         Some((self.row(at), title.to_owned()))
     }
 
-    /// Every section and chunk in order. A chunk lies one level below its section.
+    /// Every section, chunk and function in order. A chunk lies one level below its section.
     pub fn sections(&self) -> impl Iterator<Item = (usize, usize, String)> {
+        let scopes = self.scopes(true).into_iter();
+        let scopes = scopes.map(|entry| (entry.row, entry.level, entry.title));
         let mut sections = self.outline().peekable();
         let mut chunks = (0..self.blocks.len())
             .map(|i| self.chunk_title(i))
@@ -695,6 +937,7 @@ impl Source {
             }
             chunks.next().map(|(row, title)| (row, depth, title))
         })
+        .chain(scopes)
     }
 
     // The row, level and title of each heading.
@@ -719,6 +962,9 @@ impl Source {
     // The last row RStudio hides when the front matter, chunk or section starting here is folded.
     pub fn fold(&self, row: usize) -> Option<usize> {
         let at = self.lines.get(row)?.byte;
+        if !self.literate() {
+            return self.fold_code(row).filter(|last| *last > row);
+        }
         let last = if at == 0 && self.front > 0 {
             self.row(self.front - 1)
         } else if let Some(block) = self.block(at).filter(|block| block.start == at) {
@@ -738,8 +984,77 @@ impl Source {
         (last > row).then_some(last)
     }
 
-    // The innermost part around a row that can be folded, as its first row.
-    pub fn fold_around(&self, row: usize) -> Option<usize> {
+    // RStudio folds a section comment to the next one on its level or above, but never out of the
+    // braces around it. Another line folds from the outermost brace it leaves open.
+    fn fold_code(&self, row: usize) -> Option<usize> {
+        let line = self.row_bytes(row..row + 1)?;
+        let Some(i) = self.section_on(&line) else {
+            let from = self.braces.partition_point(|pair| pair.start < line.start);
+            let on_line = self.braces[from..]
+                .iter()
+                .take_while(|p| p.start < line.end);
+            let pair = on_line.into_iter().find(|pair| pair.end >= line.end)?;
+            return Some(self.row(pair.end));
+        };
+        let end = self.section_end(i);
+        Some(if end == self.text.len() {
+            self.lines.len() - 1
+        } else {
+            self.row(end) - 1
+        })
+    }
+
+    // Where the section ends: the line of the next, the brace around it or the end of the text.
+    fn section_end(&self, i: usize) -> usize {
+        let (at, (nesting, distance)) = (self.headings[i], self.nesting[i]);
+        // A brace that is never closed holds the rest of the text.
+        let around = self
+            .braces
+            .binary_search_by_key(&(at - distance), |pair| pair.start);
+        let end = around.map_or(self.text.len(), |pair| self.braces[pair].end);
+        let level = |at: usize| section_comment(self.comment(at)).map_or(0, |(level, _)| level);
+        let own = level(at);
+        let next = (i + 1..self.headings.len())
+            .take_while(|next| self.headings[*next] < end)
+            .find(|next| {
+                let other = level(self.headings[*next]);
+                self.nesting[*next].0 == nesting && (own == 0 || other == 0 || other <= own)
+            });
+        next.map_or(end, |next| self.lines[self.row(self.headings[next])].byte)
+    }
+
+    fn comment(&self, at: usize) -> &str {
+        self.text[at..].lines().next().unwrap_or_default()
+    }
+
+    fn section_on(&self, line: &Range<usize>) -> Option<usize> {
+        let i = self.headings.partition_point(|at| *at < line.start);
+        self.headings.get(i).filter(|at| **at < line.end).map(|_| i)
+    }
+
+    /// The line that ends a folded part and is drawn after its first. A section has none.
+    pub fn fold_end(&self, row: usize) -> &str {
+        let section = match self.row_bytes(row..row + 1) {
+            Some(line) if !self.literate() => self.section_on(&line).is_some(),
+            _ => self.line(row).starts_with('#'),
+        };
+        match self.fold(row) {
+            Some(last) if !section => self.line(last).trim_start(),
+            _ => "",
+        }
+    }
+
+    /// The first row of what RStudio folds at the caret, the innermost part of a report or the
+    /// innermost section, function or test in a script.
+    pub fn fold_around(&self, byte: usize) -> Option<usize> {
+        let row = self.row(byte);
+        if !self.literate() {
+            let scope = self.scope_around(byte, |start| self.fold(self.row(start)).is_some())?;
+            return Some(self.row(match scope.section {
+                true => scope.start,
+                false => self.braces[scope.index].start,
+            }));
+        }
         let at = self.lines.get(row)?.byte;
         let start = if at < self.front {
             0
@@ -764,17 +1079,22 @@ impl Source {
             ..self.blocks.partition_point(|b| b.start < to)];
         let headings = &self.headings[self.headings.partition_point(|h| *h < from)
             ..self.headings.partition_point(|h| *h < to)];
-        starts
+        let braces = &self.braces[self.braces.partition_point(|b| b.start < from)
+            ..self.braces.partition_point(|b| b.start < to)];
+        let mut rows: Vec<_> = starts
             .chain(blocks.iter().map(|b| b.start))
+            .chain(braces.iter().map(|b| b.start))
             .chain(headings.iter().copied())
             .map(|at| self.row(at))
-            .filter(|row| self.fold(*row).is_some())
+            .collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows.into_iter().filter(|row| self.fold(*row).is_some())
     }
 
     // Fold All closes the parts that lie in no other part.
     pub fn outer_folds(&self) -> Vec<usize> {
         let mut starts: Vec<_> = self.folds(0..self.lines.len()).collect();
-        starts.sort_unstable();
         let mut end = 0;
         starts.retain(|&row| {
             let outer = row >= end;
@@ -993,6 +1313,15 @@ impl Source {
         let mut errors = Vec::new();
         let mut functions = Vec::new();
         let mut stack = Vec::new();
+        // Where the brackets in the stack are, for a script, with the start of the name and
+        // whether it is a test.
+        let mut opened: Vec<(usize, Option<usize>, bool)> = Vec::new();
+        let mut braces: Vec<Braces> = Vec::new();
+        // The last token, and where the function or test begins whose braces can come now.
+        let mut last = 0..0;
+        let mut before_last = 0..0;
+        let mut named = None;
+        let (mut headings, mut nesting) = (Vec::new(), Vec::new());
         let mut syntax = Syntax::default();
         let mut offset = self.lines[first].offset;
         let mut resume = self.lines.len();
@@ -1024,19 +1353,55 @@ impl Source {
             if prose {
                 syntax = Syntax::default();
                 stack.clear();
+                opened.clear();
                 declaration = false;
             }
             if !matches!(kind, Lexeme::Space | Lexeme::Newline) {
                 declaration = false;
             }
             let mut problem = syntax.check(kind, token, stack.last().copied());
+            let mut closed = None;
             match kind {
-                Lexeme::Open(c) => stack.push(closer(c)),
+                Lexeme::Open(c) => {
+                    stack.push(closer(c));
+                    let before = &text[last.clone()];
+                    // A function names the braces after its arguments, a test those among them.
+                    let name = match before {
+                        _ if c == '{' => named.or_else(|| {
+                            let (_, name, test) = *opened.last()?;
+                            name.filter(|_| test)
+                        }),
+                        "function" | "\\" | "test_that" if c == '(' => {
+                            Some(name_start(text, before_last.clone(), last.start))
+                        }
+                        _ => None,
+                    };
+                    opened.push((at, name, before == "test_that"));
+                }
                 Lexeme::Close => {
                     let expected = stack.pop();
+                    let open = opened.pop();
                     if !expected.is_some_and(|c| token.starts_with(c)) {
                         problem = Some(Problem::Delimiter(expected));
+                    } else if let Some((open, name, test)) = open
+                        && !self.literate()
+                    {
+                        if token == "}" {
+                            braces.push(Braces {
+                                start: open,
+                                end: at,
+                                name: name.map(|name| open - name),
+                            });
+                        } else if !test {
+                            closed = name;
+                        }
                     }
+                }
+                Lexeme::Comment if !self.literate() && section_comment(token).is_some() => {
+                    headings.push(at);
+                    let open = |i: usize| (stack[i] == '}').then(|| at - opened[i].0);
+                    let distance = (0..stack.len()).rev().find_map(open).unwrap_or_default();
+                    nesting.push((stack.iter().filter(|c| **c == '}').count(), distance));
                 }
                 Lexeme::Name | Lexeme::Operator
                     if stack.is_empty() && matches!(token, "function" | "\\") =>
@@ -1048,6 +1413,10 @@ impl Source {
                 }
                 _ => {}
             }
+            if !matches!(kind, Lexeme::Space | Lexeme::Newline | Lexeme::Comment) {
+                before_last = std::mem::replace(&mut last, at..start + r.end);
+                named = closed;
+            }
             if let Some(problem) = problem {
                 errors.push(Issue {
                     byte: at,
@@ -1057,7 +1426,13 @@ impl Source {
                 });
             }
             if token.contains('\n') {
-                let restart = prose || kind == Lexeme::Newline && stack.is_empty() && !declaration;
+                // A function can come on a later line than its name and before its braces.
+                let assigns = is_assignment(&text[last.clone()]);
+                let whole = stack.is_empty() && !declaration && !assigns && named.is_none();
+                let restart = prose || kind == Lexeme::Newline && whole;
+                if restart {
+                    (before_last, last) = (0..0, 0..0);
+                }
                 for (i, c) in token.char_indices() {
                     offset += c.len_utf16();
                     if c == '\n' {
@@ -1089,10 +1464,20 @@ impl Source {
         let to = self.issues.partition_point(|e| e.byte < end);
         let funcs = self.functions.partition_point(|(at, _)| *at < start)
             ..self.functions.partition_point(|(at, _)| *at < end);
+        let pairs = self.braces.partition_point(|pair| pair.start < start)
+            ..self.braces.partition_point(|pair| pair.start < end);
+        let heads = self.headings.partition_point(|at| *at < start)
+            ..self.headings.partition_point(|at| *at < end);
         self.shift_suffix(end, resume, bytes, delta);
         self.lines.splice(first + 1..resume, lines);
         self.issues.splice(from..to, errors);
         self.functions.splice(funcs, functions);
+        if !self.literate() {
+            braces.sort_unstable_by_key(|pair| pair.start);
+            self.braces.splice(pairs, braces);
+            self.nesting.splice(heads.clone(), nesting);
+            self.headings.splice(heads, headings);
+        }
     }
 
     fn shift_suffix(&mut self, end: usize, resume: usize, bytes: isize, delta: isize) {
@@ -1110,6 +1495,18 @@ impl Source {
         }
         let first = self.functions.partition_point(|(at, _)| *at < end);
         for (at, _) in &mut self.functions[first..] {
+            *at = at.saturating_add_signed(bytes);
+        }
+        if self.literate() {
+            return;
+        }
+        let first = self.braces.partition_point(|pair| pair.start < end);
+        for pair in &mut self.braces[first..] {
+            pair.start = pair.start.saturating_add_signed(bytes);
+            pair.end = pair.end.saturating_add_signed(bytes);
+        }
+        let first = self.headings.partition_point(|at| *at < end);
+        for at in &mut self.headings[first..] {
             *at = at.saturating_add_signed(bytes);
         }
     }
@@ -1401,24 +1798,27 @@ fn definition(before: &str, after: &str) -> Option<Function> {
 fn parameters(after: &str) -> Option<Vec<String>> {
     let body = after.trim_start().strip_prefix('(')?;
     let mut args = Vec::new();
-    let mut start = 0;
+    // The argument, without the comments around it.
+    let mut arg = 0..0;
     let mut depth = 0;
     for (r, k) in lex(body) {
         match k {
             Lexeme::Open(_) => depth += 1,
             Lexeme::Close | Lexeme::Comma if depth == 0 => {
-                let arg = body[start..r.start].trim();
                 if !arg.is_empty() {
-                    args.push(arg.to_owned());
+                    args.push(body[arg].to_owned());
                 }
                 if k == Lexeme::Close {
                     return Some(args);
                 }
-                start = r.end;
+                arg = 0..0;
+                continue;
             }
             Lexeme::Close => depth -= 1,
+            Lexeme::Comment | Lexeme::Space | Lexeme::Newline => continue,
             _ => {}
         }
+        arg = if arg.is_empty() { r } else { arg.start..r.end };
     }
     None
 }
@@ -2641,6 +3041,184 @@ mod tests {
     }
 
     #[test]
+    fn a_script_folds_sections_and_braces_like_rstudio() {
+        let mut s = Source::default();
+        s.update(
+            "x <- 1\n# Data ----\nf <- function(a) {\n  # Inde ====\n  if (a) {\n    1\n  } else {\n    2\n  }\n  # To ----\n  3\n}\n\
+             ## Under ----\ny <- c({1}, '{')\n#' Dok ----\n#### ----\nz\n# Sidste ---- \ntryCatch({\n  1\n}, error = 2)\n\
+             g <- function() { list(a = {\n  1\n}) }\nx <- 2 # Efter kode ----\n####### Syv ----\n##### \n## Ny ####\na\n# Tre ---\n\
+             # Lang ──── \nb\n"
+                .into(),
+        );
+        let folds: Vec<_> = s
+            .folds(0..99)
+            .map(|row| (row, s.fold(row).unwrap()))
+            .collect();
+        assert_eq!(
+            folds,
+            [
+                (1, 14),
+                (2, 11),
+                (3, 8),
+                (4, 6),
+                (6, 8),
+                (9, 10),
+                (12, 14),
+                (15, 16),
+                (17, 23),
+                (18, 20),
+                (21, 23),
+                (27, 29),
+                (30, 32)
+            ]
+        );
+        assert_eq!(s.outer_folds(), [1, 15, 17, 27, 30]);
+        let around = |s: &Source, row: usize, column: usize| {
+            s.fold_around(s.lines[row].byte + column.min(s.line(row).len()))
+        };
+        assert_eq!(
+            [0, 1, 5, 7, 8, 10, 11, 14, 20, 22].map(|row| around(&s, row, 0)),
+            [
+                None,
+                Some(1),
+                Some(3),
+                Some(3),
+                Some(3),
+                Some(9),
+                Some(9),
+                Some(12),
+                Some(17),
+                Some(21)
+            ]
+        );
+        assert_eq!(
+            [1, 4, 18].map(|row| s.fold_end(row)),
+            ["", "} else {", "}, error = 2)"]
+        );
+        let outline: Vec<_> = s.contents().into_iter().filter(|e| e.section).collect();
+        let outline: Vec<_> = outline.iter().map(|e| (e.row, e.title.as_str())).collect();
+        assert_eq!(
+            outline,
+            [
+                (1, "Data"),
+                (3, "Inde"),
+                (9, "To"),
+                (12, "Under"),
+                (15, "(Untitled)"),
+                (17, "Sidste"),
+                (24, "Efter kode"),
+                (25, "Syv"),
+                (26, "(Untitled)"),
+                (27, "Ny"),
+                (30, "Lang")
+            ]
+        );
+
+        // Functions and tests are folded at the caret, but not other braces.
+        s.update(
+            "lapply(1:3, function(i) {\n  i\n})\nh = function(a,\n              b) {\n  if (a) {\n    b\n  }\n}\n\
+             k <- \\(x) {\n  x\n}\nfor (i in 1:3) {\n  p <- function() {\n    # Efter kode ----\n    i\n  }\n  i\n}\n\
+             obj$met <- function(x)\n{\n  x\n}\nR6(public = list(run = function() {\n  1\n}, stop = function() 2))\n\
+             local({\n  test_that(\"a b\", {\n    1\n  })\n})\nm <- function(x) x + {\n  1\n}\n\
+             setMethod(\"a\", \"b\", function(x) {\n  x\n})\n"
+                .into(),
+        );
+        let rows: Vec<_> = (0..36)
+            .map(|row| around(&s, row, 2).unwrap_or(99))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                99, 0, 99, 4, 4, 4, 4, 4, 99, 9, 9, 99, 99, 13, 14, 14, 14, 99, 99, 20, 20, 20, 99,
+                99, 23, 99, 99, 27, 27, 27, 99, 99, 99, 99, 99, 34
+            ]
+        );
+
+        // The outline names functions with braces, and the status line shows their arguments.
+        s.update(
+            "# Data ----\nx <- 1\nif (x) {\n  2\n}\n## Under ----\nf <- function(a, b = 2) {\n  # Inde ----\n  a\n}\n\
+             # Efter kode ----\nobj$met <- function(x, ...) {\n  indre <- function(y) {\n    y\n  }\n}\n\
+             lapply(1:3, function(i) {\n  i\n})\ntest_that(\"a b\", {\n  1\n})\nk <- \\(z) z\nkort <- function(q) q\n\
+             R6(public = list(run = function() {\n  1\n}))\n"
+                .into(),
+        );
+        let outline: Vec<_> = s
+            .contents()
+            .into_iter()
+            .map(|e| (e.row, e.level, e.title))
+            .collect();
+        let outline: Vec<_> = outline
+            .iter()
+            .map(|(r, l, t)| (*r, *l, t.as_str()))
+            .collect();
+        assert_eq!(
+            outline,
+            [
+                (0, 1, "Data"),
+                (5, 2, "Under"),
+                (6, 3, "f"),
+                (7, 4, "Inde"),
+                (10, 1, "Efter kode"),
+                (11, 2, "obj$met"),
+                (12, 3, "indre"),
+                (19, 2, "a b"),
+                (24, 2, "run")
+            ]
+        );
+        assert!(s.has_sections());
+        let titles: Vec<_> = s.sections().map(|(_, _, title)| title).collect();
+        assert_eq!(
+            titles,
+            [
+                "Data",
+                "Under",
+                "f(a, b)",
+                "Inde",
+                "Efter kode",
+                "obj$met(x, ...)",
+                "indre(y)",
+                "<function>(i)",
+                "test_that(\"a b\")",
+                "run()"
+            ]
+        );
+        let mut names = Source::default();
+        names.update(
+            "f <- function(a, # first = one\n              b = 2, # second\n              c) {\n  a\n}\n\
+             g <-\n  function(x) {\n    x\n  }\ntest_that (\"a\", {\n  1\n})\n\"h\" <- function(x) {\n  x\n}\n\
+             `i j` <- function(x) {\n  x\n}\n"
+                .into(),
+        );
+        let list: Vec<_> = names
+            .sections()
+            .map(|(row, _, title)| (row, title))
+            .collect();
+        let list: Vec<_> = list
+            .iter()
+            .map(|(row, title)| (*row, title.as_str()))
+            .collect();
+        assert_eq!(
+            list,
+            [
+                (0, "f(a, b, c)"),
+                (5, "g(x)"),
+                (9, "test_that(\"a\")"),
+                (12, "\"h\"(x)"),
+                (15, "`i j`(x)")
+            ]
+        );
+        names
+            .update("# f <-\nfunction(x) {\n  x\n}\ng <- # note\n  function(x) {\n  x\n}\n".into());
+        let list: Vec<_> = names.sections().map(|(_, _, title)| title).collect();
+        assert_eq!(list, ["<function>(x)", "g(x)"]);
+        let at = |row: usize| s.section_at(s.lines[row].byte + 2).unwrap().1;
+        assert_eq!(
+            [3, 6, 8, 13, 22, 25].map(at),
+            ["Data", "f(a, b)", "Inde", "indre(y)", "Efter kode", "run()"]
+        );
+    }
+
+    #[test]
     fn folds_cover_the_rows_rstudio_hides() {
         let mut s = Source {
             kind: Kind::Markdown,
@@ -2662,7 +3240,7 @@ mod tests {
         );
         assert_eq!((s.rows(), s.outer_folds()), (27, vec![0, 4, 23]));
         assert_eq!(
-            [1, 3, 6, 9, 13, 14, 17].map(|row| s.fold_around(row)),
+            [1, 3, 6, 9, 13, 14, 17].map(|row| s.fold_around(s.lines[row].byte)),
             [Some(0), None, Some(4), Some(8), Some(8), Some(4), Some(15)]
         );
         assert_eq!(s.folds(9..19).collect::<Vec<_>>(), [15]);
@@ -2708,6 +3286,16 @@ mod tests {
             "g <- function(x) x\n",
             "g <- function\n(x=1) x\n",
             "g <- function\n(y=2) y\n",
+            "g <- function(x)\n# λ\n{\n  x\n}\n",
+            "g <- function(x)\n\n{\n  # Del ----\n  y\n}\n# Næste ----\n",
+            "test_that\n('a', {\n 1 })\n",
+            "# f <-\nfunction(x) {\n x\n}\n",
+            "\nfunction(x) {\n x\n}\n",
+            "g <- # f =\nfunction(x) {\n x\n}\n",
+            "g # <-\nfunction(x) {\n x\n}\n",
+            "g <-\n  function(x) {\n  x\n}\n",
+            "h <-\n  function(x) {\n  x\n}\n",
+            "test_that('a', {\n 1 })\n# Efter ----\n",
             "x\n\n",
             "🐳",
             "",
@@ -2719,6 +3307,9 @@ mod tests {
             assert_eq!(s.lines, fresh.lines);
             assert_eq!(s.issues, fresh.issues);
             assert_eq!(s.functions, fresh.functions);
+            assert_eq!((&s.braces, &s.headings), (&fresh.braces, &fresh.headings));
+            assert_eq!(s.nesting, fresh.nesting);
+            assert_eq!(s.contents(), fresh.contents());
             for issue in &s.issues {
                 assert_eq!(s.byte(issue.offset as u32), issue.byte);
                 assert_eq!(s.offset(issue.byte), issue.offset);

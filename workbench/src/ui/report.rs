@@ -241,12 +241,12 @@ impl Preview {
 
 pub(super) fn open(kind: Kind) {
     el("desk").class_list().add_1("literate").unwrap();
-    el("report-tools").set_hidden(false);
     // Each chunk carries its own Run button and Render handles the document.
     el("execute").set_hidden(true);
     area("script")
         .set_attribute("aria-label", "Report source")
         .unwrap();
+    el("section-tools").set_hidden(false);
     el("chunk-tools").set_hidden(kind == Kind::Latex);
     // Sweave and LaTeX have neither a preview nor chunks in other languages.
     el("report-controls").set_hidden(false);
@@ -424,7 +424,7 @@ impl Ui {
         let place = self.source.section_at(at);
         let title = place.map_or_else(|| "(Top Level)".to_owned(), |(_, title)| title);
         el("caret-title").set_inner_text(&title);
-        el("caret-section").set_hidden(self.source.sections().next().is_none());
+        el("caret-section").set_hidden(!self.source.has_sections());
     }
 
     pub(super) fn draw_outline(&mut self) {
@@ -438,11 +438,12 @@ impl Ui {
             return;
         }
         let mut html = String::new();
-        for (row, level, title) in self.source.outline() {
-            let title = escape(title);
+        for entry in self.source.contents() {
+            let (row, level, title) = (entry.row, entry.level, escape(&entry.title));
+            let kind = if entry.section { "" } else { " function" };
             write!(
                 html,
-                "<button class='level-{level}' data-row='{row}' title='{title}'>{title}</button>"
+                "<button class='level-{level}{kind}' data-row='{row}' title='{title}'>{title}</button>"
             )
             .unwrap();
         }

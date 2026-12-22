@@ -26,14 +26,51 @@ local({
     known[[found]]
   }
 
+  # Stops with what BibTeX or biber wrote, without the counts BibTeX ends with.
+  references <- function(log) {
+    lines <- if (file.exists(log)) readLines(log, warn = FALSE)
+    counts <- grep("^You.ve used", lines, useBytes = TRUE)
+    if (length(counts)) lines <- lines[seq_len(counts[[1]] - 1)]
+    stop("The bibliography failed.\n", paste(lines, collapse = "\n"), call. = FALSE)
+  }
+
+  # MiKTeX's texify hides an error in the document from R, so R runs the engine itself there.
+  compile <- function(tex, log) {
+    driver <- if (.Platform$OS.type == "windows") "emulation" else getOption("texi2dvi")
+    tryCatch(tools::texi2pdf(tex, texi2dvi = driver), error = function(e) {
+      text <- conditionMessage(e)
+      # TeX can stop without naming an error, for example at a package that is not installed.
+      # It breaks long log lines by bytes, also inside a letter.
+      if (!grepl("LaTeX errors", text, fixed = TRUE) && file.exists(log)) {
+        lines <- readLines(log, warn = FALSE)
+        text <- c(text, "The TeX log ends with:", utils::tail(lines[grepl("[^ \t]", lines, useBytes = TRUE)], 5))
+      }
+      stop(paste(text, collapse = "\n"), call. = FALSE)
+    })
+  }
+
   pdf <- function(weaves) {
     # Look for TeX first. A document without it must not run any code.
     engine <- choice("tex\\s+(?:ts-)?program", c("pdflatex", "xelatex", "lualatex"))
     weaver <- if (weaves) choice("rnw\\s+weave", c("Sweave", "knitr"))
     if (!nzchar(Sys.which(engine))) {
-      # TinyTeX and MacTeX are often missing from the PATH of a desktop application.
+      # A desktop application often lacks TinyTeX and MacTeX on its PATH, and on Windows
+      # whatever was installed after it started.
+      registry <- function(key, hive) {
+        path <- tryCatch(utils::readRegistry(key, hive)$Path, error = function(e) NULL)
+        for (name in unique(unlist(regmatches(path, gregexpr("%[^%;]+%", path))))) {
+          path <- gsub(name, Sys.getenv(gsub("%", "", name)), path, fixed = TRUE)
+        }
+        path
+      }
+      installed <- if (.Platform$OS.type == "windows") {
+        c(
+          registry("Environment", "HCU"),
+          registry("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", "HLM")
+        )
+      }
       root <- if (requireNamespace("tinytex", quietly = TRUE)) tinytex::tinytex_root(error = FALSE) else ""
-      bins <- c(if (nzchar(root)) Sys.glob(file.path(root, "bin", "*")), "/Library/TeX/texbin")
+      bins <- c(if (nzchar(root)) Sys.glob(file.path(root, "bin", "*")), "/Library/TeX/texbin", installed)
       Sys.setenv(PATH = paste(c(Sys.getenv("PATH"), bins), collapse = .Platform$path.sep))
     }
     if (!nzchar(Sys.which(engine))) stop("No TeX installation has ", engine, ".", call. = FALSE)
@@ -57,16 +94,32 @@ local({
       "aux", "bbl", "bcf", "blg", "idx", "ilg", "ind", "lof", "lot", "nav", "out", "run.xml", "snm", "toc", "vrb", "log"
     ))
     aux <- aux[!file.exists(aux)]
-    out <- paste0(base, ".pdf")
-    before <- file.mtime(out)
+    # Files from an earlier run or another editor say nothing about this one.
+    results <- paste0(base, c(".pdf", ".bcf", ".blg"))
+    before <- file.mtime(results)
+    written <- function(i) {
+      now <- file.mtime(results[[i]])
+      !is.na(now) && !identical(now, before[[i]])
+    }
     # A failed run leaves its log to read.
     tidy <- function(files) file.remove(files[file.exists(files)])
     on.exit(tidy(setdiff(aux, paste0(base, ".log"))))
-    tools::texi2pdf(tex)
-    after <- file.mtime(out)
-    if (is.na(after) || identical(before, after)) stop(engine, " wrote no PDF.", call. = FALSE)
+    log <- paste0(base, ".log")
+    compile(tex, log)
+    # R's emulation neither runs biber nor stops for BibTeX, and the PDF would only lack its references.
+    if (written(2)) {
+      if (!nzchar(Sys.which("biber"))) stop("The bibliography needs biber. Install it in TeX.", call. = FALSE)
+      if (system2("biber", shQuote(base), stdout = FALSE, stderr = FALSE)) references(results[[3]])
+      # An unknown citation makes the emulation run BibTeX again, over what biber wrote.
+      Sys.setenv(BIBTEX = "biber")
+      compile(tex, log)
+    }
+    if (written(3) && any(grepl("^\\(There (was|were) [0-9]+ error message", readLines(results[[3]], warn = FALSE), useBytes = TRUE))) {
+      references(results[[3]])
+    }
+    if (!written(1)) stop(engine, " wrote no PDF.", call. = FALSE)
     tidy(aux)
-    out
+    results[[1]]
   }
 
   sink(stderr())

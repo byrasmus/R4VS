@@ -171,11 +171,17 @@ if (text.includes('fejl')) {
   fs.writeFileSync(base + '.pdf', 'half');
   fail('! Undefined control sequence.\\nl.3 \\\\fejl\\n                \\n');
 }
+if (text.includes('tavs')) {
+  fs.writeFileSync(base + '.log', Buffer.from('Package: slut \\xe6\\n\\n', 'latin1'));
+  process.exit(1);
+}
+if (text.includes('nobib')) fs.writeFileSync(base + '.blg', 'I found no database files\\n(There was 1 error message)\\n');
+if (text.includes('biblatex')) fs.writeFileSync(base + '.bcf', String(Date.now()));
 if (text.includes('vent')) {
   fs.writeFileSync('running-' + process.pid, '');
   setInterval(() => {}, 1000);
 } else {
-  fs.writeFileSync(base + '.log', '');
+  fs.writeFileSync(base + '.log', text.includes('biblatex') ? 'LaTeX Warning: Citation x undefined\\n' : '');
   fs.writeFileSync(base + '.pdf', process.env.STAND_IN + text);
 }
 `;
@@ -199,8 +205,11 @@ test('Sweave and LaTeX become a PDF, and a failure or Stop claims none', {timeou
         {mode: 0o755}
       );
   const key = Object.keys(process.env).find(name => name.toUpperCase() === 'PATH')!;
-  // R4VS then compiles with R's own driver, not a texi2dvi from this machine.
-  const env = {...process.env, [key]: bin + path.delimiter + process.env[key], R_TEXI2DVICMD: 'emulation'};
+  // MiKTeX's own driver hides errors from R, so it must not be used. Elsewhere R's setting decides.
+  const hides = path.join(bin, 'texify.bat');
+  if (process.platform === 'win32') fs.writeFileSync(hides, '@echo half> "%~n3.pdf"\r\n');
+  const env: NodeJS.ProcessEnv = {...process.env, [key]: bin + path.delimiter + process.env[key]};
+  if (process.platform !== 'win32') env.R_TEXI2DVICMD = 'emulation';
   const {cwd, send, render, watch} = worker(t, env);
   const compile = (name: string, text: string, expected = 'pdf') => {
     fs.writeFileSync(path.join(cwd, name), text);
@@ -223,6 +232,27 @@ test('Sweave and LaTeX become a PDF, and a failure or Stop claims none', {timeou
   );
   // A failed run leaves a PDF behind, so only the answer tells that it failed.
   assert.match(await compile('artikel æ.tex', tex.replace('Æ', '\\fejl'), 'error'), /^Line 3 · [^]*Undefined control/);
+
+  // TeX can stop without an error line, and its log is not always UTF-8.
+  assert.match(await compile('t.tex', tex.replace('Æ', 'tavs'), 'error'), /TeX log ends with:\s+Package: slut/);
+  // Without its references a PDF is not what was asked for.
+  assert.match(await compile('n.tex', tex.replace('Æ', 'nobib'), 'error'), /bibliography failed[^]*no database/);
+  if (spawnSync('biber', ['--version']).error) {
+    const cites = tex.replace('Æ', 'biblatex');
+    assert.match(await compile('l.tex', cites, 'error'), /needs biber/);
+    // An unknown citation must not let BibTeX replace what biber wrote.
+    for (const [name, log] of Object.entries({biber: 'fine', bibtex: '(There was 1 error message)'}))
+      if (process.platform === 'win32') fs.writeFileSync(path.join(bin, name + '.bat'), `@echo ${log}> "%~n1.blg"\r\n`);
+      else
+        fs.writeFileSync(path.join(bin, name), `#!/bin/sh\necho '${log}' > "$(basename "$1" .aux).blg"\n`, {
+          mode: 0o755
+        });
+    await compile('l.tex', cites);
+  }
+  // What another run left says nothing about this one.
+  fs.writeFileSync(path.join(cwd, 'o.bcf'), '');
+  fs.writeFileSync(path.join(cwd, 'o.blg'), '(There was 1 error message)\n');
+  await compile('o.tex', tex);
 
   const chunk = '<<a, echo=FALSE>>=\nfile.create("ran")\ncat("støj", 6 * 7)\n@\n';
   const sweave = tex.replace('Æ\n', chunk);

@@ -41,7 +41,7 @@ export async function run() {
       if (accepted && reply.kind) prompt.resolve(reply.kind);
       return accepted;
     };
-    const execution = ui.run(
+    let execution = ui.run(
       {
         owner: ui.nextOwner,
         console: `pid <- Sys.getpid()
@@ -102,6 +102,50 @@ export async function run() {
       assert.equal(advanced.session, session);
       assert.notEqual(advanced.stop, restored.stop);
       assert.match(ui.debugStop.output, /verified \d+/);
+      await ui.respond(ui.active, 'c');
+      assert.equal((await Promise.race([execution, timeout])).error, null);
+
+      // Edit the disposable Source while R is paused inside the original function.
+      const code = `trial <- function() {
+  browser()
+  value <- 41L
+  value <- value + 1L
+  cat("original", value)
+  browser()
+}
+trial()`;
+      const replace = async (text: string) => {
+        const edit = new vscode.WorkspaceEdit();
+        edit.replace(file, new vscode.Range(doc.positionAt(0), doc.positionAt(doc.getText().length)), text);
+        assert.ok(await vscode.workspace.applyEdit(edit));
+        assert.equal(doc.getText().replaceAll('\r\n', '\n'), text);
+      };
+      await replace(code);
+      const version = doc.version;
+      execution = ui.run({owner: ui.nextOwner, console: code, sourceLine: 1}, doc, session, panel);
+      await expectPrompt('debug');
+      const before = await status();
+      assert.equal(before.stop, ui.debugStop.stop);
+      assert.equal(ui.debugStop.sourceVersion, version);
+      assert.equal(ui.debugStop.sourceChanged, false);
+      await replace(code.replace('41L', '99L'));
+      await assert.rejects(step(before.stop), /original paused Console/);
+      const edited = await status();
+      assert.notEqual(edited.stop, before.stop);
+      assert.equal(ui.debugStop.stop, edited.stop);
+      assert.equal(ui.debugStop.sourceChanged, true);
+      assert.equal(ui.debugStop.sourceVersion, version);
+      await ui.debugStop.send('n');
+      await expectPrompt('debug');
+      const stepped = await status();
+      assert.notEqual(stepped.stop, edited.stop);
+      assert.equal(stepped.frame, 1);
+      assert.match(ui.debugStop.output, /value <- 41L/);
+      assert.ok(ui.entries.some(({text}: {text: string}) => text === 'Copilot · R debugger · n'));
+      await ui.respond(ui.active, 'c');
+      await expectPrompt('debug');
+      assert.match(ui.debugStop.output, /original 42/);
+      assert.equal(ui.debugStop.sourceVersion, version);
       await ui.respond(ui.active, 'c');
       assert.equal((await Promise.race([execution, timeout])).error, null);
       const idle = await status();

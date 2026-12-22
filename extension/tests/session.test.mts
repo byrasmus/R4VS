@@ -632,7 +632,13 @@ test.suite('R sessions', {concurrency}, () => {
       return (await r.read()).result;
     };
     const size = (png: Buffer) => [png.readUInt32BE(16), png.readUInt32BE(20)];
-    let result = await run('setHook("before.plot.new", function() NULL); for (i in 1:3) plot(i, main = i)');
+    // Plot storage must not dispatch through S3 methods installed by the project.
+    let result = await run(`if ("hashtab" %in% getNamespaceExports("utils")) {
+      registerS3method("[[", "hashtab", function(...) stop("intercepted read"), envir = asNamespace("base"))
+      registerS3method("[[<-", "hashtab", function(...) stop("intercepted write"), envir = asNamespace("base"))
+    }
+    setHook("before.plot.new", function() NULL)
+    for (i in 1:3) plot(i, main = i)`);
     assert.deepEqual([result.pages, result.plot], [['p1', 'p2'], 'p3']);
     r.send({render: {plot: 'p1', width: 300, height: 200, scale: 1, pane: false}});
     assert.deepEqual(size(Buffer.from((await r.read()).image)), [300, 200], 'an earlier page draws later');
@@ -652,8 +658,11 @@ test.suite('R sessions', {concurrency}, () => {
       Array.from({length: 500}, (_, i) => 'p' + (i + 8))
     );
     assert.ifError((await run({forget: {plot: 'p250'}})).error);
+    // Collect after removal. Earlier and later recordings must remain rooted.
+    assert.ifError((await run('invisible(gc())')).error);
     const render = (plot: string) => run({render: {plot, width: 300, height: 200, scale: 1, pane: false}});
     assert.match((await render('p250')).error, /no longer available/);
+    assert.ifError((await render('p1')).error);
     assert.ifError((await render('p251')).error);
     assert.equal((await run('plot(1)')).plot, 'p508');
     r.send('cat(length(getHook("before.plot.new")), length(getHook("before.grid.newpage")))');

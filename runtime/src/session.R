@@ -14,19 +14,24 @@ function(input) {
   last_inventory <- last_attached <- NULL
   # Display lists of shown plots by session plot ID. They stay in R memory so Plots,
   # Zoom and Export replay them at any size without files.
-  recordings <- new.env(parent = emptyenv())
+  # Environment keys become permanent R symbols, even after a page is removed.
+  # Older R installations without mutable hash tables still need plot replay.
+  recordings <- if ("hashtab" %in% getNamespaceExports("utils")) utils::hashtab() else new.env(parent = emptyenv())
   plot_count <- 0L
   retain_plot <- function(drawing) {
     next_id <- plot_count + 1L
     name <- paste0("p", next_id)
-    recordings[[name]] <- drawing
+    # Bracket methods on a hashtab can be replaced by packages in the live session.
+    if (is.environment(recordings)) recordings[[name]] <- drawing else utils::sethash(recordings, name, drawing)
     plot_count <<- next_id
     name
   }
   # Device pixels, pixel ratio and theme of the last rendered pane. New plots draw like it.
   screen <- list(width = 672L, height = 504L, scale = 1, colors = NULL)
   recorded <- function(name) {
-    plot <- if (is.character(name) && length(name) == 1L) recordings[[name]]
+    plot <- if (is.character(name) && length(name) == 1L) {
+      if (is.environment(recordings)) recordings[[name]] else utils::gethash(recordings, name)
+    }
     if (is.null(plot)) stop("This plot is no longer available. Draw it again.")
     plot
   }
@@ -683,7 +688,9 @@ function(input) {
           export = exported <- export_plot(command$export),
           forget = {
             name <- command$forget$plot
-            if (!is.null(recordings[[name]])) rm(list = name, envir = recordings)
+            if (is.environment(recordings)) {
+              if (!is.null(recordings[[name]])) rm(list = name, envir = recordings)
+            } else utils::remhash(recordings, name)
           },
           table = {
             table <- window(command$table, line)

@@ -4,6 +4,8 @@ Snapshot 2026-12-14. Exact resolved trees are [Cargo.lock](../Cargo.lock) and [p
 
 ## Prototype inputs
 
+Plot history uses the [experimental mutable hash table in R utils](https://stat.ethz.ch/R-manual/R-devel/library/utils/html/hashtab.html) when exported by the installed R. Tested with R 4.4.2 on Windows. Older installations without it keep environment storage and retain symbols for removed plot IDs. Verify both paths across supported R versions before release.
+
 | Component | Role | Evidence and constraints |
 | --- | --- | --- |
 | Stable Rust 1.100.1, Cargo and MSVC | Local Windows build | No Rust needed at end-user runtime once binaries are packaged |

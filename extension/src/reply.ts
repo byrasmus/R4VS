@@ -38,6 +38,52 @@ export type Reply = {
   result: Result;
 };
 
+class TableFrame {
+  private decoder = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
+  private buffer?: Buffer;
+  private used = 0;
+  private bytes = 0;
+  private last = 0;
+  private text = '';
+
+  readonly header: string;
+
+  constructor(header: string) {
+    this.header = header;
+  }
+
+  append(part: Buffer, final: boolean) {
+    // Check braces on the wire to avoid flattening the decoded string.
+    if (part.length) {
+      if (!this.bytes && part[0] !== 0x7b) throw new Error('Invalid full table frame.');
+      this.last = part[part.length - 1]!;
+    }
+    this.bytes += part.length;
+    if (final && !this.buffer) {
+      this.text = this.decoder.decode(part);
+      return;
+    }
+    // Decoding each pipe chunk grew the V8 heap on repeated full reads.
+    // Reuse one 1 MiB conversion buffer while keeping the total unbounded.
+    const buffer = (this.buffer ??= Buffer.allocUnsafe(1024 * 1024));
+    while (part.length) {
+      const copied = part.copy(buffer, this.used);
+      this.used += copied;
+      part = part.subarray(copied);
+      if (this.used === buffer.length) {
+        this.text += this.decoder.decode(buffer, {stream: true});
+        this.used = 0;
+      }
+    }
+    if (final) this.text += this.decoder.decode(buffer.subarray(0, this.used));
+  }
+
+  complete(expected: unknown) {
+    if (this.last !== 0x7d || this.bytes !== expected) throw new Error('Invalid full table frame.');
+    return this.text;
+  }
+}
+
 // Split the runtime's stdout into replies. A line that announces imageBytes is
 // followed by exactly that many PNG bytes, which may contain any byte value.
 // An unfinished frame at end of stream is never emitted.
@@ -45,8 +91,9 @@ export async function* readReplies(input: AsyncIterable<Buffer>): AsyncGenerator
   let chunks: Buffer[] = [];
   let size = 0;
   let waiting: Reply | undefined;
-  const take = (length: number) => {
-    const whole = chunks.length === 1 && chunks[0]!.length === length ? chunks[0]! : Buffer.concat(chunks, length);
+  let table: TableFrame | undefined;
+  const take = () => {
+    const whole = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, size);
     chunks = [];
     size = 0;
     return whole;
@@ -61,20 +108,28 @@ export async function* readReplies(input: AsyncIterable<Buffer>): AsyncGenerator
         if (size < waiting.imageBytes!) break;
         const reply = waiting;
         waiting = undefined;
-        const png = take(reply.imageBytes!);
+        const png = take();
         // VS Code sends only a plain Uint8Array to a webview as bytes. A Buffer would arrive as JSON.
         reply.image = new Uint8Array(png.buffer, png.byteOffset, png.length);
         yield reply;
         continue;
       }
       const end = data.indexOf(10);
-      if (end < 0) {
-        chunks.push(data);
-        size += data.length;
-        break;
+      let part = end < 0 ? data : data.subarray(0, end);
+      if (!table) {
+        const separator = part.indexOf(0x1e);
+        const header = separator < 0 ? part : part.subarray(0, separator);
+        chunks.push(header);
+        size += header.length;
+        if (separator >= 0) {
+          table = new TableFrame(take().toString('utf8'));
+          part = part.subarray(separator + 1);
+        }
       }
-      chunks.push(data.subarray(0, end));
-      const reply = parseReply(take(size + end).toString('utf8'));
+      table?.append(part, end >= 0);
+      if (end < 0) break;
+      const reply = parseReply(table?.header ?? take().toString('utf8'), table);
+      table = undefined;
       data = data.subarray(end + 1);
       if (reply.imageBytes === undefined) yield reply;
       else waiting = reply;
@@ -84,9 +139,8 @@ export async function* readReplies(input: AsyncIterable<Buffer>): AsyncGenerator
 
 // Only Rust parses the complete table. Verify the promised UTF-8 bytes before
 // exposing any of it.
-export function parseReply(line: string): Reply {
-  const separator = line.indexOf('\x1e');
-  const reply = JSON.parse(separator < 0 ? line : line.slice(0, separator));
+export function parseReply(header: string, table?: TableFrame): Reply {
+  const reply = JSON.parse(header);
   if (reply.v !== protocolVersion || typeof reply.session !== 'string' || !/^[0-9a-f]{32}$/.test(reply.session))
     throw new Error('Invalid runtime protocol or session.');
   if ('tableText' in reply) throw new Error('Unexpected table text.');
@@ -164,18 +218,10 @@ export function parseReply(line: string): Reply {
   } else if (!Number.isSafeInteger(reply.id) || reply.id < 1) {
     throw new Error('Invalid R request identifier.');
   }
-  if (separator >= 0 || 'tableBytes' in reply) {
-    const text = line.slice(separator + 1);
-    if (
-      separator < 0 ||
-      !text.startsWith('{') ||
-      !text.endsWith('}') ||
-      reply.tableBytes !== Buffer.byteLength(text) ||
-      reply.result?.error !== null ||
-      reply.result.table !== undefined
-    )
+  if (table || 'tableBytes' in reply) {
+    if (!table || reply.result?.error !== null || reply.result.table !== undefined)
       throw new Error('Invalid full table frame.');
-    reply.tableText = text;
+    reply.tableText = table.complete(reply.tableBytes);
   }
   if ('imageBytes' in reply) {
     const render = reply.result?.render;

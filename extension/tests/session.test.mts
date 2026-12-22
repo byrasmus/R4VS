@@ -112,16 +112,39 @@ test.suite('R sessions', {concurrency}, () => {
       );
   });
 
-  test('a partial full read cannot become a smaller valid table at EOF', () => {
+  test('full reads count original bytes across Unicode splits and reject incomplete or malformed bodies', async () => {
     const identity = {v: 2, session: 'a'.repeat(32), id: 1};
-    const header = JSON.stringify({
-      ...identity,
-      origin: 'agent',
-      output: '',
-      result: {count: 0, error: null},
-      tableBytes: 3
-    });
-    assert.throws(() => parseReply(header + '\x1e{}'), /Invalid full table/);
+    const text = '{"x":"ø🌊"}';
+    const headerFor = (body: string) =>
+      JSON.stringify({
+        ...identity,
+        origin: 'agent',
+        output: '',
+        result: {count: 0, error: null},
+        tableBytes: Buffer.byteLength(body)
+      });
+    const header = headerFor(text);
+    const prefix = Buffer.from(header + '\x1e');
+    const wire = Buffer.from(header + '\x1e' + text + '\n');
+    for (const step of [1, 7, wire.length]) {
+      const chunks = [];
+      for (let i = 0; i < wire.length; i += step) chunks.push(wire.subarray(i, i + step));
+      const replies = readReplies(Readable.from([...chunks, wire, wire.subarray(0, -1)]));
+      assert.equal((await replies.next()).value.tableText, text);
+      assert.equal((await replies.next()).value.tableText, text);
+      assert.ok((await replies.next()).done);
+    }
+    for (const body of ['{}', text.slice(0, -1) + ' ', '[' + text.slice(1)]) {
+      await assert.rejects(readReplies(Readable.from([prefix, Buffer.from(body + '\n')])).next(), /Invalid full table/);
+    }
+    // The first conversion ends inside the four-byte character. The next input
+    // crosses another full buffer and must flush exactly the remaining bytes.
+    const large = '{"x":"' + 'a'.repeat(1024 * 1024 - 7) + '🌊' + 'ø'.repeat(600000) + '"}';
+    const stream = readReplies(Readable.from([Buffer.from(headerFor(large) + '\x1e'), Buffer.from(large + '\n')]));
+    assert.equal((await stream.next()).value.tableText, large);
+    const invalid = Buffer.from(wire);
+    invalid[prefix.length + 6] = 0xff;
+    await assert.rejects(readReplies(Readable.from([invalid])).next(), TypeError);
     assert.throws(() => parseReply(header), /Invalid full table/);
     assert.throws(() => parseReply(JSON.stringify({...identity, tableText: '{}'})), /Unexpected table/);
   });

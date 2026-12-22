@@ -3128,10 +3128,19 @@ fn clear_console() {
 // which implements insertText for text areas. Report a refusal instead of dropping the key.
 fn type_text(editor: &HtmlTextAreaElement, text: &str, action: &str) -> bool {
     let document: web_sys::HtmlDocument = editor.owner_document().unwrap().unchecked_into();
-    UI.with_borrow_mut(|ui| ui.hints.typing = true);
-    let typed = document
-        .exec_command_with_show_ui_and_value("insertText", false, text)
-        .unwrap_or(false);
+    UI.with_borrow_mut(|ui| ui.hints.typing = text.contains(['\n', '\r']));
+    // An empty insertText doesn't describe the deletion in its input event.
+    // Only delete a selection, never backspace at a collapsed caret.
+    let typed = if text.is_empty()
+        && matches!(
+            (editor.selection_start(), editor.selection_end()),
+            (Ok(Some(start)), Ok(Some(end))) if start < end
+        ) {
+        document.exec_command("delete")
+    } else {
+        document.exec_command_with_show_ui_and_value("insertText", false, text)
+    }
+    .unwrap_or(false);
     UI.with_borrow_mut(|ui| ui.hints.typing = false);
     if !typed {
         append("error", &format!("Could not {action} here."));
@@ -3140,33 +3149,45 @@ fn type_text(editor: &HtmlTextAreaElement, text: &str, action: &str) -> bool {
 }
 
 fn toggle_comment_lines() {
+    if UI.with_borrow(|ui| ui.source.rows() == 0) {
+        return;
+    }
     let editor = area("script");
-    let text = editor.value();
-    let start = editor.selection_start().ok().flatten().unwrap_or_default();
-    let end = editor.selection_end().ok().flatten().unwrap_or_default();
-    let (from, to) = (byte_at_utf16(&text, start), byte_at_utf16(&text, end));
+    let (start, end) = assistance::selection();
     let original = editor
         .selection_direction()
         .ok()
         .flatten()
         .unwrap_or_default();
-    let (block, replaced, selection) = toggle_comment(&text, from, to);
-    // Text before the block is unchanged, so count UTF-16 offsets from its start.
-    let base = text[..block.start].encode_utf16().count() as u32;
-    let length = text[block.clone()].encode_utf16().count() as u32;
-    editor.set_selection_range(base, base + length).unwrap();
+    let (range, replacement, selection, multiline) = UI.with_borrow(|ui| {
+        let source = &ui.source;
+        let (from, to) = (source.byte(start), source.byte(end));
+        let (block, mut text, selection) = toggle_comment(&source.text, from, to);
+        // Keep the unchanged ends in the native field, including indentation.
+        let (prefix, suffix) = super::source::unchanged(&source.text[block.clone()], &text);
+        let range = source.offset(block.start + prefix)..source.offset(block.end - suffix);
+        text.truncate(text.len() - suffix);
+        text.drain(..prefix);
+        (range, text, selection, source.text[from..to].contains('\n'))
+    });
+    if range.is_empty() && replacement.is_empty() {
+        return;
+    }
+    editor
+        .set_selection_range(range.start as u32, range.end as u32)
+        .unwrap();
     // RStudio selects the whole lines it replaced. A single line keeps its selection and
     // direction, and a refused edit restores the user's selection as it was.
-    let multiline = text[from..to].contains('\n');
-    let (start, end, direction) = if type_text(&editor, &replaced, "comment these lines") {
-        let text = editor.value();
-        let at = |byte: usize| base + text[block.start..byte].encode_utf16().count() as u32;
+    let (start, end, direction) = if type_text(&editor, &replacement, "comment these lines") {
         let direction = if multiline {
             "forward".into()
         } else {
             original
         };
-        (at(selection.start), at(selection.end), direction)
+        UI.with_borrow(|ui| {
+            let at = |byte| ui.source.offset(byte) as u32;
+            (at(selection.start), at(selection.end), direction)
+        })
     } else {
         (start, end, original)
     };

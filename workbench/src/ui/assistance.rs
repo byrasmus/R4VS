@@ -1356,8 +1356,8 @@ pub(super) fn mount() {
                 .unwrap();
             let cursor = selection();
             let script = area("script");
-            // Chromium reports each inserted line on its own after inserting all of them, so
-            // only a real key press describes the whole change.
+            // Chromium reports each inserted line separately after applying the entire
+            // command. Only single-line commands can use the native delta.
             let delta = if event.is_trusted()
                 && !ui.hints.typing
                 && !event.is_composing()

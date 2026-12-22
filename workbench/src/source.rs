@@ -464,14 +464,12 @@ impl Source {
             });
         }
         let old = &self.text;
-        let prefix = old.floor_char_boundary(common(old.as_bytes(), text.as_bytes(), false));
+        let (prefix, suffix) = unchanged(old, &text);
         if prefix == old.len() && prefix == text.len() {
             return None;
         }
-        let same = common(&old.as_bytes()[prefix..], &text.as_bytes()[prefix..], true);
-        let stop = old.ceil_char_boundary(old.len() - same);
         let old_len = old.len();
-        let suffix = old_len - stop;
+        let stop = old_len - suffix;
         let from = self.offset(prefix);
         let to = self.offset(stop);
         // Chunks often open alike, so cutting or pasting one can match a few lines too far down.
@@ -1303,6 +1301,13 @@ fn paint_markdown(line: &str, html: &mut String) {
         }
     }
     html.push_str(&super::escape(&line[plain..]));
+}
+
+/// The byte lengths on either side of one replacement, without splitting characters.
+pub(super) fn unchanged(old: &str, new: &str) -> (usize, usize) {
+    let prefix = old.floor_char_boundary(common(old.as_bytes(), new.as_bytes(), false));
+    let same = common(&old.as_bytes()[prefix..], &new.as_bytes()[prefix..], true);
+    (prefix, old.len() - old.ceil_char_boundary(old.len() - same))
 }
 
 // Compare unchanged text a machine block at a time, including on large pastes.

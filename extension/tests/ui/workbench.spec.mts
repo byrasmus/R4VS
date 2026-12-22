@@ -1208,6 +1208,16 @@ test('Source transfers native edits without rereading the textarea and resyncs u
   await script.press('ControlOrMeta+z');
   await expect(page.locator('.wave')).toHaveCount(0);
   await expect(script).toHaveValue('# ø🌊\nmean(x');
+  await page.evaluate(() => {
+    window.fullReads = 0;
+  });
+  await script.press('ControlOrMeta+Shift+C');
+  await expect.poll(() => page.evaluate(() => window.edit)).toMatchObject({from: 6, to: 6, text: '# '});
+  await script.press('ControlOrMeta+Shift+C');
+  await expect.poll(() => page.evaluate(() => window.edit)).toMatchObject({from: 6, to: 8, text: ''});
+  expect(await page.evaluate(() => window.fullReads)).toBe(0);
+  await script.press('ControlOrMeta+z');
+  await expect(script).toHaveValue('# ø🌊\n# mean(x');
 });
 
 test('Source drains a queued save only after the right host acknowledgement', async ({page}) => {

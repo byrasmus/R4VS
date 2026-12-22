@@ -52,6 +52,17 @@ The order follows RStudio: back and forward, save, Knit or Render with its choic
 
 Copilot: “vis resultaterne i min rapport” resolves through `preview.id` and `previewAction`, the same `act` the menu calls. The epoch rejects a changed report while approval waits. A choice made by either side moves the same check mark. A chunk is inserted through Source's native edit. Copilot cannot see the location history, a recorded gap.
 
+## Knit and Render to a file
+
+The Render menu writes HTML, PDF or Word beside the document and opens it, like RStudio's Knit.
+
+- **Operation.** `html`, `pdf` and `word` are `PreviewAction` values. The preview worker runs `rmarkdown::render` in a clean process of the selected R for `.Rmd`, and `quarto render` with that R for `.qmd`. Quarto comes from `QUARTO_PATH`, `PATH` or RStudio's bundle. R4VS bundles neither.
+- **Input.** Both tools read the saved file, so relative paths, caches and project settings work as in RStudio. A click saves first. The worker compares the file on disk with the approved text before and after the run and refuses a difference. A change made and undone between the two checks is not seen. Typing meanwhile does not disturb the run. Saving stops it. The live R session is untouched. R starts with `--vanilla` like Console, so a project's `.Rprofile` and renv library are not used.
+- **Consent.** A person's click on a format is the request, and the menu says that all code runs. There is no second dialog. Copilot needs native approval that names the document, the code run and the replaced file.
+- **Result.** The path comes from the tool, never guessed. Status drops the earlier file when a run starts. Stop ends the tool and its child processes and can leave its intermediate files. For a name with spaces that includes a copy which rmarkdown refuses to replace next time, and its message names that file. The file opens in the system's application, or in an editor when the workspace is remote. Failure shows the source line when knitr reports one. A missing Quarto, package or TeX is named with its remedy.
+
+Copilot: “knit min rapport til Word” resolves through `preview.id` and `previewAction: word`, the same `act`. The epoch rejects a changed report while approval waits. Fresh status carries `format` while running and `file` with name, format and version afterwards, which is what Copilot checks instead of a return code. Viewer shows the same file to the user.
+
 ## Folding in the report editor
 
 RStudio folds the front matter, chunks and sections. Its own fold ranges for a test report, read from RStudio Desktop on 2026-12-22, are the expected values in the Rust test.

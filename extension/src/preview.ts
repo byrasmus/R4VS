@@ -4,11 +4,33 @@ import * as path from 'node:path';
 
 let serial = 0;
 const editCancelled = 'Data run cancelled because the document changed. Save and run it again.';
-export type PreviewAction = 'inspect' | 'refresh' | 'data' | 'cancel' | 'pause' | 'resume' | 'draft' | 'reuse';
+// Each format runs all code in a clean process and writes a file beside the document.
+const formats = {html: 'HTML', pdf: 'PDF', word: 'Word'} as const;
+type Format = keyof typeof formats;
+const previewActions = [
+  'inspect',
+  'refresh',
+  'data',
+  'cancel',
+  'pause',
+  'resume',
+  'draft',
+  'reuse',
+  'html',
+  'pdf',
+  'word',
+  'open'
+] as const;
+export type PreviewAction = (typeof previewActions)[number];
+export const isPreviewAction = (action: unknown): action is PreviewAction =>
+  previewActions.includes(action as PreviewAction);
+export const formatOf = (action: unknown): Format | undefined =>
+  Object.hasOwn(formats, String(action)) ? (action as Format) : undefined;
 
 export class DocumentPreview {
   private worker?: ChildProcessWithoutNullStreams;
-  private running?: {id: number; version: number; data: boolean};
+  private running?: {id: number; version: number; data: boolean; format?: Format};
+  private output?: {version: number; format: Format; path: string};
   private readonly document = ++serial;
   private job?: number;
   private last?: {id: number; version: number; kind: string; html: string};
@@ -29,7 +51,11 @@ export class DocumentPreview {
     this.save = vscode.workspace.onDidSaveTextDocument(saved => {
       if (saved !== doc) return;
       this.dirty = false;
-      if (this.auto) this.render(false);
+      if (this.running?.format) {
+        if (this.running.version === doc.version) return;
+        this.stop();
+        this.fail('The document was saved while its file was written. Try again.');
+      } else if (this.auto) this.render();
       else this.publish();
     });
   }
@@ -44,6 +70,12 @@ export class DocumentPreview {
       reuse: this.reuse,
       job: this.job,
       running: !!this.running,
+      format: this.running?.format,
+      file: this.output && {
+        name: path.basename(this.output.path),
+        format: this.output.format,
+        version: this.output.version
+      },
       artifact: this.last?.id,
       artifactVersion: this.last?.version,
       kind: this.last?.kind,
@@ -71,10 +103,16 @@ export class DocumentPreview {
 
   open() {
     this.publish(true);
-    if (!this.last && !this.doc.isDirty && this.auto && !this.running) this.render(false);
+    if (!this.last && !this.doc.isDirty && this.auto && !this.running) this.render();
   }
 
   changed() {
+    // The tool reads the saved file, so typing does not disturb it.
+    if (this.running?.format) {
+      if (this.dirty === this.doc.isDirty) return this.invalidate();
+      this.dirty = this.doc.isDirty;
+      return this.publish();
+    }
     if (this.dirty && this.doc.isDirty && !this.running && (!this.error || this.error === editCancelled)) {
       this.invalidate();
       return;
@@ -156,6 +194,18 @@ export class DocumentPreview {
         const body = pending.slice(line + 1);
         const job = this.running;
         if (!job || job.id !== Number(id)) continue;
+        if (job.format && kind === job.format) {
+          this.running = undefined;
+          this.output = {version: job.version, format: job.format, path: body};
+          this.publish();
+          this.show(body).catch(error => vscode.window.showWarningMessage(String(error)));
+          if (this.auto && !this.doc.isDirty && this.last?.version !== this.doc.version) this.render();
+          continue;
+        }
+        if (job.format) {
+          this.fail(body || 'The file could not be written.');
+          continue;
+        }
         if (!this.current() || !vscode.workspace.isTrusted || this.doc.version !== job.version || this.doc.isDirty) {
           this.fail('Document changed. Refresh the saved version.');
           continue;
@@ -174,7 +224,15 @@ export class DocumentPreview {
     return worker;
   }
 
-  private render(data: boolean) {
+  // The application the system uses for the file, or an editor where that is another machine.
+  private async show(file: string) {
+    const uri = vscode.Uri.file(file);
+    if (vscode.env.remoteName || vscode.env.uiKind === vscode.UIKind.Web)
+      await vscode.commands.executeCommand('vscode.open', uri);
+    else if (!(await vscode.env.openExternal(uri))) void vscode.window.showWarningMessage('Could not open ' + file);
+  }
+
+  private render(run?: 'data' | Format) {
     if (this.closed) return;
     if (this.doc.uri.scheme !== 'file') {
       this.fail('Preview requires a file on the workspace host.');
@@ -184,15 +242,19 @@ export class DocumentPreview {
       this.fail('Save the document in the original trusted project before rendering.');
       return;
     }
-    const job = {id: ++serial, version: this.doc.version, data};
+    const format = formatOf(run);
+    const job = {id: ++serial, version: this.doc.version, data: !!run, format};
+    // An earlier file must not look like the result of this run.
+    if (format) this.output = undefined;
     this.job = job.id;
     this.running = job;
     this.error = undefined;
     this.publish();
     try {
       const worker = this.worker ?? this.start();
-      const text = this.doc.getText();
-      const mode = data ? 'data' : this.reuse ? 'reuse' : 'draft';
+      // A tool that writes a file reads the document itself. The worker checks it is this text.
+      const text = (format ? path.basename(this.doc.uri.fsPath) + '\n' : '') + this.doc.getText();
+      const mode = run ?? (this.reuse ? 'reuse' : 'draft');
       worker.stdin.write(job.id + ' ' + mode + ' ' + Buffer.byteLength(text) + '\n');
       worker.stdin.write(text);
     } catch (error) {
@@ -204,7 +266,10 @@ export class DocumentPreview {
     if (this.closed || !this.current() || !this.panel.active || !vscode.workspace.isTrusted)
       throw new Error('The active report or project changed.');
     if (action === 'inspect') return {...this.status, output: this.last?.html, error: this.error};
-    if (action === 'pause' || action === 'resume') {
+    if (action === 'open') {
+      if (!this.output) throw new Error('Knit or render the report to a file first.');
+      await this.show(this.output.path);
+    } else if (action === 'pause' || action === 'resume') {
       this.auto = action === 'resume';
       this.publish();
     } else if (action === 'cancel') {
@@ -212,13 +277,19 @@ export class DocumentPreview {
       this.stop();
       this.fail('Cancelled. Refresh when ready.');
     } else {
-      if (!['draft', 'reuse', 'refresh', 'data'].includes(action)) throw new Error('Unknown preview action.');
-      if (this.running && action === 'data') throw new Error('Wait for the current preview or cancel it first.');
+      if (!isPreviewAction(action)) throw new Error('Unknown preview action.');
+      const format = formatOf(action);
+      const free = () => {
+        if (this.running && (action === 'data' || this.running.format || (format && this.running.data)))
+          throw new Error('Wait for the current preview or cancel it first.');
+      };
+      free();
       if (this.doc.isDirty) {
         if (agent || action === 'data') throw new Error('Save this revision before rendering it.');
         const version = this.doc.version;
         if (!(await this.doc.save()) || this.doc.version !== version || this.doc.isDirty || !this.current())
           throw new Error('The document changed during save. Check the saved version.');
+        free();
         if (this.auto && action === 'refresh') return this.status;
       }
       if (action === 'data' && !agent) {
@@ -239,7 +310,7 @@ export class DocumentPreview {
           throw new Error('Report changed while waiting. Review it and try again.');
       }
       if (action === 'draft' || action === 'reuse') this.reuse = action === 'reuse';
-      this.render(action === 'data');
+      this.render(format ?? (action === 'data' ? action : undefined));
     }
     return this.status;
   }

@@ -81,6 +81,32 @@ test(
     const error = await render('data', doc.replace(sample, 'stop("quiet please")'), 'error');
     assert.match(error, /Line 9.*sample[^]*quiet please/);
     assert.doesNotMatch(error, /Opgørelse/);
+    // Knit to a file reads the saved document, also with a name outside ASCII.
+    if (dataProbe.status !== 1) {
+      const name = 'rapport æ 2026-12.Rmd';
+      const file = path.join(cwd, name);
+      // What a child process prints must not end up in the path.
+      const shell = process.platform === 'win32' ? 'cmd /c echo hej' : 'echo hej';
+      let text = '---\ntitle: Øl\n---\n\n```{r}\ninvisible(system("' + shell + '"))\ncat(6 * 7, "støj")\n```\n';
+      fs.writeFileSync(file, text);
+      const page = await render('html', name + '\n' + text, 'html');
+      assert.match(fs.readFileSync(page, 'utf8'), /42 støj/);
+      assert.equal(path.dirname(page), fs.realpathSync.native(cwd));
+      const word = await render('word', name + '\n' + text, 'word');
+      assert.equal(fs.readFileSync(word).subarray(0, 2).toString(), 'PK');
+      // Only the approved text may run, and only it may be reported as written.
+      assert.match(await render('html', name + '\n' + text + 'nyt', 'error'), /not the version that was started/);
+      const edits = text + '\n```{r}\ncat("x", file = "' + name + '", append = TRUE)\n```\n';
+      fs.writeFileSync(file, edits);
+      assert.match(await render('html', name + '\n' + edits, 'error'), /not the version that was started/);
+      text += '\n```{r}\nstop("ikke i dag")\n```\n';
+      fs.writeFileSync(file, text);
+      assert.match(await render('html', name + '\n' + text, 'error'), /^Line \d+ · Render failed[^]*ikke i dag/);
+      // Last, because rmarkdown then leaves its copy of a name with spaces behind.
+      const quits = '```{r}\nquit(save = "no")\n```\n';
+      fs.writeFileSync(file, quits);
+      assert.match(await render('html', name + '\n' + quits, 'error'), /stopped before the file was written/);
+    }
     const inline = 'Value `r 6*7`';
     assert.match(await render('data', inline, 'data'), /Value 42/);
     assert.doesNotMatch(await render('reuse', 'New ' + inline, 'changed'), /Value 42/);

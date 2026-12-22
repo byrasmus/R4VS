@@ -2268,7 +2268,7 @@ fn source_menu(menu: &'static str, anchor: &str) {
     list.style()
         .set_property("left", &format!("{}px", left.max(8.0)))
         .unwrap();
-    menu_step(menu, true);
+    menu_step(menu, "ArrowDown");
 }
 
 /// Runs a visible setwd() in the Console. A busy or paused R keeps its folder and says so.
@@ -2295,7 +2295,7 @@ fn set_directory(target: &'static str) {
 }
 
 /// Moves focus to the next or previous item of an open menu, or to its first item.
-fn menu_step(menu: &str, down: bool) -> bool {
+fn menu_step(menu: &str, key: &str) -> bool {
     let menu = el(menu);
     let items = menu
         .query_selector_all("[role^='menuitem']:not([hidden], :disabled)")
@@ -2310,10 +2310,11 @@ fn menu_step(menu: &str, down: bool) -> bool {
             .get(i)
             .is_some_and(|item| item.is_same_node(active.as_deref()))
     });
-    let next = match (at, down) {
-        (None, _) => 0,
-        (Some(at), true) => (at + 1) % count,
-        (Some(at), false) => (at + count - 1) % count,
+    let next = match (key, at) {
+        ("End", _) => count - 1,
+        ("ArrowDown", Some(at)) => (at + 1) % count,
+        ("ArrowUp", Some(at)) => (at + count - 1) % count,
+        _ => 0,
     };
     if let Some(item) = items.get(next) {
         let _ = item.unchecked_into::<HtmlElement>().focus();
@@ -2492,7 +2493,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 let current = el("r-list").query_selector("[aria-checked='true']").ok().flatten();
                 match current {
                     Some(item) => drop(item.unchecked_into::<HtmlElement>().focus()),
-                    None => drop(menu_step("r-menu", true)),
+                    None => drop(menu_step("r-menu", "ArrowDown")),
                 }
             }
         }
@@ -3324,8 +3325,8 @@ fn keyboard(event: KeyboardEvent) {
         close_menu(menu, false);
         return;
     }
-    if matches!(key.as_str(), "ArrowDown" | "ArrowUp")
-        && menu.is_some_and(|menu| menu_step(menu, key == "ArrowDown"))
+    if matches!(key.as_str(), "ArrowDown" | "ArrowUp" | "Home" | "End")
+        && menu.is_some_and(|menu| menu_step(menu, &key))
     {
         event.prevent_default();
         return;

@@ -247,15 +247,41 @@ test('report preview keeps the last page, blocks active markup and toggles in So
   await expect(page.locator('#render-more')).toBeFocused();
   await page.keyboard.press('Enter');
   await page.keyboard.press('End');
-  await menu.getByRole('menuitem').click();
+  await expect(menu.getByRole('menuitem', {name: 'Word'})).toBeFocused();
+  await page.keyboard.press('Enter');
   await expect(menu).toBeHidden();
+  expect(await page.evaluate(() => window.preview.action)).toBe('word');
+  await post({...state, running: true, data: true, format: 'word'});
+  await expect(page.locator('#preview-state')).toContainText('Writing Word');
+  await expect(page.locator('#preview-open')).toBeHidden();
+  await page.locator('#render-more').click();
+  await expect(menu.getByRole('menuitem', {name: 'PDF'})).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await post({...state, version: 4, file: {name: 'rapport æ.docx', format: 'word', version: 3}});
+  const written = page.getByRole('button', {name: 'rapport æ.docx'});
+  await expect(written).toHaveAttribute('title', 'Open the file from an earlier version');
+  await written.click();
+  expect(await page.evaluate(() => window.preview.action)).toBe('open');
+  await page.locator('#render-more').click();
+  await menu.getByRole('menuitem', {name: 'Run all code'}).click();
   expect(await page.evaluate(() => window.preview.action)).toBe('data');
   await post({...state, saved: false, stale: true});
   await page.locator('#render-more').click();
-  await expect(menu.getByRole('menuitem')).toBeDisabled();
-  await source.click();
+  await expect(menu.getByRole('menuitem', {name: 'Run all code'})).toBeDisabled();
+  await expect(menu.getByRole('menuitem', {name: 'HTML'})).toBeEnabled();
+  await source.click({position: {x: 5, y: 5}});
   await expect(menu).toBeHidden();
   await expect(page.locator('#source-save')).toBeEnabled();
+
+  // The first keystroke reaches the host before its answer. A format waits for it and then saves.
+  await source.fill('Mere tekst');
+  await post({...state, saved: false, stale: true});
+  await page.locator('#render-more').click();
+  await menu.getByRole('menuitem', {name: 'HTML'}).click();
+  await expect(page.locator('#preview-state')).toContainText('Waiting for edits');
+  expect(await page.evaluate(() => window.preview.action)).toBe('data');
+  await post({type: 'ack', version: 3});
+  expect(await page.evaluate(() => window.preview.action)).toBe('html');
 });
 
 test('Source goes back and forward between jumps and inserts chunks in other languages', async ({page}) => {

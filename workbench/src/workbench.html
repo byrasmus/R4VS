@@ -5,7 +5,10 @@
       <path d="M5 4h14l-7 9z" fill="currentColor" opacity="0.55" />
       <path d="M5 16h14v4H5z" fill="currentColor" />
     </symbol>
-    <symbol id="i-outline" viewBox="0 0 24 24"><path d="M4 6h16M8 12h12M8 18h12" /></symbol>
+    <symbol id="i-outline" viewBox="0 0 24 24">
+      <path d="M9 6h11M12 12h8M12 18h8" />
+      <path class="tint" d="M4 6h1M7 12h1M7 18h1" />
+    </symbol>
     <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 6 6 6-6 6m9 0h7" /></symbol>
     <symbol id="i-box" viewBox="0 0 24 24"><path d="m3 7 9-5 9 5v10l-9 5-9-5zm0 0 9 5 9-5m-9 5v10M8 5l9 5" /></symbol>
     <symbol id="i-search" viewBox="0 0 24 24">
@@ -52,10 +55,22 @@
       <path d="M5 4h11l4 4v11a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM8 4v5h7V4M7 20v-7h10v7" />
     </symbol>
     <symbol id="i-knit" viewBox="0 0 24 24">
-      <path d="M19 11V8l-5-5H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h5M14 3v5h5M17 14v7m-3-3 3 3 3-3" />
+      <path
+        d="M19 13a8 8 0 1 1-16 0 8 8 0 0 1 16 0zM4 9.5c5-.5 10 3 11.500 9.500M7.500 6.200c5 .5 9 4.300 10.800 9.500M3.500 15.500c3 .2 5 2 6 5M16 7l5-5"
+      />
+    </symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24">
+      <path d="M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0zM3 12h18M12 3c5 5 5 13 0 18-5-5-5-13 0-18" />
+    </symbol>
+    <symbol id="i-pdf" viewBox="0 0 24 24">
+      <path d="M19 21H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h8l5 5zM14 3v5h5M9 17v-5h2a1.5 1.5 0 0 1 0 3H9" />
+    </symbol>
+    <symbol id="i-word" viewBox="0 0 24 24">
+      <path d="M19 21H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h8l5 5zM14 3v5h5M8.5 12l1.7 5 1.8-4 1.8 4 1.7-5" />
     </symbol>
     <symbol id="i-chunk" viewBox="0 0 24 24">
-      <path d="M20 11V6a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h8M7 9l3 2.5L7 14M18 14v7m-3.5-3.5h7" />
+      <path d="M20 11V6a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h8M7 9l3 2.5L7 14" />
+      <path class="tint" d="M18 14v7m-3.5-3.5h7" />
     </symbol>
     <symbol id="i-folder" viewBox="0 0 24 24">
       <path d="M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z" />
@@ -72,21 +87,23 @@
 <main id="desk" data-phase="starting">
   <section id="source" aria-label="Source">
     <header id="source-header" role="toolbar" aria-label="Source toolbar">
-      <button id="source-back" title="Go back to the previous source location (Ctrl+F9)" aria-label="Go back" disabled
-        ><svg><use href="#i-back" /></svg
-      ></button>
-      <button
-        id="source-forward"
-        title="Go forward to the next source location (Ctrl+F10)"
-        aria-label="Go forward"
-        disabled
-        ><svg><use href="#i-back" /></svg
-      ></button>
+      <div class="pair">
+        <button id="source-back" title="Go back to the previous source location (Ctrl+F9)" aria-label="Go back" disabled
+          ><svg><use href="#i-back" /></svg
+        ></button>
+        <button
+          id="source-forward"
+          title="Go forward to the next source location (Ctrl+F10)"
+          aria-label="Go forward"
+          disabled
+          ><svg><use href="#i-back" /></svg
+        ></button>
+      </div>
       <div id="report-controls" hidden>
         <button id="source-save" title="Save (Ctrl+S)" aria-label="Save" disabled
           ><svg><use href="#i-save" /></svg
         ></button>
-        <div class="pair main">
+        <div class="pair">
           <button id="preview-refresh" title="Save and update Viewer without running code (Ctrl+Shift+K)"
             ><svg><use href="#i-knit" /></svg><span id="render-label">Render</span></button
           ><button
@@ -121,18 +138,20 @@
             ><svg><use href="#i-chevron" /></svg
           ></button>
         </div>
-        <button
-          id="section-previous"
-          title="Go to Previous Section or Chunk (Ctrl+PageUp)"
-          aria-label="Go to previous section or chunk"
-          ><svg><use href="#i-chevron" /></svg
-        ></button>
-        <button
-          id="section-next"
-          title="Go to Next Section or Chunk (Ctrl+PageDown)"
-          aria-label="Go to next section or chunk"
-          ><svg><use href="#i-chevron" /></svg
-        ></button>
+        <div class="pair">
+          <button
+            id="section-previous"
+            title="Go to Previous Section or Chunk (Ctrl+PageUp)"
+            aria-label="Go to previous section or chunk"
+            ><svg><use href="#i-chevron" /></svg
+          ></button>
+          <button
+            id="section-next"
+            title="Go to Next Section or Chunk (Ctrl+PageDown)"
+            aria-label="Go to next section or chunk"
+            ><svg><use href="#i-chevron" /></svg
+          ></button>
+        </div>
         <button
           id="outline-toggle"
           title="Show document outline (Ctrl+Shift+O)"
@@ -157,7 +176,21 @@
       <button id="preview-data" role="menuitem"
         ><svg><use href="#i-play" /></svg>Run all code in clean R…</button
       >
-      <p role="presentation">Saving updates the preview and never runs code.</p>
+      <hr role="presentation" />
+      <strong id="format-title" role="presentation">Render to a file</strong>
+      <button id="preview-html" role="menuitem" aria-describedby="format-note"
+        ><svg><use href="#i-globe" /></svg>HTML</button
+      >
+      <button id="preview-pdf" role="menuitem" aria-describedby="format-note"
+        ><svg><use href="#i-pdf" /></svg>PDF</button
+      >
+      <button id="preview-word" role="menuitem" aria-describedby="format-note"
+        ><svg><use href="#i-word" /></svg>Word</button
+      >
+      <p id="format-note" role="presentation"
+        >A file runs all code in a clean process, replaces an earlier file and opens when it is done. Saving updates the
+        preview and never runs code.</p
+      >
     </div>
     <div id="chunk-menu" class="popover menu" role="menu" aria-label="Chunk language" hidden>
       <button role="menuitem" data-language="r">R</button>
@@ -650,6 +683,9 @@
       <div id="report-view" hidden>
         <div class="toolbar" aria-label="Preview controls">
           <div id="preview-state" role="status"></div>
+          <button id="preview-open" hidden
+            ><svg><use href="#i-export" /></svg><span></span
+          ></button>
           <button id="preview-cancel" hidden>Cancel</button>
           <button id="preview-less" aria-label="Zoom out">−</button>
           <button id="preview-size" title="Reset zoom">100%</button>

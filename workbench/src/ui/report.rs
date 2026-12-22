@@ -1,7 +1,15 @@
 use super::*;
 
 #[derive(Deserialize)]
+struct Written {
+    name: String,
+    version: u32,
+}
+
+#[derive(Deserialize)]
 pub(super) struct Preview {
+    #[serde(rename = "version")]
+    document: Option<u32>,
     name: String,
     #[serde(rename = "artifactVersion")]
     version: Option<u32>,
@@ -11,6 +19,9 @@ pub(super) struct Preview {
     saved: bool,
     data: bool,
     stale: bool,
+    // The file being written, then the latest one written.
+    format: Option<String>,
+    file: Option<Written>,
     kind: Option<String>,
     html: Option<String>,
     error: Option<String>,
@@ -139,6 +150,25 @@ impl Preview {
             disabled(id, busy);
         }
         disabled("preview-data", busy);
+        // A file saves the document first, like the button.
+        for id in ["preview-html", "preview-pdf", "preview-word"] {
+            disabled(id, self.running && self.data);
+        }
+        el("format-title").set_inner_text(&format!("{label} to a file"));
+        let open = el("preview-open");
+        open.set_hidden(self.file.is_none() || self.running);
+        if let Some(file) = &self.file {
+            let old = self.document.is_some_and(|version| version != file.version);
+            let title = if old {
+                "Open the file from an earlier version"
+            } else {
+                "Open the file"
+            };
+            open.set_attribute("title", title).unwrap();
+            open.last_element_child()
+                .unwrap()
+                .set_text_content(Some(&file.name));
+        }
         el("preview-cancel").set_hidden(!self.running);
         disabled("preview-refresh", self.data);
         if let Some(html) = self.html {
@@ -147,7 +177,13 @@ impl Preview {
         let status = el("preview-state");
         let stale = format!("{label} to update");
         let text = if self.running {
-            if self.data {
+            if let Some(format) = self.format.as_deref() {
+                match format {
+                    "html" => "Writing HTML…",
+                    "pdf" => "Writing PDF…",
+                    _ => "Writing Word…",
+                }
+            } else if self.data {
                 "Running in clean R…"
             } else {
                 "Rendering…"
@@ -196,15 +232,19 @@ pub(super) fn open() {
 }
 
 pub(super) fn refresh() {
-    if el("preview-refresh").has_attribute("disabled") {
-        return;
+    if !el("preview-refresh").has_attribute("disabled") {
+        request("refresh");
     }
+}
+
+// Follows the edits still on their way to the host, which then saves.
+fn request(action: &'static str) {
     select("viewer");
     UI.with_borrow_mut(|ui| {
         if ui.pending {
             el("preview-state").set_inner_text("Waiting for edits…");
         }
-        ui.save = Some(Action::Preview { action: "refresh" });
+        ui.save = Some(Action::Preview { action });
         ui.sync_edit();
     });
 }
@@ -369,6 +409,16 @@ pub(super) fn mount() {
             send(Action::Preview { action });
         });
     }
+    for (id, action) in [
+        ("preview-html", "html"),
+        ("preview-pdf", "pdf"),
+        ("preview-word", "word"),
+    ] {
+        click(id, move || {
+            close_menu("render-menu", true);
+            request(action);
+        });
+    }
     click("section-previous", || section(false));
     click("section-next", || section(true));
     click("outline-toggle", toggle_outline);
@@ -388,6 +438,7 @@ pub(super) fn mount() {
         })
     });
     click("preview-refresh", refresh);
+    click("preview-open", || send(Action::Preview { action: "open" }));
     click("preview-cancel", || {
         send(Action::Preview { action: "cancel" })
     });

@@ -41,7 +41,8 @@ struct Worker<'a> {
 }
 
 impl Worker<'_> {
-    fn convert(&self, id: u64, mut command: Command, input: &str) -> io::Result<String> {
+    // The output and the log of one converter.
+    fn convert(&self, id: u64, mut command: Command, input: &str) -> io::Result<(String, String)> {
         let (mut stdin, mut stdout, mut stderr) = {
             let mut active = self.current.lock().unwrap();
             if active.id != id {
@@ -64,18 +65,18 @@ impl Worker<'_> {
             active.child = Some(child);
             pipes
         };
-        let mut out = String::new();
+        let mut out = Vec::new();
         let mut log = Vec::new();
         let (written, read, logged) = thread::scope(|s| {
             let writer = s.spawn(move || stdin.write_all(input.as_bytes()));
             let errors = s.spawn(|| stderr.read_to_end(&mut log));
-            let read = stdout.read_to_string(&mut out);
+            let read = stdout.read_to_end(&mut out);
             drop(stdout);
             (writer.join().unwrap(), read, errors.join().unwrap())
         });
         let status = self.current.lock().unwrap().child.take().unwrap().wait()?;
+        let reason = String::from_utf8_lossy(&log).into_owned();
         if !status.success() {
-            let reason = String::from_utf8_lossy(&log);
             return Err(io::Error::other(if reason.trim().is_empty() {
                 format!("Converter exited with {status}")
             } else {
@@ -85,32 +86,82 @@ impl Worker<'_> {
         written?;
         read?;
         logged?;
-        Ok(out)
+        // A program a chunk starts can write in another encoding.
+        let out = String::from_utf8(out)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        Ok((out, reason))
+    }
+
+    // Runs one of the bundled scripts in a clean process of the selected R.
+    fn r(&self, id: u64, script: &str, input: &str) -> io::Result<String> {
+        let mut cmd = Command::new(selected_r().unwrap_or_else(|| "R".into()));
+        crate::r_environment(&mut cmd, self.scratch);
+        cmd.env("R4VS_DOCUMENT_DIR", std::env::current_dir()?)
+            .args(["--vanilla", "--slave", "-e", script]);
+        self.convert(id, cmd, input).map(|(out, _)| out)
     }
 
     fn knit(&self, id: u64, doc: &Document<'_>) -> io::Result<String> {
-        let text = doc.marked(self.marker);
-        let selected = std::env::args_os().nth(2);
-        let default = if cfg!(windows) { "Rterm.exe" } else { "R" };
-        let run = |mut cmd: Command| {
-            crate::r_environment(&mut cmd, self.scratch);
-            cmd.env("R4VS_DOCUMENT_DIR", std::env::current_dir()?)
-                .args(["--vanilla", "--slave", "-e", include_str!("preview.R")]);
-            self.convert(id, cmd, &text)
-        };
-        let result = run(Command::new(
-            selected.as_deref().unwrap_or(default.as_ref()),
-        ));
-        #[cfg(windows)]
-        let result = if selected.is_none()
-            && matches!(&result,Err(e) if e.kind()==io::ErrorKind::NotFound)
-            && let Some(path) = crate::versions::registered()
-        {
-            run(Command::new(path))
-        } else {
-            result
-        };
-        result.map_err(|e| doc.failure(&e.to_string(), self.marker))
+        self.r(id, include_str!("preview.R"), &doc.marked(self.marker))
+            .map_err(|e| doc.failure(&e.to_string(), self.marker))
+    }
+
+    // Writes the saved document as a file and returns the path. The tools read the document
+    // themselves, so it must hold the approved text both before and after.
+    fn produce(&self, id: u64, format: &str, request: &str) -> io::Result<String> {
+        let (name, text) = request.split_once('\n').unwrap_or((request, ""));
+        let folder = std::env::current_dir()?;
+        let document = folder.join(name);
+        unchanged(&document, text)?;
+        let result = self.write_file(id, format, &document);
+        unchanged(&document, text)?;
+        result
+    }
+
+    // R Markdown goes through rmarkdown and Quarto through its own command, like RStudio.
+    fn write_file(&self, id: u64, format: &str, document: &Path) -> io::Result<String> {
+        let quarto = document
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("qmd"));
+        if !quarto {
+            let input = format!("{}\n{format}_document\n", document.display());
+            // A run that quits early must not hand over the path of an earlier one.
+            let written = self.scratch.join("knitted");
+            let _ = std::fs::remove_file(&written);
+            self.r(id, include_str!("knit.R"), &input)
+                .map_err(|e| failed(&e.to_string(), format))?;
+            let path = std::fs::read_to_string(written)
+                .map_err(|_| io::Error::other("R stopped before the file was written."))?;
+            return Ok(path.trim_end().to_owned());
+        }
+        let mut result = Err(io::Error::from(io::ErrorKind::NotFound));
+        for program in quarto_programs() {
+            let mut command = Command::new(program);
+            crate::r_environment(&mut command, self.scratch);
+            if let Some(bin) = selected_r().as_deref().and_then(Path::parent) {
+                command.env("QUARTO_R", bin);
+            }
+            command
+                .arg("render")
+                .arg(document)
+                .args(["--to", if format == "word" { "docx" } else { format }]);
+            result = self.convert(id, command, "");
+            if !matches!(&result, Err(e) if e.kind() == io::ErrorKind::NotFound) {
+                break;
+            }
+        }
+        let (_, log) = result.map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => {
+                io::Error::other("Install Quarto on the workspace host, or set QUARTO_PATH to it.")
+            }
+            _ => failed(&e.to_string(), format),
+        })?;
+        // Quarto names it from the document's folder, also inside a project.
+        log.lines()
+            .rev()
+            .find_map(|line| line.trim().strip_prefix("Output created: "))
+            .map(|created| document.with_file_name(created).display().to_string())
+            .ok_or_else(|| io::Error::other("Quarto did not name the file it created."))
     }
 
     fn html(&self, id: u64, text: &str) -> io::Result<String> {
@@ -139,7 +190,7 @@ impl Worker<'_> {
             "--no-highlight",
             "--wrap=none",
         ]);
-        let mut page = self.convert(id, cmd, text).map_err(|e| {
+        let (mut page, _) = self.convert(id, cmd, text).map_err(|e| {
             io::Error::other(format!(
                 "Pandoc preview failed. Check Pandoc on the workspace host. {e}"
             ))
@@ -156,6 +207,9 @@ impl Worker<'_> {
     }
 
     fn render(&self, job: &Job, cache: &mut Option<Cache>) -> io::Result<(&'static str, String)> {
+        if let Some(format) = ["html", "pdf", "word"].into_iter().find(|f| *f == job.mode) {
+            return Ok((format, self.produce(job.id, format, &job.text)?));
+        }
         let doc = Document::parse(&job.text);
         let mut next = None;
         let (kind, markdown) = if job.mode == "data" {
@@ -196,6 +250,88 @@ impl Worker<'_> {
         }
         Ok((kind, html))
     }
+}
+
+// The R a script in this worker runs in: the selected one, then PATH, then on Windows the
+// registered one. Without any of them the tool looks for itself.
+fn selected_r() -> Option<PathBuf> {
+    let default = if cfg!(windows) { "Rterm.exe" } else { "R" };
+    std::env::args_os()
+        .nth(2)
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .map(|folder| folder.join(default))
+                .find(|path| path.is_file())
+        })
+        .or_else(crate::versions::registered)
+}
+
+// Quarto from its own setting, from PATH, or the one RStudio brings.
+fn quarto_programs() -> impl Iterator<Item = PathBuf> {
+    let bundled = if cfg!(windows) {
+        std::env::var_os("ProgramFiles").map(|folder| {
+            Path::new(&folder).join("RStudio/resources/app/bin/quarto/bin/quarto.exe")
+        })
+    } else if cfg!(target_os = "macos") {
+        Some("/Applications/RStudio.app/Contents/Resources/app/quarto/bin/quarto".into())
+    } else {
+        Some("/usr/lib/rstudio/resources/app/bin/quarto/bin/quarto".into())
+    };
+    std::env::var_os("QUARTO_PATH")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain([PathBuf::from("quarto")])
+        .chain(bundled)
+}
+
+// VS Code keeps one kind of line break and no byte order mark.
+fn unchanged(document: &Path, text: &str) -> io::Result<()> {
+    let disk = std::fs::read(document)?;
+    let disk = disk.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&disk);
+    let bytes = |text: &[u8]| {
+        text.iter()
+            .copied()
+            .filter(|b| *b != b'\r')
+            .collect::<Vec<_>>()
+    };
+    if bytes(disk) == bytes(text.as_bytes()) {
+        return Ok(());
+    }
+    Err(io::Error::other(
+        "The document on disk is not the version that was started. Save it as UTF-8 and try again.",
+    ))
+}
+
+// knitr names the lines of the chunk that failed, as "report.Rmd:6-8 [label]" or, before
+// version 1.45, "lines 6-8 [label] (report.Rmd)". A child document comes before its parent.
+fn failed(reason: &str, format: &str) -> io::Error {
+    let line = reason
+        .lines()
+        .rev()
+        .filter_map(|line| line.trim().strip_prefix("Quitting from "))
+        .find_map(|place| {
+            let place = place.strip_prefix("lines ").unwrap_or_else(|| {
+                let label = place.find(" [").unwrap_or(place.len());
+                place[..label].rsplit(':').next().unwrap_or_default()
+            });
+            place.split('-').next()?.trim().parse::<usize>().ok()
+        });
+    let reason = reason.replace("\r\n", "\n");
+    // Quarto, tinytex and a shell each say it their own way.
+    let no_tex = [
+        "No TeX installation",
+        "No LaTeX installation",
+        "latex\"' not found",
+        "latex: not found",
+    ];
+    io::Error::other(match line {
+        Some(line) => format!("Line {line} · Render failed\n{reason}"),
+        None if format == "pdf" && no_tex.iter().any(|text| reason.contains(text)) => {
+            format!("PDF needs TeX. Run tinytex::install_tinytex() in R to install it.\n{reason}")
+        }
+        None => format!("Render failed\n{reason}"),
+    })
 }
 
 struct Cache {
@@ -431,7 +567,36 @@ pub fn run(scratch: &Path, marker: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::Document;
+    use super::{Document, failed};
+
+    #[test]
+    fn a_failed_chunk_is_found_in_both_knitr_wordings() {
+        for (log, line) in [
+            (
+                "x\nQuitting from 2026-12 æ.Rmd:6-8 [a]\nError: no",
+                "Line 6 · ",
+            ),
+            (
+                "Quitting from C:/r:1/b.qmd:12-14 [unnamed-chunk-1]\n",
+                "Line 12 · ",
+            ),
+            ("Quitting from lines 9-10 [a-1] (b.Rmd) \n", "Line 9 · "),
+            (
+                "Quitting from kid.Rmd:5-7 [k]\nQuitting from b.Rmd:1-2 [p]\n",
+                "Line 1 · ",
+            ),
+            ("pandoc missing", "Render failed\npandoc missing"),
+        ] {
+            let text = failed(log, "html").to_string();
+            assert!(text.starts_with(line), "{text}");
+        }
+        for log in [
+            "No TeX installation was detected.",
+            "'\"pdflatex\"' not found",
+        ] {
+            assert!(failed(log, "pdf").to_string().starts_with("PDF needs TeX."));
+        }
+    }
 
     const REPORT: &str = "---\ntitle: \"Opgørelse\"\n---\n\nTekst æøå\n\n```{r sample}\nprint(6*7)\n```\n\n```r\nnot run\n```\n\n~~~{.python}\nnot run\n~~~\n\n````{r}\n```\ninside\n````\n";
 

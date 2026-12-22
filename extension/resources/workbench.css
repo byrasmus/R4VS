@@ -2388,7 +2388,7 @@ main.literate {
 #report-tools {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
 }
 #section-previous svg {
   transform: rotate(180deg);
@@ -2401,8 +2401,22 @@ main.literate {
 }
 #source-header {
   container: source-header / inline-size;
-  gap: 2px;
-  padding-left: 6px;
+  gap: 6px;
+  padding: 0 6px;
+}
+/* One small accent in each icon that adds or shows something. */
+.tint {
+  stroke: var(--tint, currentColor);
+}
+#source-header button:enabled {
+  --tint: var(--vscode-textLink-foreground);
+}
+:is(.vscode-high-contrast, .vscode-high-contrast-light) #source-header button:enabled {
+  --tint: currentColor;
+}
+#source-save:enabled svg,
+#preview-refresh:enabled svg {
+  color: var(--tint);
 }
 #source-header button {
   height: 24px;
@@ -2436,24 +2450,17 @@ main.literate {
   border-start-end-radius: 0;
   border-end-end-radius: 0;
 }
-.pair > button:last-child {
+.pair > button[aria-haspopup] {
   min-width: 18px;
   padding: 0 3px;
+}
+.pair > button:last-child {
   border-start-start-radius: 0;
   border-end-start-radius: 0;
 }
-.pair.main > button {
-  background: var(--vscode-button-background);
-  color: var(--vscode-button-foreground);
-}
-:is(.vscode-high-contrast, .vscode-high-contrast-light) .pair.main {
-  outline: 1px solid var(--line);
-}
-.pair.main > button:hover {
-  background: var(--vscode-button-hoverBackground);
-}
-.pair.main > button:last-child {
-  border-left: 1px solid var(--vscode-button-separator, #fff4);
+/* The parts show as one control under the pointer. */
+.pair:hover {
+  box-shadow: inset 0 0 0 1px var(--line);
 }
 #source > .popover.menu {
   right: auto;
@@ -2494,13 +2501,19 @@ main.literate {
   gap: 6px;
 }
 #report-controls label {
-  margin-left: 6px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 4px;
   cursor: pointer;
+  color: var(--dim);
+}
+#report-controls label:hover,
+#report-controls label:has(:checked) {
   color: var(--fg);
 }
 #preview-refresh {
-  padding: 0 9px;
-  font-weight: 600;
+  padding: 0 6px;
+  color: var(--fg);
 }
 #preview-auto {
   appearance: none;
@@ -2522,13 +2535,17 @@ main.literate {
   background: currentColor;
   border-radius: 50%;
 }
+@media (prefers-reduced-motion: no-preference) {
+  body:not(.vscode-reduce-motion) #preview-auto::before {
+    transition: margin 120ms ease-out;
+  }
+}
 #preview-auto:checked {
-  color: var(--vscode-button-foreground);
-  background: var(--vscode-button-background);
-  border-color: var(--vscode-button-background);
+  color: var(--vscode-textLink-foreground);
+  background: color-mix(in srgb, currentColor 18%, transparent);
 }
 #preview-auto:checked::before {
-  margin-left: auto;
+  margin-left: 10px;
 }
 #preview-auto:focus-visible {
   outline: 1px solid var(--vscode-focusBorder);

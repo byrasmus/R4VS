@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import {Shiny} from './shiny';
 import {Build, buildActions} from './build';
+import {formatOf, isPreviewAction} from './preview';
 import {readReplies, protocolVersion, Reply} from './reply';
 import {spawn} from 'node:child_process';
 import {existsSync, realpathSync} from 'node:fs';
@@ -623,8 +624,7 @@ export function activate(context: vscode.ExtensionContext) {
         input.source !== undefined ||
         input.feedback !== undefined ||
         input.fixDelimiter !== undefined ||
-        !input.previewAction ||
-        !['inspect', 'refresh', 'data', 'cancel', 'pause', 'resume', 'draft', 'reuse'].includes(input.previewAction) ||
+        !isPreviewAction(input.previewAction) ||
         !input.preview ||
         ui.report?.status.id !== input.preview
       )
@@ -1069,25 +1069,32 @@ export function activate(context: vscode.ExtensionContext) {
           if (input.previewAction) {
             const report = ui.report!;
             const action = input.previewAction;
+            const format = formatOf(action);
             const message = new vscode.MarkdownString().appendText(
               report.doc.uri.fsPath +
                 ' · version ' +
                 report.doc.version +
                 '\n' +
-                (action === 'data'
-                  ? 'Run the saved document in a clean R process with your permissions, including file and network access. No output is shared by this action.'
-                  : action === 'inspect'
-                    ? (report.status.artifact
-                        ? 'Share the entire preview from version ' +
-                          report.status.artifactVersion +
-                          ' including embedded figures, code, results and any rendering error. '
-                        : 'Share any rendering error. ') + (report.status.stale ? 'This preview is stale.' : '')
-                    : 'Viewer action · ' + action + '. This does not execute document code.')
+                (format
+                  ? 'Run the saved document in a clean process with your permissions, including file and network access. Writes the ' +
+                    format +
+                    ' file beside the document or in the project output folder, replaces an earlier one and opens it. No output is shared by this action.'
+                  : action === 'data'
+                    ? 'Run the saved document in a clean R process with your permissions, including file and network access. No output is shared by this action.'
+                    : action === 'inspect'
+                      ? (report.status.artifact
+                          ? 'Share the entire preview from version ' +
+                            report.status.artifactVersion +
+                            ' including embedded figures, code, results and any rendering error. '
+                          : 'Share any rendering error. ') + (report.status.stale ? 'This preview is stale.' : '')
+                      : 'Viewer action · ' + action + '. This does not execute document code.')
             );
             return {
               confirmationMessages: {
                 title:
-                  action === 'data' ? 'Execute this report in a separate R process?' : 'Allow report preview action?',
+                  format || action === 'data'
+                    ? 'Execute this report in a separate R process?'
+                    : 'Allow report preview action?',
                 message
               }
             };

@@ -491,9 +491,13 @@
                 "pause",
                 "resume",
                 "draft",
-                "reuse"
+                "reuse",
+                "html",
+                "pdf",
+                "word",
+                "open"
               ],
-              "description": "Inspect the approved preview or error. Data runs all saved code in separate R only on an explicit request. Refresh, draft and reuse never execute code. Pause or resume automatic save previews. Verify new job, version, kind, failed and stale via fresh status."
+              "description": "Inspect the approved preview or error. Data runs all saved code in separate R only on an explicit request. Html, pdf and word do the same and write that file beside the document or in the project output folder. Open shows it. Verify file.name, file.format and file.version via fresh status. Refresh, draft and reuse never execute code. Pause or resume automatic save previews. Verify new job, version, kind, failed and stale via fresh status."
             },
             "fixDelimiter": {
               "type": "boolean",

@@ -1165,10 +1165,10 @@ textarea {
   }
 }
 /* Results between lines. The field keeps the selection, #selection shows it. */
-#editor:is(.spaced, .drawn) #script {
+#editor:is(.spaced, .drawn, .lagging) #script {
   caret-color: transparent;
 }
-#editor:is(.spaced, .drawn) #script::selection {
+#editor:is(.spaced, .drawn, .lagging) #script::selection {
   background: transparent;
 }
 #editor .space {
@@ -1349,10 +1349,16 @@ section > .output-text:nth-child(2) {
     white-space: pre-wrap;
     overflow-wrap: break-word;
   }
+  /* Rust gives the field this width. */
   & #script {
     field-sizing: fixed;
-    width: 100%;
     min-width: 0;
+  }
+  & #field-width {
+    position: absolute;
+    top: 0;
+    width: 100%;
+    font: var(--code);
   }
   & :is(#paint, #selection) {
     box-sizing: content-box;
@@ -1369,14 +1375,14 @@ section > .output-text:nth-child(2) {
     margin-top: calc((1lh - 1em) / 2);
   }
 }
-#editor[data-wrap='bounded'] #script {
+#editor[data-wrap='bounded'] #field-width {
   max-width: calc(var(--wrap-column) * (1ch + var(--letter-spacing, 0px)) + 10px);
 }
 #editor[data-wrap='wordWrapColumn'] {
   & #source-page {
     width: max-content;
   }
-  & #script {
+  & #field-width {
     width: calc(var(--wrap-column) * (1ch + var(--letter-spacing, 0px)) + 10px);
   }
 }

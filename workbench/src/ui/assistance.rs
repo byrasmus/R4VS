@@ -12,6 +12,8 @@ pub(super) struct Hints {
     drawn: bool,
     // A command is typing text that can span lines.
     pub(super) typing: bool,
+    // Whether this browser breaks lines where Rust does, once that is known.
+    agrees: Option<bool>,
     chunks: Chunks,
     gaps: super::super::Gaps,
     // How far the native text lies from its own place, and the sizes the field was given.
@@ -48,6 +50,9 @@ struct Chunks {
     gears: Vec<usize>,
 }
 
+// The field's own, left and right.
+const PADDING: f64 = 10.0;
+
 // Word wrap as the browser does it. Only lines that may be too long are measured.
 #[derive(Default)]
 struct Wrap {
@@ -57,6 +62,8 @@ struct Wrap {
     columns: usize,
     // Every letter is as wide as a column, so Rust can wrap plain text itself.
     even: bool,
+    // The field still has the width from before a drag, and every layer is drawn over it.
+    lags: bool,
     rows: usize,
     tall: std::rc::Rc<super::super::Tall>,
 }
@@ -483,7 +490,7 @@ impl Ui {
     // owns text, undo, selection and input methods, while this layer shows caret and selection.
     fn draw_selection(&self) {
         let layer = el("selection");
-        if self.hints.gaps.is_empty() && !self.hints.drawn {
+        if self.hints.gaps.is_empty() && !self.hints.drawn && !self.hints.wrap.lags {
             if layer.has_child_nodes() {
                 layer.set_inner_html("");
             }
@@ -557,7 +564,9 @@ impl Ui {
             on: editor.class_list().contains("wrapped"),
             ..Default::default()
         };
+        el("editor").class_list().remove_1("lagging").unwrap();
         if !self.hints.wrap.on {
+            el("script").style().remove_property("width").unwrap();
             self.place_rows();
         }
         self.widen();
@@ -573,6 +582,9 @@ impl Ui {
 
     // Moves the native text so this row lies exactly under its painted line.
     fn align(&mut self, row: usize) {
+        if self.hints.wrap.lags {
+            return;
+        }
         let line = line_height();
         let gaps = &self.hints.gaps;
         let shift = gaps.top(row, line) - gaps.field_lines(row) * line;
@@ -592,7 +604,11 @@ impl Ui {
         let rows = self.source.rows();
         let size = (
             self.hints.gaps.top(rows, line) + 18,
-            self.hints.gaps.field_lines(rows) * line + 18 + height,
+            // A new height would make the browser lay out the field.
+            match self.hints.wrap.lags {
+                true => self.hints.size.1,
+                false => self.hints.gaps.field_lines(rows) * line + 18 + height,
+            },
         );
         if self.hints.size == size {
             return;
@@ -612,23 +628,32 @@ impl Ui {
 
     // Measures every row again for a new width or font. A hidden editor has no width yet.
     fn wrap_all(&mut self) -> bool {
-        const PADDING: f64 = 10.0;
-        let width = el("script").get_bounding_client_rect().width() - PADDING;
+        let width = el("field-width").get_bounding_client_rect().width() - PADDING;
         if width <= 0.0 || width == self.hints.wrap.width {
             return false;
         }
-        el("editor")
-            .style()
-            .set_property("--wrap-width", &format!("{width}px"))
-            .unwrap();
+        // Set on each layer. On the editor it would style the whole field again.
+        for id in ["paint", "selection", "ruler", "folds"] {
+            el(id)
+                .style()
+                .set_property("--wrap-width", &format!("{width}px"))
+                .unwrap();
+        }
         // Without equal letters only a line of nothing wider than these is known to fit.
         let ruler = el("ruler");
-        let measure = |letter: char| {
-            ruler.set_inner_html(&format!("<span>{}</span>", letter.to_string().repeat(100)));
-            let span = ruler.first_element_child().unwrap();
+        let samples = ['W', '@', '%', 'i', '.', '–', 'ø', 'Ð', 'ÿ'];
+        ruler.set_inner_html(
+            &samples
+                .map(|letter| format!("<div><span>{}</span></div>", letter.to_string().repeat(100)))
+                .concat(),
+        );
+        let spans = ruler.query_selector_all("span").unwrap();
+        let widths: [f64; 9] = std::array::from_fn(|i| {
+            let span: HtmlElement = spans.item(i as u32).unwrap().unchecked_into();
             span.get_bounding_client_rect().width() / 100.0
-        };
-        let widths = ['W', '@', '%', 'i', '.', 'ø', 'Ð', 'ÿ'].map(measure);
+        });
+        // The first width goes to the field at once. After that a drag must not wait for it.
+        let first = self.hints.wrap.width == 0.0;
         let letter = widths.iter().fold(1.0_f64, |a, b| a.max(*b));
         let columns = width / letter;
         self.hints.wrap.width = width;
@@ -636,13 +661,94 @@ impl Ui {
         // The browser rounds every letter a little, so a width that ends at a column is left to it.
         let near = (columns - columns.round()).abs() * letter < 0.05 + columns * 0.0002;
         self.hints.wrap.even = !near && widths.iter().all(|w| (letter - w).abs() < 0.001);
+        if self.hints.wrap.even {
+            // The signs do not depend on the width, so one look is enough.
+            let agrees = match self.hints.agrees {
+                Some(agrees) => agrees,
+                None => self.agrees(letter),
+            };
+            self.hints.agrees = Some(agrees);
+            self.hints.wrap.even = agrees;
+        }
         let rows = self.source.rows();
         self.hints.wrap.rows = rows;
         let measured = self.extra_lines(0..rows);
+        self.hints.wrap.lags = !first;
+        el("editor")
+            .class_list()
+            .toggle_with_force("lagging", !first)
+            .unwrap();
+        if first {
+            self.widen_field();
+        }
         self.hints.wrap.tall = super::super::Tall::default()
             .replace(0..0, 0, &measured)
             .into();
         true
+    }
+
+    // Browsers do not all break lines at the same signs. Where this one differs it measures
+    // every line. In eight columns each word takes a line less if it breaks at its signs.
+    fn agrees(&self, letter: f64) -> bool {
+        const COLUMNS: usize = 8;
+        let signs: Vec<char> = ('!'..='~')
+            .filter(|c| !c.is_ascii_alphanumeric())
+            .chain(['a', '1', 'æ', '–'])
+            .collect();
+        let mut words = Vec::new();
+        for &before in &signs {
+            let earlier: &[char] = match before {
+                '-' => &['a', '1', ')', '"', '!', 'æ'],
+                _ => &['a'],
+            };
+            for &first in earlier {
+                for &after in &signs {
+                    words.push(format!("aaaa {first}{before}{after}zzzzzz"));
+                }
+            }
+        }
+        let expected: Vec<_> = words
+            .iter()
+            .filter_map(|word| Some((word, super::super::wrapped_lines(word, COLUMNS)?)))
+            .collect();
+        let ruler = el("ruler");
+        let width = ruler.style().get_property_value("--wrap-width").unwrap();
+        let narrow = format!("{}px", letter * (COLUMNS as f64 + 0.5));
+        ruler.style().set_property("--wrap-width", &narrow).unwrap();
+        let html = expected
+            .iter()
+            .map(|(word, _)| format!("<div>{}</div>", escape(word)));
+        ruler.set_inner_html(&html.collect::<String>());
+        let height = line_height();
+        let mut shown = ruler.first_element_child();
+        let same = expected.iter().all(|(_, lines)| {
+            let word: HtmlElement = shown.take().unwrap().unchecked_into();
+            shown = word.next_element_sibling();
+            word.offset_height() / height == *lines
+        });
+        ruler.set_inner_html("");
+        ruler.style().set_property("--wrap-width", &width).unwrap();
+        same
+    }
+
+    fn widen_field(&self) {
+        let width = self.hints.wrap.width + PADDING;
+        el("script")
+            .style()
+            .set_property("width", &format!("{width}px"))
+            .unwrap();
+    }
+
+    /// Gives the field the width that Rust already shows, once the drag ends or the user acts.
+    pub(super) fn settle(&mut self) {
+        if !std::mem::take(&mut self.hints.wrap.lags) {
+            return;
+        }
+        el("editor").class_list().remove_1("lagging").unwrap();
+        self.widen_field();
+        self.fit();
+        self.align(self.source.row(self.source.byte(head())));
+        self.draw_selection();
     }
 
     /// Measures the rows an edit changed. Says whether any row moved.
@@ -734,7 +840,6 @@ impl Ui {
     /// Gives the field the width of its longest line where the browser cannot do it.
     pub(super) fn widen(&self) {
         if self.hints.wrap.on {
-            el("script").style().remove_property("width").unwrap();
             return;
         }
         if web_sys::css::supports_with_value("field-sizing", "content").unwrap_or(false) {
@@ -1278,6 +1383,11 @@ pub(super) fn mount() {
     for name in ["pointerdown", "pointermove"] {
         listen(&editor, name, move |event: MouseEvent| {
             UI.with_borrow_mut(|ui| {
+                // The browser finds the place of a click before the event, so the field must
+                // have its width when the pointer comes. The splitter's own drag passes too.
+                if !super::resizing() {
+                    ui.settle();
+                }
                 if name == "pointerdown" {
                     ui.hints.keyed = false;
                     ui.hints.goal = None;
@@ -1290,6 +1400,7 @@ pub(super) fn mount() {
         // A key can also run a command that needs the workbench state.
         let _ = UI.try_with(|ui| {
             if let Ok(mut ui) = ui.try_borrow_mut() {
+                ui.settle();
                 ui.hints.keyed = true;
                 let caret = head();
                 if !ui.hints.gaps.is_empty() {

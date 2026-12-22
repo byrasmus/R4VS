@@ -1,5 +1,14 @@
 import type {ITerminalOptions, Terminal} from '@xterm/xterm';
-import init, {receive, grid_resized, source_resized, mount, mount_zoom, plot_resized, restyle} from './r4vs_ui.js';
+import init, {
+  receive,
+  grid_resized,
+  source_resized,
+  source_settled,
+  mount,
+  mount_zoom,
+  plot_resized,
+  restyle
+} from './r4vs_ui.js';
 
 type Bytes = Uint8Array<ArrayBuffer>;
 type Send = (action: string, options?: object) => void;
@@ -280,7 +289,13 @@ try {
   } else {
     mount();
     new ResizeObserver(grid_resized).observe(el('grid'));
-    new ResizeObserver(source_resized).observe(el('source-sheet'));
+    // Rust shows the new width at once. The field, which nobody sees, follows when the drag rests.
+    let rest: number | undefined;
+    new ResizeObserver(() => {
+      source_resized();
+      clearTimeout(rest);
+      rest = window.setTimeout(source_settled, 150);
+    }).observe(el('source-sheet'));
     new ResizeObserver(() => plot_resized('pane')).observe(el('plot-canvas'));
     el('restart-terminal').onclick = window.r4vsTerminal;
   }

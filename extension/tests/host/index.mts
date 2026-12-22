@@ -906,8 +906,18 @@ export async function run() {
     await removed;
     const remaining = await settledPlots();
     assert.equal(remaining.total, 1);
-    const remove = (plot: number) =>
-      invoke('r4vs_remove_plot', {input: {session, plot}, toolInvocationToken: undefined});
+    // Plots can start a redraw at any moment, and a busy R refuses without queueing anything.
+    const remove = async (plot: number) => {
+      const deadline = Date.now() + 10000;
+      for (;;) {
+        try {
+          return await invoke('r4vs_remove_plot', {input: {session, plot}, toolInvocationToken: undefined});
+        } catch (error) {
+          if (!/R is busy/.test(String(error)) || Date.now() > deadline) throw error;
+          await settledPlots();
+        }
+      }
+    };
     await assert.rejects(remove(pair.plot), /changed plot/);
     await remove(remaining.plot);
     const empty = await status();

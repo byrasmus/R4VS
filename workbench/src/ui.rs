@@ -825,6 +825,14 @@ pub fn source_resized() {
 }
 
 #[wasm_bindgen]
+pub fn source_settled() {
+    // A drag can rest with the button held. It settles when the button is released.
+    if !resizing() {
+        UI.with_borrow_mut(Ui::settle);
+    }
+}
+
+#[wasm_bindgen]
 pub fn restyle() {
     UI.with_borrow_mut(Ui::restyle);
 }
@@ -3521,7 +3529,7 @@ fn splitters() {
     listen(&win, "mousemove", move |e: MouseEvent| {
         if let Some(prop) = desk.get_attribute("data-resize") {
             if e.buttons() == 0 {
-                desk.remove_attribute("data-resize").unwrap();
+                release();
                 return;
             }
             let value = if prop == "--width" {
@@ -3532,9 +3540,18 @@ fn splitters() {
             adjust(&prop, value);
         }
     });
-    listen(&win, "mouseup", |_: MouseEvent| {
-        el("desk").remove_attribute("data-resize").unwrap()
-    });
+    listen(&win, "mouseup", |_: MouseEvent| release());
+}
+
+fn resizing() -> bool {
+    el("desk").has_attribute("data-resize")
+}
+
+fn release() {
+    if resizing() {
+        el("desk").remove_attribute("data-resize").unwrap();
+        UI.with_borrow_mut(Ui::settle);
+    }
 }
 fn adjust(prop: &str, value: i32) {
     let size = if prop == "--width" {

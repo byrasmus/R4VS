@@ -2533,6 +2533,99 @@ test('Long lines wrap where the field breaks them and every layer follows', asyn
   await clicks('kort', 'ende');
 });
 
+test('A drag wraps the shown text at once and the field follows a key, a click or a rest', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  await post({type: 'document', text: ('ord '.repeat(80) + '\n').repeat(30), crlf: false, version: 1});
+  await post({
+    ...{type: 'typography', lineHeight: 0, letterSpacing: 0, tabSize: 4, lineNumbers: 'on', wordWrapColumn: 80},
+    ...{wordWrap: 'on', cursorStyle: 'line', cursorBlinking: 'blink', cursorWidth: 0, terminal: {}}
+  });
+  const script = page.locator('#script');
+  await expect(page.locator('#paint')).toContainText('ord');
+  await script.evaluate((e: HTMLTextAreaElement) => (e.focus(), e.setSelectionRange(4, 7)));
+  for (const act of ['key', 'pointer', 'rest']) {
+    const seen = await page.evaluate(async act => {
+      const el = (id: string) => document.getElementById(id)!;
+      const frame = () => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve)));
+      const widths = () => [el('script').clientWidth, Math.round(el('paint').getBoundingClientRect().width)];
+      const before = widths();
+      const margin = parseFloat(el('editor').style.marginRight || '0') + 60;
+      el('editor').style.marginRight = margin + 'px';
+      await frame();
+      const during = widths();
+      const marked = el('selection').querySelector('mark')?.textContent;
+      if (act === 'key') el('script').dispatchEvent(new KeyboardEvent('keydown', {key: 'Shift', bubbles: true}));
+      if (act === 'pointer') el('script').dispatchEvent(new PointerEvent('pointerdown', {bubbles: true}));
+      if (act === 'rest') await new Promise(resolve => setTimeout(resolve, 400));
+      return {before, during, marked, after: widths(), lagging: el('editor').classList.contains('lagging')};
+    }, act);
+    expect(seen.during, act).toEqual([seen.before[0], seen.before[1]! - 60]);
+    expect(seen.after, act).toEqual([seen.before[0]! - 60, seen.during[1]]);
+    expect([seen.marked, seen.lagging], act).toEqual(['ord', false]);
+  }
+});
+
+test('A click right after a resize lands where the text is shown', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const words = Array.from({length: 400}, (_, i) => 'ord' + i).join(' ');
+  await post({type: 'document', text: words, crlf: false, kind: 'markdown', version: 1});
+  await post({
+    ...{type: 'typography', lineHeight: 0, letterSpacing: 0, tabSize: 4, lineNumbers: 'on', wordWrapColumn: 80},
+    ...{wordWrap: 'on', cursorStyle: 'line', cursorBlinking: 'blink', cursorWidth: 0, terminal: {}}
+  });
+  await expect(page.locator('#paint')).toContainText('ord9');
+  const lagging = () => page.locator('#editor').evaluate(e => e.classList.contains('lagging'));
+  for (const [i, word] of ['ord75', 'ord85', 'ord95'].entries()) {
+    // Hold the timer, so only the pointer can settle the field.
+    const place = await page.evaluate(
+      async ([margin, word]) => {
+        window.setTimeout = ((real: typeof setTimeout) => (f: () => void, ms?: number) =>
+          ms === 150 ? 0 : real(f, ms))(window.setTimeout) as typeof setTimeout;
+        document.getElementById('editor')!.style.marginRight = margin;
+        await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve)));
+        const paint = document.getElementById('paint')!;
+        const walk = document.createTreeWalker(paint, NodeFilter.SHOW_TEXT);
+        for (let node = walk.nextNode(); node; node = walk.nextNode()) {
+          const at = (node.textContent + ' ').indexOf(word + ' ');
+          if (at < 0) continue;
+          const range = document.createRange();
+          range.setStart(node, at + 2);
+          range.setEnd(node, at + 3);
+          const box = range.getBoundingClientRect();
+          return {x: box.left + 1, y: box.top + box.height / 2};
+        }
+        throw new Error('Word not shown');
+      },
+      [(i + 1) * 70 + 'px', word] as const
+    );
+    expect(await lagging(), word).toBe(true);
+    await page.mouse.move(place.x, place.y);
+    expect(await lagging(), word).toBe(false);
+    await page.mouse.click(place.x, place.y);
+    const caret = await page.locator('#script').evaluate((e: HTMLTextAreaElement) => e.selectionStart);
+    expect(caret, word).toBe(words.indexOf(word + ' ') + 2);
+  }
+});
+
+test('The field waits for a splitter that is held still', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  await post({type: 'document', text: 'ord '.repeat(400), crlf: false, kind: 'markdown', version: 1});
+  await post({
+    ...{type: 'typography', lineHeight: 0, letterSpacing: 0, tabSize: 4, lineNumbers: 'on', wordWrapColumn: 80},
+    ...{wordWrap: 'on', cursorStyle: 'line', cursorBlinking: 'blink', cursorWidth: 0, terminal: {}}
+  });
+  await expect(page.locator('#paint')).toContainText('ord');
+  const lagging = () => page.locator('#editor').evaluate(e => e.classList.contains('lagging'));
+  const handle = (await page.locator('#split-x').boundingBox())!;
+  await page.mouse.move(handle.x + handle.width / 2, handle.y + 60);
+  await page.mouse.down();
+  await page.mouse.move(handle.x - 80, handle.y + 60, {steps: 4});
+  await page.waitForTimeout(400);
+  expect(await lagging(), 'held').toBe(true);
+  await page.mouse.up();
+  expect(await lagging(), 'released').toBe(false);
+});
+
 test('Rust wraps plain text exactly where the browser does', async ({page}) => {
   const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
   await page.addStyleTag({content: ':root { --vscode-editor-font-family: Consolas, "Courier New", monospace; }'});
@@ -2546,7 +2639,13 @@ test('Rust wraps plain text exactly where the browser does', async ({page}) => {
     '`kode`',
     'x'.repeat(130),
     'É:',
-    '50%'
+    '50%',
+    'e-mail',
+    '2020-12-22',
+    '<-',
+    'x[1](y)',
+    '|>',
+    '–'
   ];
   const lines = Array.from({length: 300}, (_, i) =>
     Array.from({length: 5 + (i % 23)}, (_, k) => parts[(i * 7 + k * k * 3) % parts.length]).join(i % 5 ? ' ' : '  ')

@@ -987,40 +987,62 @@ struct Gaps {
     tall: std::rc::Rc<Tall>,
 }
 
-/// The lines a text takes when it wraps at a number of equally wide columns, like the browser
-/// breaks it. None when the text holds something this does not know how to break or how wide
-/// it is, such as a hyphen, a tab or an emoji.
-fn wrapped_lines(text: &str, columns: usize) -> Option<i32> {
-    let letter =
-        |c: char| c.is_ascii_alphanumeric() || matches!(c, 'À'..='Ö' | 'Ø'..='ö' | 'ø'..='ÿ');
-    let plain = |c: char| ",.:;'\"".contains(c);
-    let (mut lines, mut column, mut word) = (1, 0, 0);
-    // The browser never breaks at these signs when they stand alone among letters.
-    let (mut before, mut sign) = (' ', false);
-    for c in text.chars().chain([' ']) {
-        let known = c == ' ' || letter(c);
-        if !known && !plain(c) && !"()`*_=#<>+$%&@^~\\[]{".contains(c) {
-            return None;
-        }
-        let alone = known || plain(c);
-        if sign && !alone || !alone && before != ' ' && !letter(before) {
-            return None;
-        }
-        (before, sign) = (c, !alone);
-        if c != ' ' {
-            word += 1;
-            continue;
-        }
-        if word > 0 && column + word > columns {
-            lines += usize::from(column > 0) + (word - 1) / columns;
-            column = (word - 1) % columns + 1;
-        } else {
-            column += word;
-        }
-        // Spaces hang at the end of a line and never start the next one.
-        column += 1;
-        word = 0;
+fn latin(c: char) -> bool {
+    matches!(c, 'À'..='Ö' | 'Ø'..='ö' | 'ø'..='ÿ')
+}
+
+/// Whether Chromium may break a line between two characters inside a word. The one before
+/// them decides only for a hyphen, as in 2020-12 and -5.
+fn breaks(earlier: char, before: char, after: char) -> bool {
+    match (before, after) {
+        ('-', '0'..='9') => earlier.is_ascii_alphanumeric(),
+        ('-', c) if latin(c) => earlier != ' ',
+        ('-', c) => !"!$),./:;?]}".contains(c),
+        ('?', c) => !"!\"'),./:;?]}".contains(c),
+        ('!' | '|' | '}' | '/', c) if latin(c) => true,
+        (_, '(' | '<' | '[' | '{') => "!|}\"#%&)*+,.:;=>\\]~".contains(before),
+        _ => false,
     }
+}
+
+/// The lines a text takes when it wraps at a number of equally wide columns, like the browser
+/// breaks it. None when the text holds a character whose width or breaks this does not know,
+/// such as a tab or an emoji.
+fn wrapped_lines(text: &str, columns: usize) -> Option<i32> {
+    let (mut lines, mut column, mut part) = (1, 0, 0);
+    let mut place = |part: usize, column: &mut usize| {
+        if part > 0 && *column + part > columns {
+            lines += usize::from(*column > 0) + (part - 1) / columns;
+            *column = (part - 1) % columns + 1;
+        } else {
+            *column += part;
+        }
+    };
+    let (mut earlier, mut before) = (' ', ' ');
+    for c in text.chars() {
+        if c == ' ' {
+            place(part, &mut column);
+            part = 0;
+            // Spaces hang at the end of a line and never start the next one.
+            column += 1;
+        } else {
+            let dash = c == '–' && before == ' ';
+            if !c.is_ascii_graphic() && !latin(c) && !dash || before == '–' {
+                return None;
+            }
+            if before != ' ' && breaks(earlier, before, c) {
+                place(part, &mut column);
+                // A long part can leave its hyphen first on a line, where it may hold on to the next.
+                if before == '-' && part > columns && column == 1 {
+                    return None;
+                }
+                part = 0;
+            }
+            part += 1;
+        }
+        (earlier, before) = (before, c);
+    }
+    place(part, &mut column);
     lines.try_into().ok()
 }
 
@@ -1170,7 +1192,18 @@ mod tests {
         // A long word starts on its own line and fills the lines after it.
         assert_eq!(lines("og enogtyvebogstaverlang"), Some(4));
         assert_eq!(lines("tyvebogstaverialt.kk"), Some(2));
-        for text in ["a-b", "\tx", "🌊", "((x))", "x%>%y", "漢"] {
+        // A hyphen ends a part, but a sign before a number stays with it.
+        assert_eq!(
+            [lines("enogtyve-to"), lines("12345678 -5")],
+            [Some(2), Some(2)]
+        );
+        assert_eq!(
+            [lines("abc 2020-12"), lines("mean(x)[1:2]")],
+            [Some(2), Some(2)]
+        );
+        assert_eq!(lines("ti tegn – ja"), Some(2));
+        assert_eq!(lines("-ærøognogle"), Some(2));
+        for text in ["\tx", "🌊", "1–2", "漢", "tibogstave-x"] {
             assert_eq!(lines(text), None, "{text}");
         }
     }

@@ -285,7 +285,7 @@ function drawFile(root: vscode.Uri, file: string, scale: number, started: (child
 type Plot = {id: string; png?: Uint8Array; size?: PlotSize; command: Command; shared: boolean};
 // Each view shows the selected plot at its own size. Pane images stay with their plot for navigation.
 type PlotView = 'pane' | 'zoom' | 'preview';
-const sameSize = (a: PlotSize | undefined, b: PlotSize) =>
+const sameSize = (a: PlotSize | Result['render'], b: PlotSize) =>
   a?.width === b.width && a.height === b.height && a.scale === b.scale && a.colors?.join() === b.colors?.join();
 export function checkPlotSize(size: PlotSize) {
   if (
@@ -625,11 +625,12 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   private plots: Plot[] = [];
   private plotIndex = -1;
   private plotSizes = new Map<PlotView, PlotSize>();
+  private paneRender?: {plot: Plot; size: PlotSize; image: Promise<Uint8Array>};
   private plotViews = new Map<'zoom' | 'preview', {plot: Plot; png: Uint8Array; size: PlotSize}>();
   private rendering = false;
   private renderAgain = false;
   // A render that failed for a reason other than busy is retried only for another plot or size.
-  private failedRender = '';
+  private failedRender?: {id: string; size: PlotSize};
   private previewPanel?: vscode.WebviewPanel;
   private zoom?: vscode.WebviewPanel;
   // Local buttons bind to the image. Model approvals also expire on intervening R code.
@@ -892,15 +893,21 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     return this.plots[this.plotIndex] && this.revision;
   }
 
+  private paneImage(plot: Plot) {
+    const pane = this.plotSizes.get('pane');
+    return !pane || sameSize(plot.size, pane) ? plot.png : undefined;
+  }
+
   private plotMessage() {
     const plot = this.plots[this.plotIndex];
+    const png = plot && this.paneImage(plot);
     return {
       type: 'plot',
       page: this.plotIndex + 1,
       total: this.plots.length,
       id: plot && this.selectionRevision,
-      png: plot?.png,
-      shared: plot?.shared ?? false
+      png,
+      shared: Boolean(png && plot?.shared)
     };
   }
 
@@ -931,6 +938,12 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     if (this.plotSizes.has('preview')) void this.previewPanel?.webview.postMessage(this.viewMessage('preview', keep));
   }
 
+  private async replay(plot: Plot, size: PlotSize, doc: vscode.TextDocument, pane: boolean) {
+    const {image, render, error} = await this.run({render: {plot: plot.id, ...size, pane}}, doc, this.state.session);
+    if (error || !image || !sameSize(render, size)) throw new Error(error ?? 'R returned no matching plot image.');
+    return image;
+  }
+
   // R replays the selected plot for each view whose size changed. One render runs at a
   // time and the latest requested size wins. A busy session keeps the last image.
   private renderPlots() {
@@ -949,30 +962,32 @@ export class Workbench implements vscode.CustomTextEditorProvider {
           for (const [view, size] of this.plotSizes) {
             const plot = this.plots[this.plotIndex];
             if (!plot) return;
-            const shown = view === 'pane' ? plot.png && {plot, size: plot.size} : this.plotViews.get(view);
-            if (shown?.plot === plot && sameSize(shown.size, size)) continue;
-            const attempt = JSON.stringify([plot.id, view, size]);
-            if (attempt === this.failedRender) continue;
-            const current = () => plot === this.plots[this.plotIndex] && sameSize(this.plotSizes.get(view), size);
-            const reply = await this.run(
-              {render: {plot: plot.id, ...size, pane: view === 'pane'}},
-              doc,
-              this.state.session
-            ).catch(error => {
-              if (!current()) return;
-              if (!/busy/i.test(String(error))) this.failedRender = attempt;
-              throw error;
-            });
-            if (!reply || !current()) continue;
-            const {image, render, error} = reply;
-            if (error || !image || render?.width !== size.width || render.height !== size.height) {
-              this.failedRender = attempt;
-              throw new Error(error ?? 'R returned no plot image.');
+            if (view === 'pane') {
+              if (this.paneImage(plot)) continue;
+            } else {
+              const shown = this.plotViews.get(view);
+              if (shown?.plot === plot && sameSize(shown.size, size)) continue;
             }
-            this.failedRender = '';
+            if (this.failedRender?.id === plot.id && this.failedRender.size === size) continue;
+            const current = () => plot === this.plots[this.plotIndex] && this.plotSizes.get(view) === size;
+            const pending = this.replay(plot, size, doc, view === 'pane');
+            if (view === 'pane') this.paneRender = {plot, size, image: pending};
+            let image;
+            try {
+              image = await pending;
+            } catch (error) {
+              if (!current()) continue;
+              if (!/busy/i.test(String(error))) this.failedRender = {id: plot.id, size};
+              throw error;
+            } finally {
+              if (view === 'pane') this.paneRender = undefined;
+            }
+            if (!current()) continue;
+            this.failedRender = undefined;
             if (view === 'pane') {
               plot.png = image;
               plot.size = size;
+              plot.shared = false;
               this.broadcast(this.plotMessage());
             } else {
               this.plotViews.set(view, {plot, png: image, size});
@@ -984,7 +999,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
         // Execution has priority. The finished run renders again at the latest size.
         const text = error instanceof Error ? error.message : String(error);
         if (!/busy/i.test(text)) this.broadcast({type: 'plotStatus', text});
-        else if (!this.plots[this.plotIndex]?.png)
+        else if (!this.plotMessage().png)
           this.broadcast({type: 'plotStatus', text: 'Waiting for R to finish before drawing this page…'});
       } finally {
         this.rendering = false;
@@ -993,11 +1008,18 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   }
 
   private resizePlot(view: PlotView, size: PlotSize | undefined) {
-    if (size) this.plotSizes.set(view, checkPlotSize(size));
-    else {
+    const plot = this.plots[this.plotIndex];
+    const waiting = view === 'pane' && plot && !this.paneImage(plot);
+    if (size) {
+      const checked = checkPlotSize(size);
+      // Repeated layout notifications preserve the target. Leaving and returning expires it.
+      if (!sameSize(this.plotSizes.get(view), checked)) this.plotSizes.set(view, checked);
+    } else {
       this.plotSizes.delete(view);
       if (view !== 'pane') this.plotViews.delete(view);
     }
+    // Returning to the original theme can make a withheld PNG usable without another replay.
+    if (waiting && this.paneImage(plot)) this.broadcast(this.plotMessage());
     if (view !== 'pane') this.showViews(true);
     this.renderPlots();
   }
@@ -1153,24 +1175,6 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     return {index, page: index + 1, total: this.plots.length, code: available ? plot.command.text : undefined};
   }
 
-  // Draw a page that has no image yet at the pane size, or at the last drawn size.
-  private async draw(plot: Plot) {
-    const size = this.plotSizes.get('pane') ?? this.plots.findLast(p => p.size)?.size;
-    const doc = [...this.panels.values()].find(this.belongs);
-    if (!size || !doc) throw new Error('Open Plots to draw this page.');
-    const {image, render, error} = await this.run(
-      {render: {plot: plot.id, ...size, pane: false}},
-      doc,
-      this.state.session
-    );
-    if (error || !image || render?.width !== size.width || render.height !== size.height)
-      throw new Error(error ?? 'R returned no plot image.');
-    plot.png ??= image;
-    plot.size ??= size;
-    if (plot === this.plots[this.plotIndex]) this.broadcast(this.plotMessage());
-    return plot.png;
-  }
-
   async inspectPlot(move: 'previous' | 'next' | undefined, includeCode: boolean, recheck: () => void) {
     const {index, page, total, code: shared} = this.plotTarget(move);
     if (includeCode && !shared)
@@ -1178,7 +1182,18 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     const plot = this.plots[index]!;
     const revision = this.plotId;
     // Draw before selecting, so the pane reuses this image instead of drawing it again.
-    const bytes = plot.png ?? (await this.draw(plot));
+    let bytes = this.paneImage(plot);
+    const pane = this.plotSizes.get('pane');
+    const size = pane ?? plot.size ?? this.plots.findLast(p => p.size)?.size;
+    if (!bytes) {
+      const doc = [...this.panels.values()].find(this.belongs);
+      if (!size || !doc) throw new Error('Open Plots to draw this page.');
+      const pending = this.paneRender;
+      bytes = await (pending?.plot === plot && pending.size === pane
+        ? pending.image
+        : this.replay(plot, size, doc, false));
+      if (this.plotSizes.get('pane') !== pane) throw new Error('Plot size or theme changed. Nothing was shared.');
+    }
     if (this.plotId !== revision || this.plots[index] !== plot)
       throw new Error('The plot has changed. Nothing was shared.');
     // Drawing can take long enough for the session, approval or sharing to change.
@@ -1186,8 +1201,12 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     // Console sharing or the Console history may also have changed while drawing.
     const {code} = this.plotTarget(move);
     if (includeCode && !code) throw new Error('Drawing command no longer shared. Nothing was shared.');
+    const changed = plot.png !== bytes;
+    plot.png = bytes;
+    plot.size = size;
     plot.shared = true;
     if (move) this.selectPlot(index);
+    else if (changed) this.broadcast(this.plotMessage());
     else this.broadcast({type: 'shared', id: this.selectionRevision});
     const image = vscode.LanguageModelDataPart.image(bytes, 'image/png');
     return new vscode.LanguageModelToolResult([
@@ -2333,7 +2352,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     this.plots = [];
     this.plotIndex = -1;
     this.plotViews.clear();
-    this.failedRender = '';
+    this.failedRender = undefined;
     this.broadcast(this.plotMessage());
     this.showViews();
     if (keep === 'restart') this.log({type: 'output', text: 'Restarting R session…'});

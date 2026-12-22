@@ -685,7 +685,7 @@ export async function run() {
     try {
       pages.panels.set(pagePanel, await vscode.workspace.openTextDocument({content: 'plot(1)'}));
       const shared = pages.inspectPlot('previous', false, allowed);
-      draw.resolve({count: 0, image: Buffer.from('p1'), render: {width: 7, height: 5}});
+      draw.resolve({count: 0, image: Buffer.from('p1'), render: {width: 7, height: 5, scale: 1}});
       const drawn = await shared;
       assert.equal(Buffer.from(drawn.content[1].data).toString(), 'p1');
       assert.deepEqual(renders, [{plot: 'p1', width: 7, height: 5, scale: 1, pane: false}]);
@@ -704,7 +704,7 @@ export async function run() {
       );
       // Returning to p4 must not revive the approval for its previous page.
       await pages.plotAction({action: 'prev', id: pages.plotMessage().id}, pagePanel);
-      draw.resolve({count: 0, image: Buffer.from('p3'), render: {width: 7, height: 5}});
+      draw.resolve({count: 0, image: Buffer.from('p3'), render: {width: 7, height: 5, scale: 1}});
       await assert.rejects(stale, /plot has changed. Nothing was shared/);
       assert.equal(pages.currentPlot().id, 'p4');
       assert.equal(pages.plots[2].shared, false);
@@ -721,7 +721,7 @@ export async function run() {
       const revoked = pages.inspectPlot('previous', false, () => {
         throw new Error('Sharing revoked');
       });
-      draw.resolve({count: 0, image: Buffer.from('p6'), render: {width: 7, height: 5}});
+      draw.resolve({count: 0, image: Buffer.from('p6'), render: {width: 7, height: 5, scale: 1}});
       await assert.rejects(revoked, /Sharing revoked/);
       assert.equal(pages.plotTarget().page, pages.plotTarget().total, 'a revoked share keeps the selection');
       // A plot keeps the theme R drew it with, so a pane in another theme draws it again.
@@ -778,7 +778,7 @@ export async function run() {
       obsolete.reject(new Error('Previous theme failed'));
       await new Promise(resolve => setImmediate(resolve));
       assert.deepEqual(renders.at(-1), {plot: 'p7', ...size, colors, pane: false});
-      draw.resolve({image: Buffer.from('new theme'), render: size});
+      draw.resolve({image: Buffer.from('new theme'), render: {...size, colors}});
       await new Promise(resolve => setImmediate(resolve));
       assert.equal(pages.viewMessage('zoom').png.toString(), 'new theme');
       pages.resizePlot('zoom', undefined);
@@ -802,6 +802,72 @@ export async function run() {
       draw.resolve({image: Buffer.from('recovered'), render: size});
       await new Promise(resolve => setImmediate(resolve));
       assert.equal(pages.viewMessage('zoom').png.toString(), 'recovered');
+      pages.resizePlot('zoom', undefined);
+      // The first PNG can arrive at R's default size and colours before the pane redraw.
+      draw = Promise.withResolvers<Json>();
+      pages.resizePlot('pane', {...size, colors});
+      draw.resolve({image: Buffer.from('initial'), render: {...size, colors}});
+      await new Promise(resolve => setImmediate(resolve));
+      draw = Promise.withResolvers<Json>();
+      pages.update({count: 0, plot: 'first', render: {...size, colors: null}}, Buffer.from('white'), command);
+      assert.equal(pages.plotMessage().png, undefined, 'never flash the white fallback');
+      const currentTheme = pages.inspectPlot(undefined, false, allowed);
+      pages.resizePlot('pane', {...size, colors});
+      draw.resolve({image: Buffer.from('dark'), render: {...size, colors}});
+      const visible = await currentTheme;
+      assert.equal(pages.plotMessage().png.toString(), 'dark');
+      assert.equal(visible.content[1].data.buffer, pages.plotMessage().png.buffer);
+      assert.equal(visible.content[1].data.byteOffset, pages.plotMessage().png.byteOffset);
+      assert.equal(Buffer.from(visible.content[1].data).toString(), 'dark');
+      assert.equal(pages.plotMessage().shared, true);
+      // A new theme supersedes a pending image, including a cached historical page.
+      draw = Promise.withResolvers<Json>();
+      pages.resizePlot('pane', size);
+      const outdated = pages.inspectPlot(undefined, false, allowed);
+      pages.resizePlot('pane', {...size, colors});
+      pages.resizePlot('pane', size);
+      assert.equal(pages.plotMessage().shared, false);
+      const previousTheme = draw;
+      draw = Promise.withResolvers<Json>();
+      previousTheme.resolve({image: Buffer.from('obsolete'), render: size});
+      await assert.rejects(outdated, /theme changed/);
+      assert.equal(pages.plotMessage().png, undefined);
+      draw.resolve({image: Buffer.from('light'), render: size});
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(pages.plotMessage().shared, false);
+      assert.equal(pages.plotMessage().png.toString(), 'light');
+      draw = Promise.withResolvers<Json>();
+      const wrongTheme = pages.inspectPlot('previous', false, allowed);
+      draw.resolve({image: Buffer.from('wrong'), render: {...size, colors}});
+      await assert.rejects(wrongTheme, /no matching plot image/);
+      assert.equal(pages.plotMessage().png.toString(), 'light');
+      draw = Promise.withResolvers<Json>();
+      const historical = pages.inspectPlot('previous', false, allowed);
+      draw.resolve({image: Buffer.from('history in light'), render: size});
+      const updated = await historical;
+      assert.equal(Buffer.from(updated.content[1].data).toString(), 'history in light');
+      assert.equal(pages.plotMessage().png.toString(), 'history in light');
+      // Changing back before the reply must also finish Drawing plot in the webview.
+      const displayed: Json[] = [];
+      pages.broadcast = (message: Json) => {
+        if (message.type === 'plot') displayed.push(message.png?.toString());
+      };
+      draw = Promise.withResolvers<Json>();
+      pages.update({count: 0, plot: 'return', render: {...size, colors}}, Buffer.from('original'), command);
+      pages.resizePlot('pane', {...size, colors});
+      draw.resolve({image: Buffer.from('obsolete'), render: size});
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(displayed, [undefined, 'original']);
+      draw = Promise.withResolvers<Json>();
+      pages.resizePlot('pane', size);
+      draw.reject(new Error('Device unavailable'));
+      await new Promise(resolve => setImmediate(resolve));
+      pages.resizePlot('pane', {...size, colors});
+      draw = Promise.withResolvers<Json>();
+      pages.resizePlot('pane', size);
+      draw.resolve({image: Buffer.from('retry'), render: size});
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(displayed.at(-1), 'retry');
     } finally {
       pagePanel.dispose();
       // Status requires the workbench. VS Code may have shown an edited draft in front of it.

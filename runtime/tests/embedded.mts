@@ -114,7 +114,7 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
       assert.deepEqual(await read(), {v, session, id: execution, owner, running: true});
       return execution;
     }
-    async function interrupted(execution: number) {
+    async function afterStop(execution: number) {
       let reply = await read();
       // Some R builds service events during unwind. Polling is not completion.
       if (reply.running) {
@@ -122,7 +122,10 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
         reply = await read();
       }
       assert.equal(reply.id, execution);
-      assert.equal(reply.result.error, 'Interrupted');
+      return reply;
+    }
+    async function interrupted(execution: number) {
+      assert.equal((await afterStop(execution)).result.error, 'Interrupted');
     }
     const execution = await run(
       'x <- 42; cat("Browse[1]> \\n"); ans <- readline("Ø\\nSpørgsmål? "); browser(); cat(ans)'
@@ -268,7 +271,7 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     assert.match((await debugLine('c')).output, /\[1\] 41/);
     send('readline("private")', 'agent');
     assert.match((await read()).result.error, /No active Console/);
-    await t.test('a caught Stop preserves the socket and a second Stop releases it', async t => {
+    async function withSocket(signal: AbortSignal, check: (peer: Socket) => Promise<void>) {
       const server = createServer();
       let peer: Socket | undefined;
       try {
@@ -281,7 +284,15 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
         assert.equal((await read()).result.error, null);
         [peer] = await connected;
         assert.ok(peer);
-        t.signal.addEventListener('abort', () => peer?.destroy());
+        signal.addEventListener('abort', () => peer?.destroy());
+        await check(peer);
+      } finally {
+        peer?.destroy();
+        server.close();
+      }
+    }
+    await t.test('a caught Stop preserves the socket and a second Stop releases it', async t => {
+      await withSocket(t.signal, async peer => {
         const markers = peer[Symbol.asyncIterator]();
         const execution = await run(`local({
           on.exit(close(s))
@@ -310,10 +321,46 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
         assert.equal((await markers.next()).done, true);
         send('cat(Sys.getpid(), x)');
         assert.equal((await read()).output, ready.pid + ' 42');
+      });
+    });
+    send('cat(tempdir())');
+    const dir: string = (await read()).output;
+    async function stopAtMarker(name: string, code: string, signal: AbortSignal) {
+      const marker = Promise.withResolvers<void>();
+      const watcher = watch(dir, (_, file) => {
+        if (file === name) marker.resolve();
+      });
+      signal.addEventListener('abort', () => marker.resolve());
+      try {
+        const execution = await run(code);
+        await marker.promise;
+        signal.throwIfAborted();
+        const start = performance.now();
+        send({execution, owner, interrupt: true});
+        assert.ok((await read()).accepted);
+        return {execution, start};
       } finally {
-        peer?.destroy();
-        server.close();
+        watcher.close();
       }
+    }
+    await t.test('Stop releases a socket writer when the peer stops reading', async t => {
+      await withSocket(t.signal, async () => {
+        const {execution, start} = await stopAtMarker(
+          'blocked',
+          `local({
+            on.exit(close(s))
+            block <- raw(65536)
+            while (socketSelect(list(s), write = TRUE, timeout = 0)) writeBin(block, s)
+            file.create(file.path(tempdir(), "blocked"))
+            repeat writeBin(block, s)
+          })`,
+          t.signal
+        );
+        await interrupted(execution);
+        t.diagnostic('Writer Stop through R result ' + (performance.now() - start).toFixed(2) + ' ms');
+        send('cat(Sys.getpid(), x, as.integer(s) %in% as.integer(rownames(showConnections())))');
+        assert.equal((await read()).output, ready.pid + ' 42 FALSE');
+      });
     });
     const loop = await run('step <- 0L; repeat {step <- step + 1L; if (step == 1L) readline("ready?")}');
     assert.equal((await read()).prompt, 1);
@@ -420,8 +467,6 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     await t.test('manual Stop rolls back SQLite before returning to the same Console', async t => {
       send('cat(requireNamespace("RSQLite", quietly = TRUE))');
       if ((await read()).output !== 'TRUE') return t.skip('Requires RSQLite');
-      send('cat(tempdir())');
-      const dir = (await read()).output;
       const writes = new Map(
         ['test.sqlite-journal', 'other.sqlite-journal'].map(name => [name, Promise.withResolvers<void>()])
       );
@@ -471,6 +516,31 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
           (VALUES(1) UNION ALL SELECT x+1 FROM seq WHERE x<10000)
           SELECT x, (SELECT SUM(x) FROM seq), (SELECT count(*) FROM sums), (SELECT count(*) FROM other.sums) FROM sentinel")))`);
         assert.equal((await read()).output, ready.pid + ' 42 50005000 0 0');
+        await t.test('Stop releases a SQLite writer waiting on another connection', async t => {
+          const {execution, start} = await stopAtMarker(
+            'locked',
+            `local({
+            holder <- dbConnect(SQLite(), file.path(tempdir(), "test.sqlite"))
+            on.exit({ dbRollback(holder); dbDisconnect(holder); sqliteSetBusyHandler(con, NULL) })
+            dbBegin(holder)
+            dbExecute(holder, "INSERT INTO sums VALUES (17)")
+            sqliteSetBusyHandler(con, function(attempt) withCallingHandlers({
+              if (attempt == 0L) file.create(file.path(tempdir(), "locked"))
+              Sys.sleep(0.01) # back off between lock retries
+              1L
+            }, interrupt = function(e) cat("lock interrupted")))
+            dbExecute(con, "INSERT INTO sums VALUES (99)")
+          })`,
+            t.signal
+          );
+          const result = await afterStop(execution);
+          assert.equal(result.output, 'lock interrupted');
+          assert.match(result.result.error, /database is locked/);
+          t.diagnostic('SQLite Stop to lock error ' + (performance.now() - start).toFixed(2) + ' ms');
+          send(`invisible(dbExecute(con, "INSERT INTO sums VALUES (23)"))
+            cat(Sys.getpid(), dbGetQuery(con, "SELECT x FROM sentinel")$x, dbGetQuery(con, "SELECT n FROM sums")$n)`);
+          assert.equal((await read()).output, ready.pid + ' 42 23');
+        });
       } finally {
         watcher.close();
         send('dbDisconnect(con)');

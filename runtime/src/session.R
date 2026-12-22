@@ -578,7 +578,9 @@ function(input) {
   # The viewer library stops R only while it evaluates the line the supervisor names.
   disarm <- function() if (interruptible) .Call(routines()$disarm)
 
-  run <- function(command, line) {
+  # Instantiate this fixed dispatcher once per request. Reusing the closure can make R
+  # compile every branch on the second request, even for a single plot redraw.
+  dispatch <- quote(function(command, line) {
     source_line <- if (is.list(command)) command[["sourceLine"]]
     source <- !is.null(source_line)
     console <- source || (is.list(command) && !is.null(command$console))
@@ -796,7 +798,7 @@ function(input) {
       ))
     }
     send(body)
-  }
+  })
 
   interrupt <- tryCatch(.Call(routines()$interrupts, interactive()), error = conditionMessage)
   interruptible <- identical(interrupt, "")
@@ -813,7 +815,7 @@ function(input) {
       {
         if (interruptible && .Call(routines()$arm)) {
           send(encode(list(error = "Interrupted", count = object_count)))
-        } else run(jsonlite::parse_json(line), line)
+        } else eval(dispatch)(jsonlite::parse_json(line), line)
       },
       interrupt = function(e) {
         disarm()

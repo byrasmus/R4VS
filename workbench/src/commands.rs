@@ -10,6 +10,7 @@ pub(super) enum Operation {
     InsertChunk,
     Section { down: bool },
     Outline,
+    Fold { close: bool, all: bool },
     InsertAssignment,
     InsertPipe,
     CommentLines,
@@ -38,6 +39,7 @@ impl Operation {
                 | InsertChunk
                 | Section { .. }
                 | Outline
+                | Fold { .. }
         )
     }
 }
@@ -55,6 +57,34 @@ pub(super) const COMMANDS: &[(&str, Operation)] = {
         ("goToPrevSection", Section { down: false }),
         ("goToNextSection", Section { down: true }),
         ("toggleDocumentOutline", Outline),
+        (
+            "fold",
+            Fold {
+                close: true,
+                all: false,
+            },
+        ),
+        (
+            "foldAll",
+            Fold {
+                close: true,
+                all: true,
+            },
+        ),
+        (
+            "unfold",
+            Fold {
+                close: false,
+                all: false,
+            },
+        ),
+        (
+            "unfoldAll",
+            Fold {
+                close: false,
+                all: true,
+            },
+        ),
         ("insertAssignmentOperator", InsertAssignment),
         ("insertPipeOperator", InsertPipe),
         ("commentUncomment", CommentLines),

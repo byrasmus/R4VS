@@ -828,12 +828,25 @@ textarea {
     padding-bottom: 3px;
   }
 }
+#source-sheet {
+  position: absolute;
+  inset: 0 var(--outline) 0 var(--text);
+  overflow: auto;
+  overflow-anchor: none;
+}
+#source-page {
+  position: relative;
+  width: max-content;
+  min-width: 100%;
+  min-height: 100%;
+  overflow: clip;
+}
 #paint,
 #script,
 #selection,
 #gutter {
   position: absolute;
-  inset: 0 0 0 38px;
+  inset: 0 0 0 var(--text);
   padding: 6px 8px 12px 2px;
   overflow: hidden;
   white-space: pre;
@@ -848,7 +861,13 @@ textarea {
 #script {
   color: transparent;
   caret-color: var(--vscode-editorCursor-foreground, var(--fg));
-  overflow: auto;
+  /* The page takes its width from the longest line, the sheet scrolls. */
+  position: relative;
+  inset: 0 auto auto 0;
+  display: block;
+  width: auto;
+  min-width: 100%;
+  field-sizing: content;
   outline: none;
 }
 #script::selection {
@@ -865,6 +884,8 @@ textarea {
 }
 #editor {
   --outline: 0px;
+  /* Where the text starts, after the line numbers and a report's fold arrows. */
+  --text: 38px;
   isolation: isolate;
 }
 #chunk-bands,
@@ -873,9 +894,6 @@ textarea {
 }
 #editor.outlined {
   --outline: clamp(110px, 26%, 220px);
-}
-#script {
-  right: var(--outline);
 }
 #outline {
   position: absolute;
@@ -914,7 +932,7 @@ textarea {
 }
 #chunk-bands {
   position: absolute;
-  inset: 6px var(--outline) auto 38px;
+  inset: 6px var(--outline) auto var(--text);
   pointer-events: none;
 }
 #chunk-bands div {
@@ -986,7 +1004,7 @@ textarea {
   box-shadow: 0 0 0 0.5px var(--vscode-editorCursor-foreground, var(--fg));
   animation: caret 1s step-end infinite;
 }
-#script:not(:focus) ~ #selection .caret {
+#source-sheet:not(:focus-within) ~ #selection .caret {
   display: none;
 }
 /* Animating opacity would put everything above the caret on its own GPU layer. */
@@ -1005,9 +1023,66 @@ textarea {
 #editor .space {
   display: block;
 }
+.literate #editor {
+  --text: 50px;
+}
+#folds {
+  position: absolute;
+  inset: 6px calc(var(--outline) + 80px) auto 35px;
+  pointer-events: none;
+}
+#folds span {
+  position: absolute;
+  inset-inline: 0;
+}
+#folds button {
+  height: 100%;
+  color: var(--dim);
+  pointer-events: auto;
+}
+#folds span > button {
+  position: absolute;
+  width: 15px;
+  padding: 0;
+}
+#folds svg {
+  width: 11px;
+  height: 11px;
+}
+#folds [aria-expanded='false'] svg {
+  transform: rotate(-90deg);
+}
+#folds button:hover {
+  color: var(--fg);
+}
+/* The folded line again, unseen, to place the marker where its text ends. */
+#folds code {
+  position: absolute;
+  inset: 0 0 0 17px;
+  overflow: hidden;
+  font: var(--code);
+  white-space: pre;
+  color: var(--dim);
+  background: none;
+}
+#folds i {
+  margin-left: var(--left);
+  font-style: normal;
+  color: transparent;
+}
+#folds code button {
+  height: 14px;
+  margin: 0 4px;
+  padding: 0 6px;
+  line-height: 12px;
+  vertical-align: middle;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: var(--raised);
+}
 #chunk-outputs {
   position: absolute;
-  inset: 6px calc(var(--outline) + 14px) auto 38px;
+  inset: 6px calc(var(--outline) + 14px) auto var(--text);
 }
 #chunk-outputs section {
   position: absolute;

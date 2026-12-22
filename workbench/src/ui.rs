@@ -721,6 +721,8 @@ struct Ui {
     // The chunks left in a run of several and the command now running.
     queue: Option<Queue>,
     outputs: output::Outputs,
+    // UTF-16 offsets of the folded lines in order.
+    folds: Vec<usize>,
     outline: String,
     history: Vec<Command>,
     cursor: usize,
@@ -789,7 +791,10 @@ fn disabled(id: &str, yes: bool) {
     el(id).toggle_attribute_with_force("disabled", yes).unwrap();
 }
 fn focus(id: &str) {
-    let _ = el(id).focus();
+    let options = web_sys::FocusOptions::new();
+    // Source keeps its scroll position. A command that moves the caret shows it.
+    options.set_prevent_scroll(id == "script");
+    let _ = el(id).focus_with_options(&options);
 }
 fn listen<E: FromWasmAbi + 'static>(
     target: &web_sys::EventTarget,
@@ -937,6 +942,7 @@ mod assistance;
 mod build;
 mod export;
 mod file;
+mod fold;
 mod output;
 mod report;
 mod viewer;
@@ -2527,8 +2533,11 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             script.set_selection_range(pos, pos).unwrap();
             let cursor = assistance::selection();
             if let Some(edit) = ui.source.update(text) {
-                ui.move_outputs(edit);
+                ui.move_rows(edit);
+                ui.widen();
             }
+            // Someone else's edit leaves the view where the user scrolled it.
+            ui.hints.keyed = false;
             ui.publish_selection(cursor);
             ui.hints.dismiss();
             ui.source_viewport();
@@ -3204,6 +3213,7 @@ fn dispatch(operation: Operation, id: &str) {
         Operation::InsertChunk => report::insert_chunk(),
         Operation::Section { down } => report::section(down),
         Operation::Outline => report::toggle_outline(),
+        Operation::Fold { close, all } => UI.with_borrow_mut(|ui| ui.fold(close, all)),
         Operation::InsertAssignment => insert_operator(id, false),
         Operation::InsertPipe => insert_operator(id, true),
         Operation::CommentLines => toggle_comment_lines(),
@@ -3797,6 +3807,7 @@ pub fn mount() {
     });
     assistance::mount();
     output::mount();
+    fold::mount();
     report::mount();
     build::mount();
     export::mount();

@@ -28,7 +28,7 @@ The editor owns its render-on-save switch. Opening and saving request a Pandoc l
 RStudio shows text, errors and plots under the chunk that ran. The reference was RStudio Desktop with the same .qmd on 2026-12-21.
 
 - **Binding.** A run from a report carries the offset of its code. The host answers every view of that document with `chunkRun` (command, document version, offset) and later `chunkResult` (complete text, error, plot IDs). Rust anchors the result to the chunk's opening fence and moves it with each edit. A view with another document version ignores the run. Removing the chunk removes the result, a broken fence hides it, and a chunk whose text differs from the code that ran says *Chunk changed since this run*. A new run replaces the result when it finishes. A run stopped by Interrupt shows R's *Interrupted*. A refused run, or one lost with its session, keeps the earlier result bound to the code that made it.
-- **Space between lines.** A native text field cannot leave space between two lines, and output must never enter the text or its undo history. `Gaps` in Rust maps rows to heights for everything that is painted. The field keeps text, undo, selection, clipboard and input methods. Its top padding moves so the part under the pointer or caret lies exactly under the painted text, and a painted layer shows the caret and selection across results. Reports without results use the native caret and selection as before. Rejected alternatives: one field per segment breaks selection and undo across results, blank lines in the field break text identity, and a JavaScript editor breaks the rule that Rust owns Source.
+- **Space between lines.** A native text field cannot leave space between two lines, and output must never enter the text or its undo history. `Gaps` in Rust maps rows to heights for everything that is painted. The field keeps text, undo, selection, clipboard and input methods. It lies on a sheet that scrolls, as tall as everything painted, and moves up or down so the row under the pointer or caret lies exactly under its painted line. A painted layer shows the caret and selection across results. Padding inside the field was the first design. It fails once results are taller than the pane, because a field grows with its padding. Where a browser lacks `field-sizing`, Rust sets the field's width from its longest line. Reports without results use the native caret and selection as before. Rejected alternatives: one field per segment breaks selection and undo across results, blank lines in the field break text identity, and a JavaScript editor breaks the rule that Rust owns Source.
 - **Plots.** The result holds plot IDs, not images. The view asks for one plot at a time through the same `render` read as Plots with `pane` false, at most 672 CSS pixels wide in knitr's default 7 × 5, in the editor theme. The visible plot comes first, then thumbnails. A busy R draws them when it is ready. A plot removed from Plots before it was drawn says so.
 - **No cap.** The box scrolls after 400 pixels and holds the complete text.
 
@@ -41,6 +41,17 @@ RStudio shows text, errors and plots under the chunk that ran. The reference was
 5. Open: a signed-in Copilot trial in both directions with denial, a stale chunk and recovery.
 
 Open: results are kept in the page, so closing the editor clears them, while RStudio stores them. Show in New Window, chunk options such as `fig.width`, HTML widgets and paged data frames are not shown under the chunk.
+
+## Folding in the report editor
+
+RStudio folds the front matter, chunks and sections. Its own fold ranges for a test report, read from RStudio Desktop on 2026-12-22, are the expected values in the Rust test.
+
+- **State.** Rust keeps the start of each fold as a UTF-16 offset that moves with edits. The hidden rows are derived from the current text, so a fold opens when its first line no longer starts a part. Folds belong to the view and are neither saved nor sent to the host.
+- **Text.** The field keeps every line. Folding never touches the document, undo, clipboard or what a run or an approval contains. `Gaps` removes hidden rows from what is painted. The marker repeats a chunk's closing fence like RStudio.
+- **Caret.** It never rests in hidden rows. Arrow keys pass a fold, a selection across it includes its text, an edit that reaches into it opens it, and Outline, an error or a call site opens it. RStudio leaves the caret in the folded text and draws it at the marker.
+- **Keys.** Alt+L, Shift+Alt+L, Alt+O and Shift+Alt+O, or the arrows beside the line numbers.
+
+Copilot: “kør den chunk jeg har foldet” still resolves through the caret and `chunk.id`, and shared Source is always the complete text. A fold changes no target, so it expires no approval. Open: the caret on a folded chunk's first line lies outside its body, so status names no chunk until the user opens it. Copilot can neither see nor change folds. RStudio also folds braces in R code and `# Section ----` in scripts.
 
 ## Live Source diagnostics and call help
 

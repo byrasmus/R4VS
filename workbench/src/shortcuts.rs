@@ -202,6 +202,22 @@ mod tests {
             ("r", CTRL | ALT, Operation::RunAllChunks),
             ("PageDown", CTRL, Operation::Section { down: true }),
             ("O", CTRL | SHIFT, Operation::Outline),
+            (
+                "l",
+                ALT,
+                Operation::Fold {
+                    close: true,
+                    all: false,
+                },
+            ),
+            (
+                "O",
+                ALT | SHIFT,
+                Operation::Fold {
+                    close: false,
+                    all: true,
+                },
+            ),
         ] {
             assert_eq!(keys.lookup(Surface::Source, key, modifiers), Some(action));
             assert_eq!(keys.lookup(Surface::Console, key, modifiers), None);

@@ -108,18 +108,22 @@
     <div id="editor">
       <div id="chunk-bands" aria-hidden="true"></div>
       <pre id="gutter" aria-hidden="true"></pre><pre id="paint" aria-hidden="true"></pre>
-      <textarea
-        id="script"
-        aria-label="R source"
-        aria-controls="hints"
-        aria-describedby="hint-description"
-        spellcheck="false"
-        wrap="off"
-        autocomplete="off"
-        autocapitalize="off"
-      ></textarea>
+      <div id="source-sheet"
+        ><div id="source-page">
+          <textarea
+            id="script"
+            aria-label="R source"
+            aria-controls="hints"
+            aria-describedby="hint-description"
+            spellcheck="false"
+            wrap="off"
+            autocomplete="off"
+            autocapitalize="off"
+          ></textarea></div
+      ></div>
       <pre id="selection" aria-hidden="true"></pre>
       <fieldset id="chunk-actions" aria-label="R chunks" disabled></fieldset>
+      <div id="folds" role="group" aria-label="Sections and chunks"></div>
       <div id="chunk-outputs" role="group" aria-label="Chunk output"></div>
       <nav id="outline" aria-label="Document outline" hidden></nav>
       <pre id="measure" aria-hidden="true"></pre>

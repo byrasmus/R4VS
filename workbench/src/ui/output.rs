@@ -286,7 +286,7 @@ impl Ui {
         };
         output.draw();
         let at = output.at;
-        self.place_outputs();
+        self.place_rows();
         self.show_output(at);
         self.publish_selection(assistance::selection());
         self.draw_next_plot();
@@ -306,7 +306,7 @@ impl Ui {
             }
             keep
         });
-        self.place_outputs();
+        self.place_rows();
         self.draw_source();
         self.publish_selection(assistance::selection());
     }
@@ -340,10 +340,11 @@ impl Ui {
         Some((output.shows.as_ref()?.command?, output.stale))
     }
 
-    pub(super) fn move_outputs(&mut self, edit: crate::source::Edit) {
-        if self.outputs.list.is_empty() {
+    pub(super) fn move_rows(&mut self, edit: crate::source::Edit) {
+        if self.outputs.list.is_empty() && self.folds.is_empty() {
             return;
         }
+        self.move_folds(edit);
         self.outputs.list.retain_mut(|output| {
             if output.at >= edit.to {
                 output.at = output.at + edit.end - edit.to;
@@ -353,13 +354,16 @@ impl Ui {
             }
             true
         });
-        self.place_outputs();
+        self.place_rows();
     }
 
-    // Finds the row above each result and moves the text below it down.
-    fn place_outputs(&mut self) {
+    // Hides the folded rows, finds the row above each result and moves the text below it down.
+    pub(super) fn place_rows(&mut self) {
         let line = assistance::line_height();
-        let mut gaps = super::super::Gaps::default();
+        let mut gaps = super::super::Gaps {
+            hidden: self.hidden_rows(),
+            ..Default::default()
+        };
         for output in &mut self.outputs.list {
             let start = self.source.byte(output.at as u32);
             // A broken fence hides the results until it is whole again.
@@ -378,13 +382,17 @@ impl Ui {
                 continue;
             }
             let row = self.source.row(block.end - 1);
-            let top = (row as i32 + 1) * line + gaps.before(row);
+            if gaps.hides(row).is_some() {
+                output.view.set_hidden(true);
+                continue;
+            }
+            let top = gaps.top(row, line) + line;
             output
                 .view
                 .style()
                 .set_property("top", &format!("{top}px"))
                 .unwrap();
-            gaps.0.push((row, output.height));
+            gaps.spaces.push((row, output.height));
         }
         self.set_gaps(gaps);
     }
@@ -399,7 +407,7 @@ impl Ui {
             }
         }
         if changed {
-            self.place_outputs();
+            self.place_rows();
         }
     }
 
@@ -408,6 +416,9 @@ impl Ui {
         let Some(output) = self.outputs.list.iter().find(|o| o.at == at) else {
             return;
         };
+        if output.view.hidden() {
+            return;
+        }
         let bottom = output.view.offset_top() + output.height;
         let row = self.source.row(self.source.byte(at as u32));
         self.reveal(row, bottom);
@@ -481,7 +492,7 @@ impl Ui {
             }
             if !reply.busy {
                 output.redraw(i);
-                self.place_outputs();
+                self.place_rows();
             }
         }
         if let Some(url) = url {
@@ -514,7 +525,7 @@ impl Ui {
             output.draw();
             output.focus(action);
         }
-        self.place_outputs();
+        self.place_rows();
         self.publish_selection(assistance::selection());
         self.draw_next_plot();
     }
@@ -571,13 +582,13 @@ pub(super) fn mount() {
                 return;
             }
         }
-        let script = el("script");
+        let sheet = el("source-sheet");
         let lines = if e.delta_mode() == 1 {
             f64::from(assistance::line_height())
         } else {
             1.0
         };
-        script.set_scroll_top(script.scroll_top() + (e.delta_y() * lines) as i32);
+        sheet.set_scroll_top(sheet.scroll_top() + (e.delta_y() * lines) as i32);
         e.prevent_default();
     });
 }

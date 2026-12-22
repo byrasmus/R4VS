@@ -1101,7 +1101,7 @@ test('Source checks and fixes calls locally, even before the host acknowledges a
   await expect(wave).toHaveCount(0);
   await script.fill('x + '.repeat(400) + 'data(');
   await script.press('End');
-  await expect.poll(() => script.evaluate(el => el.scrollLeft)).toBeGreaterThan(38);
+  await expect.poll(() => page.locator('#source-sheet').evaluate(el => el.scrollLeft)).toBeGreaterThan(38);
   await expect(hints).toContainText('utils::data');
   await expect
     .poll(() =>
@@ -1976,6 +1976,190 @@ test('Chunk results show under the chunk without changing the text or its undo h
   await page.getByRole('button', {name: 'Clear output'}).click();
   await expect(result).toHaveCount(0);
   await expect(page.locator('#editor')).not.toHaveClass(/spaced/);
+});
+
+test('Sections and chunks fold like RStudio and never lose text', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const text =
+    '---\ntitle: "R"\n---\n\n# Et afsnit\n\nTekst med æ.\n\n```{r a}\nx <- 1\n```\n\n## Under\n\nMere\n\n# To\n\nSlut.\n';
+  const script = page.locator('#script');
+  const at = (part: string) => text.indexOf(part);
+  const caret = (offset: number) =>
+    script.evaluate((e: HTMLTextAreaElement, at) => (e.focus(), e.setSelectionRange(at, at)), offset);
+  const selection = () => script.evaluate((e: HTMLTextAreaElement) => [e.selectionStart, e.selectionEnd]);
+  const numbers = async () => (await page.locator('#gutter').innerText()).split(/\s+/).filter(Boolean).join(' ');
+  await post({type: 'document', text, crlf: false, literate: true, version: 1});
+  await expect(page.locator('#folds span')).toHaveCount(5);
+
+  // The chunk leaves one line. The caret returns to it and nothing is typed or sent.
+  await caret(at('x <- 1') + 2);
+  await page.keyboard.press('Alt+l');
+  await expect.poll(numbers).toBe('1 2 3 4 5 6 7 8 9 12 13 14 15 16 17 18 19 20');
+  await expect(page.locator('#folds code')).toHaveText('```{r a}⋯```');
+  expect(await selection()).toEqual([at('\nx <- 1'), at('\nx <- 1')]);
+  await expect(script).toHaveValue(text);
+
+  // Arrow keys pass it in both directions and a selection across it holds the hidden code.
+  await page.keyboard.press('ArrowRight');
+  await expect.poll(selection).toEqual([at('\n## Under'), at('\n## Under')]);
+  await page.keyboard.press('ArrowLeft');
+  await expect.poll(selection).toEqual([at('\nx <- 1'), at('\nx <- 1')]);
+  await page.keyboard.press('Home');
+  await page.keyboard.press('Shift+ArrowDown');
+  await expect.poll(selection).toEqual([at('```{r a}'), at('\n## Under')]);
+  // Up over the blank line that ends a fold keeps the column.
+  await caret(at('Mere'));
+  await page.keyboard.press('Alt+l');
+  await caret(at('# To'));
+  await page.keyboard.press('ArrowUp');
+  await expect.poll(selection).toEqual([at('## Under'), at('## Under')]);
+  await page.keyboard.press('Shift+Alt+L');
+
+  // The mouse meets the text where it is painted, below the fold as well.
+  const line = async (part: string) => {
+    const box = await page.locator('#paint').evaluate((e, part) => {
+      const walk = document.createTreeWalker(e, NodeFilter.SHOW_TEXT);
+      while (walk.nextNode()) {
+        const i = (walk.currentNode as Text).data.indexOf(part);
+        if (i < 0) continue;
+        const range = document.createRange();
+        range.setStart(walk.currentNode, i);
+        range.setEnd(walk.currentNode, i + 1);
+        return range.getBoundingClientRect().toJSON();
+      }
+    }, part);
+    return [box.left + 1, (box.top + box.bottom) / 2] as const;
+  };
+  for (const part of ['Mere', 'Tekst', 'Slut']) {
+    await page.mouse.click(...(await line(part)));
+    await expect.poll(selection).toEqual([at(part), at(part)]);
+  }
+
+  // Collapse All closes the outer parts. Select All still means the whole report.
+  await page.keyboard.press('Alt+o');
+  await expect.poll(numbers).toBe('1 4 5 17');
+  await page.keyboard.press('Control+a');
+  await expect.poll(selection).toEqual([0, text.length]);
+  await page.keyboard.press('Shift+Alt+O');
+  await expect(page.locator('#folds code')).toHaveCount(0);
+  await expect.poll(numbers).toBe('1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20');
+
+  // The arrow closes one section. An edit above moves it, and breaking its first line opens it.
+  await page.getByRole('button', {name: 'Collapse line 13'}).click();
+  await expect.poll(numbers).toBe('1 2 3 4 5 6 7 8 9 10 11 12 13 17 18 19 20');
+  await caret(0);
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('button', {name: 'Expand line 14'})).toHaveCount(1);
+  await page.keyboard.press('Control+z');
+  await expect(page.getByRole('button', {name: 'Expand line 13'})).toHaveCount(1);
+  await caret(at('## Under') + 2);
+  await page.keyboard.press('Backspace');
+  await page.keyboard.press('Backspace');
+  await expect(page.locator('#folds code')).toHaveCount(0);
+});
+
+test('Source follows its pane, page keys keep the column and long lines scroll', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  // Without field-sizing the field gets its width from Rust.
+  await page.addStyleTag({content: '#script{field-sizing:fixed!important}'});
+  await page.evaluate(() => (CSS.supports = () => false));
+  const text = Array.from({length: 300}, (_, i) => (i % 2 ? '🌊'.repeat(300) : 'abcde')).join('\n');
+  await post({type: 'document', text, crlf: false, version: 1});
+  const [script, sheet] = [page.locator('#script'), page.locator('#source-sheet')];
+  const numbers = async () => (await page.locator('#gutter').innerText()).trim().split('\n').length;
+  await expect.poll(numbers).toBeGreaterThan(5);
+  const before = await numbers();
+  // Only the height changes, with no scrolling and nothing typed.
+  await page.setViewportSize({width: 1024, height: 1000});
+  await expect.poll(numbers).toBeGreaterThan(before + 5);
+  const wide = await sheet.evaluate(e => [e.scrollWidth, e.clientWidth]);
+  expect(wide[0]).toBeGreaterThan(wide[1]! * 2);
+  expect(await script.evaluate(e => [e.scrollLeft, e.scrollWidth - e.clientWidth])).toEqual([0, 0]);
+
+  // Column 3 lies inside an emoji on every other line and is kept past it.
+  await script.evaluate((e: HTMLTextAreaElement) => (e.focus(), e.setSelectionRange(3, 3)));
+  const place = () =>
+    script.evaluate((e: HTMLTextAreaElement) => {
+      const lines = e.value.slice(0, e.selectionStart).split('\n');
+      return [lines.length, lines.at(-1)!.length] as const;
+    });
+  let row = 1;
+  for (let i = 0; i < 4; i++) {
+    await page.keyboard.press('PageDown');
+    await expect.poll(async () => (await place())[0]).toBeGreaterThan(row);
+    const [next, column] = await place();
+    expect(next % 2 ? column === 3 : column % 2 === 0).toBe(true);
+    row = next;
+  }
+
+  // An edit from elsewhere leaves the view where the user scrolled it.
+  await sheet.evaluate(e => (e.scrollTop = 0));
+  await post({type: 'document', text: text + '\nny', crlf: false, version: 2});
+  await expect(script).toHaveValue(/ny$/);
+  await page.waitForFunction(() => new Promise(done => requestAnimationFrame(() => setTimeout(() => done(true)))));
+  expect(await sheet.evaluate(e => e.scrollTop)).toBe(0);
+});
+
+test('A folded report scrolls to both ends and results keep their place', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const chunk = '```{r}\n' + 'x\n'.repeat(200) + '```\n\n';
+  const text = '# A\n\n' + chunk + '# B\n\n```{r}\n2\n```\n' + 'Tekst\n'.repeat(80) + 'Slut';
+  await post({type: 'document', text, crlf: false, literate: true, version: 1});
+  await post({type: 'chunkRun', id: 1, version: 1, start: text.indexOf('2\n')});
+  await post({type: 'chunkResult', id: 1, output: 'to\n', plots: []});
+  const script = page.locator('#script');
+  await script.evaluate((e: HTMLTextAreaElement) => (e.focus(), e.setSelectionRange(0, 0)));
+  await page.keyboard.press('Alt+l');
+  const result = page.locator('#chunk-outputs section');
+  await expect(result).toBeInViewport();
+  const sheet = page.locator('#source-sheet');
+  const box = (await sheet.boundingBox())!;
+  const heading = async () => page.locator('#gutter').innerText();
+  await page.mouse.click(box.x + 40, (await result.boundingBox())!.y + 60);
+  await page.mouse.move(box.x + 40, box.y + 40);
+  await page.mouse.wheel(0, 20000);
+  await expect.poll(async () => (await heading()).trim().endsWith(String(text.split('\n').length))).toBe(true);
+  const last = await page.locator('#paint').evaluate(e => e.getBoundingClientRect().bottom);
+  expect(last).toBeLessThanOrEqual(box.y + box.height);
+  expect(last).toBeGreaterThan(box.y + box.height - 40);
+  await page.mouse.wheel(0, -20000);
+  await expect.poll(async () => (await heading()).trim().startsWith('1\n')).toBe(true);
+  // Page keys move the caret by what is shown, past the fold.
+  const row = () => script.evaluate((e: HTMLTextAreaElement) => e.value.slice(0, e.selectionStart).split('\n').length);
+  await page.keyboard.press('Control+Home');
+  await page.keyboard.press('PageDown');
+  await expect.poll(row).toBeGreaterThan(215);
+  await expect(page.locator('#selection .caret')).toBeInViewport();
+  await page.keyboard.press('PageUp');
+  await expect.poll(row).toBe(1);
+  // Results taller than the pane leave the end of the report within reach.
+  const long = Array.from({length: 60}, (_, i) => `linje ${i}`).join('\n');
+  for (const id of [2, 3]) {
+    await post({type: 'chunkRun', id, version: 1, start: id === 2 ? 14 : text.indexOf('2\n')});
+    await post({type: 'chunkResult', id, output: long, plots: []});
+  }
+  await page.keyboard.press('Shift+Alt+O');
+  await page.keyboard.press('Control+End');
+  await expect(page.locator('#selection .caret')).toBeInViewport();
+  const end = (await page.locator('#selection .caret').boundingBox())!;
+  expect(end.y).toBeGreaterThan(box.y);
+  expect(end.y + end.height).toBeLessThanOrEqual(box.y + box.height);
+  // Running a chunk leaves the report where it is, although the caret is elsewhere.
+  await page.keyboard.press('Control+Home');
+  const below = await result.last().evaluate((e: HTMLElement) => e.offsetTop - 200);
+  await sheet.evaluate((e, top) => (e.scrollTop = top), below);
+  await expect(page.locator('[data-chunk]')).toHaveCount(1);
+  const kept = await sheet.evaluate(e => e.scrollTop);
+  await page.locator('#insert-chunk').focus();
+  await page.locator('[data-chunk]').last().click();
+  await expect(script).toBeFocused();
+  expect(await sheet.evaluate(e => e.scrollTop)).toBe(kept);
+  await page.keyboard.press('Alt+l');
+  // Going to a hidden line opens its fold.
+  await page.keyboard.press('Control+Home');
+  await page.keyboard.press('Control+PageDown');
+  await expect(page.locator('#folds code')).toHaveCount(0);
 });
 
 test('Chunk plots draw one at a time and wait for a busy R', async ({page}) => {

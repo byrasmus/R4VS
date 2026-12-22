@@ -181,7 +181,7 @@ try {
   } else {
     mount();
     new ResizeObserver(grid_resized).observe(el('grid'));
-    new ResizeObserver(source_resized).observe(el('script'));
+    new ResizeObserver(source_resized).observe(el('source-sheet'));
     new ResizeObserver(() => plot_resized('pane')).observe(el('plot-canvas'));
     el('restart-terminal').onclick = window.r4vsTerminal;
   }

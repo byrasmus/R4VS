@@ -902,22 +902,59 @@ fn toggle_comment(text: &str, start: usize, end: usize) -> (Range<usize>, String
     (first..last, replaced, selection)
 }
 
-/// Space for chunk results between Source lines, as the row above and its height in pixels.
+/// Where Source rows are drawn. Chunk results make space below a row and folds hide rows.
 #[derive(Default, Clone, PartialEq, Debug)]
-struct Gaps(Vec<(usize, i32)>);
+struct Gaps {
+    /// The visible row above each space and its height in pixels.
+    spaces: Vec<(usize, i32)>,
+    /// Separate runs of hidden rows in order.
+    hidden: Vec<std::ops::Range<usize>>,
+}
 
 impl Gaps {
+    fn is_empty(&self) -> bool {
+        self.spaces.is_empty() && self.hidden.is_empty()
+    }
+
     /// The space above a row.
     fn before(&self, row: usize) -> i32 {
-        let above = self.0.iter().take_while(|(above, _)| *above < row);
+        let above = self.spaces.iter().take_while(|(above, _)| *above < row);
         above.map(|(_, height)| height).sum()
     }
 
-    /// The row at a height. A point in a gap belongs to the nearer row.
+    /// The hidden rows above a row.
+    fn skipped(&self, row: usize) -> usize {
+        let above = self.hidden.iter().take_while(|run| run.start < row);
+        above.map(|run| run.end.min(row) - run.start).sum()
+    }
+
+    /// The hidden run holding a row.
+    fn hides(&self, row: usize) -> Option<&std::ops::Range<usize>> {
+        self.hidden.iter().find(|run| run.contains(&row))
+    }
+
+    fn top(&self, row: usize, line: i32) -> i32 {
+        (row - self.skipped(row)) as i32 * line + self.before(row)
+    }
+
+    /// The visible row at a height. A point in a space belongs to the nearer row.
     fn row_at(&self, y: i32, line: i32) -> usize {
+        let mut row = self.unfolded_at(y, line);
+        for run in &self.hidden {
+            if run.start > row {
+                break;
+            }
+            row += run.len();
+        }
+        row
+    }
+
+    // Counts visible rows only.
+    fn unfolded_at(&self, y: i32, line: i32) -> usize {
         let mut space = 0;
-        for (row, height) in &self.0 {
-            let top = (*row as i32 + 1) * line + space;
+        for (row, height) in &self.spaces {
+            let row = row - self.skipped(*row);
+            let top = (row as i32 + 1) * line + space;
             if y < top {
                 break;
             }
@@ -936,7 +973,10 @@ mod tests {
 
     #[test]
     fn gaps_keep_rows_and_heights_consistent() {
-        let gaps = Gaps(vec![(2, 100), (4, 30)]);
+        let gaps = Gaps {
+            spaces: vec![(2, 100), (4, 30)],
+            hidden: vec![],
+        };
         assert_eq!(
             [0, 2, 3, 4, 5].map(|row| gaps.before(row)),
             [0, 0, 100, 100, 130]
@@ -953,6 +993,26 @@ mod tests {
             (gaps.row_at(-5, 20), Gaps::default().row_at(45, 20)),
             (0, 2)
         );
+        let folded = Gaps {
+            spaces: vec![(2, 100), (9, 30)],
+            hidden: vec![1..2, 5..8],
+        };
+        let visible = [0, 2, 3, 4, 8, 9, 10, 11];
+        assert_eq!(
+            visible.map(|row| folded.top(row, 20)),
+            [0, 20, 140, 160, 180, 200, 250, 270]
+        );
+        for row in visible {
+            let top = folded.top(row, 20);
+            assert_eq!([top, top + 19].map(|y| folded.row_at(y, 20)), [row, row]);
+        }
+        assert_eq!(
+            (folded.is_empty(), Gaps::default().is_empty()),
+            (false, true)
+        );
+        assert_eq!((folded.hides(6), folded.hides(8)), (Some(&(5..8)), None));
+        // Hidden rows lie where the next visible one does.
+        assert_eq!(folded.top(6, 20), folded.top(8, 20));
     }
     #[test]
     fn sizes_convert_between_units_at_the_resolution() {

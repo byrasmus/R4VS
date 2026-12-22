@@ -263,6 +263,13 @@ impl Source {
         Ok(sites)
     }
 
+    /// The offset at a column of a row, no further than its end and never inside a character.
+    pub fn place(&self, row: usize, column: u32) -> u32 {
+        let start = self.line_offset(row).unwrap_or_default();
+        let length = self.line(row).encode_utf16().count() as u32;
+        self.offset(self.byte(start + column.min(length))) as u32
+    }
+
     pub fn offset(&self, byte: usize) -> usize {
         let line = &self.lines[self.row(byte)];
         line.offset + self.text[line.byte..byte].encode_utf16().count()
@@ -511,6 +518,81 @@ impl Source {
             };
             (self.row(*at), level, title.trim_end_matches('#').trim())
         })
+    }
+
+    // The last row RStudio hides when the front matter, chunk or section starting here is folded.
+    pub fn fold(&self, row: usize) -> Option<usize> {
+        let at = self.lines.get(row)?.byte;
+        let last = if at == 0 && self.front > 0 {
+            self.row(self.front - 1)
+        } else if let Some(block) = self.block(at).filter(|block| block.start == at) {
+            self.row(block.end - 1)
+        } else {
+            let i = self.headings.binary_search(&at).ok()?;
+            let level = |at: usize| self.text[at..].bytes().take_while(|b| *b == b'#').count();
+            let next = self.headings[i + 1..]
+                .iter()
+                .find(|&&next| level(next) <= level(at));
+            next.map_or(self.lines.len(), |next| self.row(*next)) - 1
+        };
+        (last > row).then_some(last)
+    }
+
+    // The innermost part around a row that can be folded, as its first row.
+    pub fn fold_around(&self, row: usize) -> Option<usize> {
+        let at = self.lines.get(row)?.byte;
+        let start = if at < self.front {
+            0
+        } else if let Some(block) = self.block(at) {
+            block.start
+        } else {
+            *self.headings[..self.headings.partition_point(|h| *h <= at)].last()?
+        };
+        let start = self.row(start);
+        self.fold(start).map(|_| start)
+    }
+
+    // The rows in view that start a part to fold.
+    pub fn folds(&self, rows: Range<usize>) -> impl Iterator<Item = usize> {
+        let from = self
+            .lines
+            .get(rows.start)
+            .map_or(self.text.len(), |l| l.byte);
+        let to = self.lines.get(rows.end).map_or(self.text.len(), |l| l.byte);
+        let starts = (self.front > 0 && from == 0).then_some(0).into_iter();
+        let blocks = &self.blocks[self.blocks.partition_point(|b| b.start < from)
+            ..self.blocks.partition_point(|b| b.start < to)];
+        let headings = &self.headings[self.headings.partition_point(|h| *h < from)
+            ..self.headings.partition_point(|h| *h < to)];
+        starts
+            .chain(blocks.iter().map(|b| b.start))
+            .chain(headings.iter().copied())
+            .map(|at| self.row(at))
+            .filter(|row| self.fold(*row).is_some())
+    }
+
+    // Fold All closes the parts that lie in no other part.
+    pub fn outer_folds(&self) -> Vec<usize> {
+        let mut starts: Vec<_> = self.folds(0..self.lines.len()).collect();
+        starts.sort_unstable();
+        let mut end = 0;
+        starts.retain(|&row| {
+            let outer = row >= end;
+            if outer {
+                end = self.fold(row).unwrap_or(row) + 1;
+            }
+            outer
+        });
+        starts
+    }
+
+    pub fn rows(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn line(&self, row: usize) -> &str {
+        let bytes = self.row_bytes(row..row + 1).unwrap_or_default();
+        self.text[bytes].trim_end_matches('\n')
     }
 
     // What Insert Chunk types over a selection and where the caret lands in it.
@@ -2038,6 +2120,45 @@ mod tests {
         assert_eq!(&s.text[s.row_bytes(0..1).unwrap()], "æ\n");
         assert_eq!(s.row_bytes(4..99).unwrap().end, s.text.len());
         assert_eq!(s.row_bytes(99..100), None);
+    }
+
+    // The rows were read from RStudio's own fold ranges for this report.
+    #[test]
+    fn a_column_never_lands_inside_a_character_or_past_the_line() {
+        let mut source = Source::default();
+        source.update("a🌊b\n\nabcdef".into());
+        let places: Vec<_> = (0..6).map(|column| source.place(0, column)).collect();
+        assert_eq!(places, [0, 1, 3, 3, 4, 4]);
+        assert_eq!((source.place(1, 9), source.place(2, 3)), (5, 9));
+    }
+
+    #[test]
+    fn folds_cover_the_rows_rstudio_hides() {
+        let mut s = Source {
+            literate: true,
+            ..Source::default()
+        };
+        s.update(
+            "---\ntitle: \"R\"\n---\n\n# Et afsnit\n\nTekst med æ.\n\n```{r a}\nx <- 1\nf <- function(a) {\n  \
+             a + 1\n}\n```\n\n## Under\n\nMere tekst.\n\n```{r b, echo=FALSE}\nplot(1)\n```\n\n# To\n\nSlut.\n"
+                .into(),
+        );
+        let mut rows: Vec<_> = s
+            .folds(0..99)
+            .map(|row| (row, s.fold(row).unwrap()))
+            .collect();
+        rows.sort();
+        assert_eq!(
+            rows,
+            [(0, 2), (4, 22), (8, 13), (15, 22), (19, 21), (23, 26)]
+        );
+        assert_eq!((s.rows(), s.outer_folds()), (27, vec![0, 4, 23]));
+        assert_eq!(
+            [1, 3, 6, 9, 13, 14, 17].map(|row| s.fold_around(row)),
+            [Some(0), None, Some(4), Some(8), Some(8), Some(4), Some(15)]
+        );
+        assert_eq!(s.folds(9..19).collect::<Vec<_>>(), [15]);
+        assert_eq!((s.line(8), s.line(26)), ("```{r a}", ""));
     }
 
     #[test]

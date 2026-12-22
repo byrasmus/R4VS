@@ -133,6 +133,11 @@ fn draw(html: &str) {
 }
 
 impl Preview {
+    // A new chunk option becomes a #| line in Quarto, as RStudio writes it.
+    pub(super) fn quarto(&self) -> bool {
+        self.name.to_ascii_lowercase().ends_with(".qmd")
+    }
+
     pub(super) fn show(self, pending: bool, kind: Kind) {
         let page = kind == Kind::Markdown;
         let label = if !page {

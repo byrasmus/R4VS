@@ -1,5 +1,5 @@
 pub mod reference;
-use super::{Lexeme, byte_at_utf16, lex, paint_tokens, split_topic};
+use super::{Lexeme, byte_at_utf16, lex, options, paint_tokens, split_topic};
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -555,35 +555,64 @@ impl Source {
             .map(|body| self.offset(body.start))
     }
 
+    /// The chunk whose first line is this row, and where it starts.
+    pub fn chunk_at(&self, row: usize) -> Option<(usize, &str)> {
+        let start = self.lines.get(row)?.byte;
+        let block = self
+            .block(start)
+            .filter(|block| self.row(block.start) == row)?;
+        Some((start, &self.text[start..block.end]))
+    }
+
+    /// Whether another chunk than the one that starts here has the name. knitr refuses two.
+    pub fn has_label(&self, name: &str, start: usize) -> bool {
+        !name.is_empty()
+            && self.blocks.iter().any(|block| {
+                let head = self.lines[self.row(block.start)].byte;
+                head != start && options::get(&self.text[head..block.end], "label") == Some(name)
+            })
+    }
+
+    /// The smallest replacement that turns the text at a byte into the new one: UTF-16 offsets
+    /// here and bytes of the new text. None when the document has other text there now.
+    pub fn replaced(
+        &self,
+        start: usize,
+        old: &str,
+        new: &str,
+    ) -> Option<(Range<u32>, Range<usize>)> {
+        if !self.text.get(start..)?.starts_with(old) {
+            return None;
+        }
+        let same = |(a, b): &(char, char)| a == b;
+        let mut before: usize = old
+            .chars()
+            .zip(new.chars())
+            .take_while(same)
+            .map(|(c, _)| c.len_utf8())
+            .sum();
+        let after: usize = old[before..]
+            .chars()
+            .rev()
+            .zip(new[before..].chars().rev())
+            .take_while(same)
+            .map(|(c, _)| c.len_utf8())
+            .sum();
+        // The editing command needs text to insert, so a removal repeats the character before it.
+        if new.len() - after == before {
+            before -= old[..before].chars().next_back()?.len_utf8();
+        }
+        let at = |byte| u32::try_from(self.offset(start + byte)).ok();
+        Some((
+            at(before)?..at(old.len() - after)?,
+            before..new.len() - after,
+        ))
+    }
+
     // Reads one option of an R chunk from its header or its leading #| lines.
     fn option(&self, body: &Range<usize>, name: &str, test: impl Fn(&str) -> bool) -> bool {
         let head = self.lines[self.row(body.start) - 1].byte;
-        let head = self.text[head..body.start].trim();
-        let head = sweave_header(head).unwrap_or_else(|| {
-            let head = head.trim_start_matches(['`', '~', '{', ' ']);
-            head[1.min(head.len())..].trim_end_matches('}')
-        });
-        let mut quote = None;
-        let parts = head.split(|c| {
-            match quote {
-                None if matches!(c, '"' | '\'') => quote = Some(c),
-                Some(open) if open == c => quote = None,
-                _ => {}
-            }
-            quote.is_none() && c == ','
-        });
-        // Both {r setup} and {r, setup} name the chunk.
-        let mut parts = parts.skip_while(|part| part.trim().is_empty()).enumerate();
-        parts.any(|(i, part)| {
-            let (key, value) = part.split_once('=').unwrap_or(("", part));
-            let key = key.trim();
-            let value = value.trim().trim_matches(['"', '\'']);
-            test(value) && (key == name || i == 0 && key.is_empty() && name == "label")
-        }) || self.text[body.clone()]
-            .lines()
-            .map_while(|line| line.trim_start().strip_prefix("#|"))
-            .filter_map(|line| line.split_once(':'))
-            .any(|(key, value)| key.trim() == name && test(value.trim().trim_matches(['"', '\''])))
+        options::get(&self.text[head..body.end], name).is_some_and(test)
     }
 
     // The rows RStudio's section arrows stop at, headings and chunks in order.
@@ -1920,6 +1949,35 @@ fn qualified(text: &str, name: Range<usize>) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn options_replace_only_what_changed_in_the_same_chunk() {
+        let mut s = Source {
+            kind: Kind::Markdown,
+            ..Source::default()
+        };
+        s.update("æ🧪\n```{r a, echo=TRUE}\n1\n```\n\n```{python b}\n2\n```\n".into());
+        let (start, chunk) = s.chunk_at(1).unwrap();
+        assert!(chunk.starts_with("```{r a, echo=TRUE}\n1\n"));
+        assert_eq!(s.chunk_at(2), None);
+        assert!(s.chunk_at(5).unwrap().1.starts_with("```{python b}"));
+        assert!(s.has_label("b", start) && !s.has_label("a", start) && !s.has_label("", start));
+        let old = "```{r a, echo=TRUE}\n";
+        let apply = |new: &str| {
+            let (range, insert) = s.replaced(start, old, new).unwrap();
+            let units: Vec<u16> = s.text.encode_utf16().collect();
+            let mut text = String::from_utf16(&units[..range.start as usize]).unwrap();
+            text += &new[insert.clone()];
+            text += &String::from_utf16(&units[range.end as usize..]).unwrap();
+            assert_eq!(text, s.text.replacen(old, new, 1));
+            (range, new[insert].to_owned())
+        };
+        assert_eq!(apply("```{r a, echo=FALSE}\n"), (18..21, "FALS".into()));
+        // The editing command inserts something also when the change only removes text.
+        assert!(!apply("```{r a}\n").1.is_empty());
+        apply("```{r æ, echo=TRUE}\n#| x: 1\n");
+        assert_eq!(s.replaced(start, "```{r b}\n", "x"), None);
+    }
+
     #[test]
     fn local_calls_use_current_docs_and_refuse_ambiguous_edits() {
         let mut s = Source::default();

@@ -102,6 +102,16 @@ RStudio folds the front matter, chunks and sections. Its own fold ranges for a t
 
 Copilot: “kør den chunk jeg har foldet” still resolves through the caret and `chunk.id`, and shared Source is always the complete text. A fold changes no target, so it expires no approval. Open: the caret on a folded chunk's first line lies outside its body, so status names no chunk until the user opens it. Copilot can neither see nor change folds. RStudio also folds braces in R code and `# Section ----` in scripts.
 
+## Chunk options in the report editor
+
+The gear on each Markdown chunk opens RStudio's Chunk Options: name, output, warnings, messages, data frames and figure size. It is there while R is busy, because it only edits text. In R Markdown every language has it. In Quarto only languages with `#` comments do, because others write options after another prefix.
+
+- **Text is the state.** `options.rs` reads the header and the leading `#|` lines and changes one option where it stands. New options go in the header in R Markdown and on `#|` lines in Quarto. Everything else stays as written, also an `eval=FALSE` that RStudio's Output choices do not show.
+- **One edit.** The panel edits a draft and shows the resulting header. Apply replaces only the changed characters through the editing command, so one undo takes it back. A chunk that changed meanwhile is not overwritten.
+- **Closing.** Apply, Enter and a click outside keep the choices, and Escape or Cancel drops them. RStudio writes each choice at once and has Revert.
+
+Copilot: “skjul koden i den her chunk” resolves through `chunk.id` for R at the caret. Surface `source` holds the code without the header, so Copilot reads the header line in the file, edits it with VS Code's own reviewable file edit and reads the file again to verify it. The user sees the change in Source. A changed document gives a new identifier, so an earlier approval cannot run it.
+
 ## Live Source diagnostics and call help
 
 Source checks the draft during the input event. In `data("iris"]` a red wave marks just `]`. Replacing it with `)` removes the wave. Deleting it leaves an open call with argument help. None of these actions waits for save, an idle timer, the extension host, a language server, R or Copilot.

@@ -723,6 +723,9 @@ struct Ui {
     outputs: output::Outputs,
     // UTF-16 offsets of the folded lines in order.
     folds: Vec<usize>,
+    // The chunk options being edited, and whether new ones become #| lines.
+    options: Option<options::Draft>,
+    quarto: bool,
     outline: String,
     history: Vec<Command>,
     cursor: usize,
@@ -943,6 +946,7 @@ mod build;
 mod export;
 mod file;
 mod fold;
+mod options;
 mod output;
 mod report;
 mod viewer;
@@ -2519,7 +2523,12 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 ui.sharing_status();
             }
         }
-        Message::Preview(preview) => preview.show(ui.pending, ui.source.kind),
+        Message::Preview(preview) => {
+            if std::mem::replace(&mut ui.quarto, preview.quarto()) != ui.quarto {
+                ui.draw_source();
+            }
+            preview.show(ui.pending, ui.source.kind)
+        },
         Message::Document {
             text,
             version,
@@ -3339,6 +3348,12 @@ fn keyboard(event: KeyboardEvent) {
             expand_data(false);
             focus("expand-data");
         }
+        (_, "Escape") if !el("chunk-options").hidden() => options::close(false),
+        ("chunk-name" | "chunk-width" | "chunk-height", "Enter") => {
+            if !el("chunk-options-apply").has_attribute("disabled") {
+                options::close(true);
+            }
+        }
         (_, "Escape") if !el("clear-confirm").hidden() => close_clear(true),
         (_, "Escape") if menu.is_some() => close_menu(menu.unwrap_or_default(), true),
         (_, "Escape") if !el("restart-confirm").hidden() => close_restart(true),
@@ -3826,6 +3841,7 @@ pub fn mount() {
     assistance::mount();
     output::mount();
     fold::mount();
+    options::mount();
     report::mount();
     build::mount();
     export::mount();
@@ -3877,6 +3893,9 @@ pub fn mount() {
                 if outside(menu, anchor) {
                     close_menu(menu, false);
                 }
+            }
+            if outside("chunk-options", "chunk-gears") {
+                options::close(true);
             }
             if outside("restart-confirm", "restart") {
                 close_restart(false);

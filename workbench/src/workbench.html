@@ -68,6 +68,11 @@
     <symbol id="i-word" viewBox="0 0 24 24">
       <path d="M19 21H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h8l5 5zM14 3v5h5M8.5 12l1.7 5 1.8-4 1.8 4 1.7-5" />
     </symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24">
+      <path
+        d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0zM10.500 3h3l.5 2.600 1.900 1.100 2.500-.9 1.500 2.600-2 1.700v2.200l2 1.700-1.500 2.600-2.500-.9-1.900 1.100-.5 2.600h-3l-.5-2.600-1.900-1.100-2.500.9-1.500-2.600 2-1.700v-2.200l-2-1.700 1.500-2.600 2.500.9L10 5.600z"
+      />
+    </symbol>
     <symbol id="i-chunk" viewBox="0 0 24 24">
       <path d="M20 11V6a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h8M7 9l3 2.5L7 14" />
       <path class="tint" d="M18 14v7m-3.5-3.5h7" />
@@ -201,6 +206,68 @@
       <button role="menuitem" data-language="stan">Stan</button>
       <button role="menuitem" data-language="Rcpp">Rcpp</button>
     </div>
+    <div id="chunk-options" class="popover" role="dialog" aria-labelledby="chunk-options-title" hidden>
+      <strong id="chunk-options-title">Chunk Options</strong>
+      <div class="fields">
+        <label for="chunk-name">Name</label>
+        <input
+          id="chunk-name"
+          aria-describedby="chunk-options-error"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="No name"
+        />
+        <label for="chunk-output">Output</label>
+        <select id="chunk-output"
+          ><option value="default">Document default</option
+          ><option value="only">Show output only</option
+          ><option value="both">Show code and output</option
+          ><option value="hidden">Show nothing (run code)</option
+          ><option value="skipped">Show nothing (don't run code)</option></select
+        >
+        <label for="chunk-warning">Warnings</label>
+        <select id="chunk-warning"
+          ><option value="">Document default</option
+          ><option value="TRUE">Show</option
+          ><option value="FALSE">Hide</option></select
+        >
+        <label for="chunk-message">Messages</label>
+        <select id="chunk-message"
+          ><option value="">Document default</option
+          ><option value="TRUE">Show</option
+          ><option value="FALSE">Hide</option></select
+        >
+        <label for="chunk-paged">Data frames</label>
+        <select id="chunk-paged"
+          ><option value="">Document default</option
+          ><option value="TRUE">Paged table</option
+          ><option value="FALSE">Plain table</option></select
+        >
+        <label for="chunk-width">Figure size</label>
+        <div class="size"
+          ><input
+            id="chunk-width"
+            aria-describedby="chunk-options-error"
+            inputmode="decimal"
+            placeholder="Width"
+            aria-label="Figure width in inches"
+          /><span>×</span
+          ><input
+            id="chunk-height"
+            aria-describedby="chunk-options-error"
+            inputmode="decimal"
+            placeholder="Height"
+            aria-label="Figure height in inches"
+          /><span>in</span></div
+        >
+      </div>
+      <pre id="chunk-head" aria-label="Resulting chunk header"></pre>
+      <p id="chunk-options-error" role="alert" hidden></p>
+      <div class="actions">
+        <button id="chunk-options-cancel">Cancel</button>
+        <button id="chunk-options-apply" class="primary">Apply</button>
+      </div>
+    </div>
     <div id="editor">
       <div id="chunk-bands" aria-hidden="true"></div>
       <pre id="gutter" aria-hidden="true"></pre><pre id="paint" aria-hidden="true"></pre>
@@ -218,6 +285,7 @@
           ></textarea></div
       ></div>
       <pre id="selection" aria-hidden="true"></pre>
+      <div id="chunk-gears" role="group" aria-label="Chunk options"></div>
       <fieldset id="chunk-actions" aria-label="R chunks" disabled></fieldset>
       <div id="folds" role="group" aria-label="Sections and chunks"></div>
       <div id="chunk-outputs" role="group" aria-label="Chunk output"></div>

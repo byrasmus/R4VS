@@ -336,6 +336,83 @@ test('Sweave and LaTeX show only the report tools they can use', async ({page}) 
   await expect.poll(() => script.evaluate((e: HTMLTextAreaElement) => e.selectionStart)).toBe(10);
 });
 
+test('Chunk options change the header like RStudio, as one step to undo', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const script = page.locator('#script');
+  const text = '# Æ\n\n```{r a, fig.cap="x, y"}\n1\n```\n\n```{python b}\n2\n```\n';
+  const open = (name: string) => post({type: 'preview', ...idle, name});
+  const idle = {
+    version: 1,
+    auto: true,
+    reuse: false,
+    running: false,
+    saved: true,
+    data: false,
+    stale: false
+  };
+  await post({type: 'document', text, crlf: false, kind: 'markdown', version: 1});
+  await open('a.Rmd');
+  const gears = page.locator('#chunk-gears button');
+  await expect(gears).toHaveCount(2);
+  const panel = page.getByRole('dialog', {name: 'Chunk Options'});
+  const apply = panel.getByRole('button', {name: 'Apply'});
+  await gears.first().click();
+  await expect(panel.getByLabel('Name')).toHaveValue('a');
+  await expect(panel.getByLabel('Name')).toBeFocused();
+  await panel.getByLabel('Output').selectOption('Show output only');
+  await panel.getByLabel('Warnings').selectOption('Hide');
+  await panel.getByLabel('Figure width').fill('4');
+  const head = '```{r a, fig.cap="x, y", echo=FALSE, warning=FALSE, fig.width=4}';
+  await expect(page.locator('#chunk-head')).toHaveText(head);
+  await expect(script).toHaveValue(text);
+  await panel.getByLabel('Name').fill('b');
+  await expect(panel.getByRole('alert')).toHaveText('Another chunk has this name.');
+  await expect(apply).toBeDisabled();
+  await panel.getByLabel('Name').fill('a');
+  await apply.click();
+  await expect(panel).toBeHidden();
+  await expect(script).toBeFocused();
+  const changed = text.replace(/^```\{r.*$/m, head);
+  await expect(script).toHaveValue(changed);
+  await page.keyboard.press('Control+z');
+  await expect(script).toHaveValue(text);
+  await page.keyboard.press('Control+y');
+  // Escape drops the choices. A click outside keeps them, as in RStudio.
+  await gears.first().click();
+  await expect(panel.getByLabel('Warnings')).toHaveValue('FALSE');
+  await panel.getByLabel('Warnings').selectOption('Document default');
+  await page.keyboard.press('Escape');
+  await expect(script).toHaveValue(changed);
+  await gears.first().click();
+  await panel.getByLabel('Warnings').selectOption('Document default');
+  await page.locator('#gutter').click({position: {x: 4, y: 200}, force: true});
+  await expect(script).toHaveValue(changed.replace(', warning=FALSE', ''));
+  // An invalid size does not cost the other choices.
+  await gears.first().click();
+  await panel.getByLabel('Messages').selectOption('Hide');
+  await panel.getByLabel('Figure width').fill('abc');
+  await page.locator('#gutter').click({position: {x: 4, y: 200}, force: true});
+  await expect(script).toHaveValue(/fig\.width=4, message=FALSE\}/);
+  await expect(page.locator('#state')).toContainText('Not saved: Give the figure size');
+  // Quarto gets new options as lines. They move the chunk whose gear is clicked next.
+  await open('a.qmd');
+  await gears.first().click();
+  await panel.getByLabel('Data frames').selectOption('Plain table');
+  // The open panel covers this gear, but the keyboard reaches it.
+  await gears.last().press('Enter');
+  await expect(panel.getByLabel('Name')).toHaveValue('b');
+  await expect(script).toHaveValue(/\n#\| paged-print: false\n1\n/);
+  await panel.getByLabel('Output').selectOption("Show nothing (don't run code)");
+  await panel.getByLabel('Name').press('Enter');
+  await expect(script).toHaveValue(/```\{python b\}\n#\| eval: false\n#\| include: false\n2\n/);
+  // The report toolbar drops its texts before it needs a scrollbar.
+  const header = page.locator('#source-header');
+  for (const width of [1500, 1200, 1100, 1024, 960, 900, 860]) {
+    await page.setViewportSize({width, height: 640});
+    expect(await header.evaluate(e => e.scrollWidth - e.clientWidth), `${width}`).toBe(0);
+  }
+});
+
 test('LaTeX has sections and no chunks', async ({page}) => {
   const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
   await post({type: 'document', text: '\\section{Æ}\n<<a>>=\n1\n@\n', crlf: false, kind: 'latex', version: 1});

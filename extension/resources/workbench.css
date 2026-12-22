@@ -956,6 +956,63 @@ textarea {
 #paint .url {
   text-decoration: underline;
 }
+#chunk-gears {
+  position: absolute;
+  inset: 6px calc(var(--outline) + 16px) auto auto;
+}
+#chunk-gears button {
+  position: absolute;
+  right: 0;
+  width: 24px;
+  color: var(--dim);
+  background: var(--raised);
+}
+#chunk-gears .beside-1 {
+  right: 24px;
+}
+#chunk-gears .beside-2 {
+  right: 48px;
+}
+#chunk-gears svg {
+  width: 13px;
+  height: 13px;
+}
+#chunk-gears button:hover {
+  color: var(--fg);
+  background: linear-gradient(var(--vscode-toolbar-hoverBackground) 0 0) var(--raised);
+}
+#chunk-options {
+  right: calc(var(--outline, 0px) + 16px);
+}
+#chunk-options .fields {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: center;
+  gap: 8px 12px;
+}
+#chunk-options :is(input, select) {
+  width: 100%;
+  min-width: 0;
+  height: 24px;
+}
+#chunk-options .size {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+#chunk-head {
+  margin: 0;
+  padding: 6px 8px;
+  font: var(--code);
+  color: var(--dim);
+  background: var(--raised);
+  border-radius: 4px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#chunk-options-error {
+  color: var(--vscode-errorForeground);
+}
 #chunk-actions {
   position: absolute;
   inset: 6px calc(var(--outline) + 16px) auto auto;
@@ -974,7 +1031,7 @@ textarea {
   color: var(--accent);
   background: var(--raised);
 }
-:is(.vscode-high-contrast, .vscode-high-contrast-light) #chunk-actions button:not(:hover) {
+:is(.vscode-high-contrast, .vscode-high-contrast-light) :is(#chunk-actions, #chunk-gears) button:not(:hover) {
   background: var(--bg);
   clip-path: inset(1px 0);
 }
@@ -2485,7 +2542,11 @@ main.literate {
   visibility: hidden;
 }
 @container source-header (max-width: 500px) {
-  #auto-label,
+  #auto-label {
+    display: none;
+  }
+}
+@container source-header (max-width: 580px) {
   #insert-chunk span,
   #outline-toggle span {
     display: none;

@@ -38,6 +38,8 @@ struct Chunks {
     // The fence row and body offset of each toolbar, and whether it can run the chunks above.
     heads: Vec<(usize, usize, bool)>,
     arrows: Vec<fold::Arrow>,
+    // The fence rows of the chunks whose options the panel can write.
+    gears: Vec<usize>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -277,7 +279,8 @@ impl Ui {
             .style()
             .set_property("--left", &format!("{}px", -left))
             .unwrap();
-        for layer in [&bands, &actions, &folds, &el("chunk-outputs")] {
+        let gears = el("chunk-gears");
+        for layer in [&bands, &actions, &gears, &folds, &el("chunk-outputs")] {
             layer
                 .style()
                 .set_property("transform", &format!("translateY({}px)", -exact))
@@ -297,7 +300,20 @@ impl Ui {
                 .chunk_heads(rows.clone())
                 .filter(|(row, ..)| self.hints.gaps.hides(*row).is_none())
                 .collect(),
-            arrows: self.arrows(rows),
+            arrows: self.arrows(rows.clone()),
+            gears: self
+                .source
+                .chunk_blocks(rows)
+                .map(|block| block.start)
+                .filter(|row| {
+                    let chunk = self.source.chunk_at(*row);
+                    self.source.kind == crate::source::Kind::Markdown
+                        && self.hints.gaps.hides(*row).is_none()
+                        && chunk.is_some_and(|(_, text)| {
+                            !self.quarto || crate::options::takes_lines(text)
+                        })
+                })
+                .collect(),
         };
         // Keep the button under the pointer or focus while unrelated text changes.
         if self.hints.chunks == chunks {
@@ -328,6 +344,20 @@ impl Ui {
             .unwrap();
         }
         actions.set_inner_html(&html);
+        // The gear stands left of the buttons that run R.
+        let mut html = String::new();
+        for row in &chunks.gears {
+            let head = chunks.heads.iter().find(|head| head.0 == *row);
+            let beside = head.map_or(0, |(_, _, above)| 1 + usize::from(*above));
+            write!(
+                html,
+                "<button class='beside-{beside}' data-row='{row}' title='Chunk Options' aria-haspopup='dialog' \
+                 aria-label='Options of chunk at line {}'><svg><use href='#i-gear'/></svg></button>",
+                row + 1
+            )
+            .unwrap();
+        }
+        gears.set_inner_html(&html);
         folds.set_inner_html(&fold::arrows_html(&chunks.arrows));
         // The webview's content policy refuses style attributes in markup.
         let place = |layer: &HtmlElement, i: usize, row: usize, rows: usize| {
@@ -344,6 +374,9 @@ impl Ui {
         };
         for (i, block) in chunks.blocks.iter().enumerate() {
             place(&bands, i, block.start, block.len());
+        }
+        for (i, row) in chunks.gears.iter().enumerate() {
+            place(&gears, i, *row, 1);
         }
         for (i, (row, ..)) in chunks.heads.iter().enumerate() {
             place(&actions, i, *row, 1);

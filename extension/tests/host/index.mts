@@ -699,8 +699,15 @@ export async function run() {
         Buffer.from('p5'),
         command
       );
+      // Returning to p4 must not revive the approval for its previous page.
+      await pages.plotAction({action: 'prev', id: pages.plotMessage().id}, pages.panels.get(pagePanel));
       draw.resolve({count: 0, image: Buffer.from('p3'), render: {width: 7, height: 5}});
       await assert.rejects(stale, /plot has changed. Nothing was shared/);
+      assert.equal(pages.currentPlot().id, 'p4');
+      assert.equal(pages.plots[2].shared, false);
+      const fresh = await pages.inspectPlot('previous', false, allowed);
+      assert.equal(Buffer.from(fresh.content[1].data).toString(), 'p3');
+      assert.equal(JSON.parse(fresh.content[0].value).total, 5);
       // Sharing, approval or the session can change while drawing. Nothing is shared or selected then.
       draw = Promise.withResolvers<Json>();
       pages.update(

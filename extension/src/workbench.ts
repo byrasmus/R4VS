@@ -1173,10 +1173,10 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     if (includeCode && !shared)
       throw new Error('Drawing command unavailable or no longer shared. Request only the image.');
     const plot = this.plots[index]!;
-    const selected = this.plots[this.plotIndex];
+    const revision = this.plotId;
     // Draw before selecting, so the pane reuses this image instead of drawing it again.
     const bytes = plot.png ?? (await this.draw(plot));
-    if (this.plots[this.plotIndex] !== selected || this.plots[index] !== plot)
+    if (this.plotId !== revision || this.plots[index] !== plot)
       throw new Error('The plot has changed. Nothing was shared.');
     // Drawing can take long enough for the session, approval or sharing to change.
     recheck();

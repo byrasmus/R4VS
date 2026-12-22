@@ -2,23 +2,22 @@
 import assert from 'node:assert/strict';
 import {spawn, execFileSync} from 'node:child_process';
 import {once} from 'node:events';
+import {createRequire} from 'node:module';
+import path from 'node:path';
 
 // Replies and messages are parsed JSON. The assertions check their shape.
 type Json = any;
-type Query = (command: Json, checkBusy?: boolean) => Promise<{ms: number; table: Json; output: string}>;
+type Query = (command: Json, checkBusy?: boolean) => Promise<{ms: number; table: Json; text?: string; output: string}>;
 type Run = (request: Query, pid: number, runtime: number) => Promise<void>;
-const out = new URL('../extension/out/reply.js', import.meta.url).href;
-const {readReplies}: typeof import('../extension/src/reply.ts') = await import(out);
+const require = createRequire(import.meta.url);
+const {readReplies}: typeof import('../extension/src/reply.ts') = require('../extension/out/reply.js');
 
 async function session(run: Run) {
-  const child = spawn(
-    process.platform === 'win32' ? 'target/release/r4vs-runtime.exe' : 'target/release/r4vs-runtime',
-    [],
-    {
-      stdio: ['pipe', 'pipe', 'inherit'],
-      windowsHide: true
-    }
-  );
+  const runtime = process.platform === 'win32' ? 'r4vs-runtime.exe' : 'r4vs-runtime';
+  const child = spawn(path.resolve(import.meta.dirname, '../extension/out', runtime), [], {
+    stdio: ['pipe', 'pipe', 'inherit'],
+    windowsHide: true
+  });
   const exit = once(child, 'exit');
   const replies = readReplies(child.stdout);
   async function read() {
@@ -49,9 +48,7 @@ async function session(run: Run) {
       assert.equal(reply.id, queryId);
       assert.equal(reply.rejected, undefined);
       assert.equal(reply.result.error, null);
-      // Only the benchmark decodes the approved text, outside the timed interval.
-      const table = command.table?.full ? JSON.parse(reply.tableText!) : reply.result.table;
-      return {ms, table, output: reply.output};
+      return {ms, table: reply.result.table, text: reply.tableText, output: reply.output};
     }
     await run(request, ready!.pid, child.pid!);
     assert.equal((await request('cat(Sys.getpid())')).output, String(ready!.pid));
@@ -215,18 +212,37 @@ async function measureFacets() {
   });
 }
 
-async function measureFull(numbers: boolean) {
+async function measureFull(numbers: boolean, host?: typeof import('vscode')) {
   await session(async (request, pid, runtime) => {
     const values = numbers ? '(1:1000000) / 1000003 * 1000' : 'rep(sprintf("g%04d", 1:1000), 1000)';
     await request(`d <- data.frame(x = ${values}); View(d)`);
     const query = {table: {row: 0, col: 0, down: false, full: true, search: '', filters: []}};
-    const before = process.platform === 'win32' ? peakMiB(runtime, pid) : 0;
+    const before = !host && process.platform === 'win32' ? peakMiB(runtime, pid) : 0;
     const times: number[] = [];
     let peak;
     let mismatches = 0;
-    for (let i = 0; i <= 10; ++i) {
-      const {table, ms} = await request(query);
-      if (!i && process.platform === 'win32') peak = peakMiB(runtime, pid) - before;
+    for (let i = 0; i <= (host ? 0 : 10); ++i) {
+      const baseline = host && process.memoryUsage();
+      const {text, ms} = await request(query);
+      assert.ok(text);
+      let table;
+      if (host) {
+        const decoded = process.memoryUsage();
+        const start = performance.now();
+        const result = new host.LanguageModelToolResult([new host.LanguageModelTextPart(text)]);
+        const partMs = performance.now() - start;
+        const wrapped = process.memoryUsage();
+        const part = result.content[0];
+        assert.ok(part instanceof host.LanguageModelTextPart);
+        assert.equal(part.value, text);
+        table = JSON.parse(part.value);
+        const parsed = process.memoryUsage();
+        console.log(
+          'R4VS model part',
+          JSON.stringify({ms, partMs, bytes: Buffer.byteLength(text), baseline, decoded, wrapped, parsed})
+        );
+      } else table = JSON.parse(text);
+      if (!host && !i && process.platform === 'win32') peak = peakMiB(runtime, pid) - before;
       const cells = table.columns[0].cells;
       assert.equal(table.names.length, 1000000);
       assert.equal(cells.length, 1000000);
@@ -239,7 +255,8 @@ async function measureFull(numbers: boolean) {
       }
       if (i) times.push(ms);
     }
-    console.log({action: process.argv[2], ms: stats(times), peakMiB: peak === undefined ? null : +peak.toFixed(1)});
+    if (!host)
+      console.log({action: process.argv[2], ms: stats(times), peakMiB: peak === undefined ? null : +peak.toFixed(1)});
     assert.equal(mismatches, 0, 'incorrect numeric cells across all full reads');
   });
 }
@@ -255,7 +272,14 @@ async function main() {
   for (const n of [1e6, 1e7]) for (const sort of [false, true]) await measure(n, sort);
 }
 
-main().catch(error => {
-  console.error(error);
-  process.exitCode = 1;
-});
+// VS Code loads its test entry point with require. Keep provider delivery out of this local measurement.
+export async function run() {
+  await measureFull(true, require('vscode'));
+  console.log('R4VS model part passed');
+}
+
+if (import.meta.main)
+  main().catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+  });

@@ -341,6 +341,7 @@ impl Ui {
     }
 
     pub(super) fn move_rows(&mut self, edit: crate::source::Edit) {
+        self.hints.trail.edited(edit);
         if self.outputs.list.is_empty() && self.folds.is_empty() {
             return;
         }

@@ -9,6 +9,7 @@ pub(super) enum Operation {
     RunAllChunks,
     InsertChunk,
     Section { down: bool },
+    Travel { back: bool },
     Outline,
     Fold { close: bool, all: bool },
     InsertAssignment,
@@ -56,6 +57,8 @@ pub(super) const COMMANDS: &[(&str, Operation)] = {
         ("insertChunk", InsertChunk),
         ("goToPrevSection", Section { down: false }),
         ("goToNextSection", Section { down: true }),
+        ("sourceNavigateBack", Travel { back: true }),
+        ("sourceNavigateForward", Travel { back: false }),
         ("toggleDocumentOutline", Outline),
         (
             "fold",

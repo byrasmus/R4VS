@@ -596,14 +596,24 @@ impl Source {
     }
 
     // What Insert Chunk types over a selection and where the caret lands in it.
-    pub fn new_chunk(&self, from: usize, to: usize) -> Option<(String, usize)> {
+    pub fn new_chunk(&self, from: usize, to: usize, language: &str) -> Option<(String, usize)> {
         let start = self.lines.get(self.row(from))?.byte;
         let before = if from == start { "" } else { "\n" };
         // Inside an R chunk it splits the chunk, like RStudio.
-        if self.chunks.iter().any(|r| r.start <= from && to <= r.end) {
-            let head = format!("{before}```\n\n```{{r}}\n");
+        if let Some(body) = self.chunks.iter().find(|r| r.start <= from && to <= r.end) {
+            let head = format!("{before}```\n\n```{{{language}}}\n");
             let caret = head.len();
-            return Some((head + &self.text[from..to], caret));
+            let mut text = head + &self.text[from..to];
+            // The rest of the chunk is still R.
+            if language != "r" && !self.text[to..body.end].trim().is_empty() {
+                let line = if text.ends_with('\n') && from < to {
+                    ""
+                } else {
+                    "\n"
+                };
+                text.push_str(&format!("{line}```\n\n```{{r}}\n"));
+            }
+            return Some((text, caret));
         }
         if from < self.front
             || self
@@ -619,8 +629,11 @@ impl Source {
             "\n"
         };
         let code = self.text[from..to].trim_end_matches('\n');
-        let caret = before.len() + 7;
-        Some((format!("{before}```{{r}}\n{code}\n```{after}"), caret))
+        let caret = before.len() + 6 + language.len();
+        Some((
+            format!("{before}```{{{language}}}\n{code}\n```{after}"),
+            caret,
+        ))
     }
 
     pub fn row_bytes(&self, rows: Range<usize>) -> Option<Range<usize>> {
@@ -1969,10 +1982,18 @@ mod tests {
             (two, two, "```\n\n```{r}\n", 12),
             (two, two + 1, "```\n\n```{r}\n2", 12),
         ] {
-            assert_eq!(s.new_chunk(from, to), Some((text.into(), caret)));
+            assert_eq!(s.new_chunk(from, to, "r"), Some((text.into(), caret)));
+        }
+        // Another language gets its own chunk, and the R code after it stays R.
+        for (from, to, text) in [
+            (two, two, "```\n\n```{python}\n\n```\n\n```{r}\n"),
+            (two - 2, two, "```\n\n```{python}\n1\n```\n\n```{r}\n"),
+            (two + 2, two + 2, "```\n\n```{python}\n"),
+        ] {
+            assert_eq!(s.new_chunk(from, to, "python"), Some((text.into(), 17)));
         }
         let three = s.text.find("3\n").unwrap();
-        assert_eq!(s.new_chunk(three, three), None);
+        assert_eq!(s.new_chunk(three, three, "r"), None);
     }
 
     #[test]

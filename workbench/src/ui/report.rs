@@ -122,22 +122,30 @@ fn page(html: &str) {
 
 impl Preview {
     pub(super) fn show(self, pending: bool) {
-        el("render-label").set_inner_text(if self.name.to_ascii_lowercase().ends_with(".rmd") {
-            "Knit"
-        } else {
-            "Render"
-        });
+        let knit = self.name.to_ascii_lowercase().ends_with(".rmd");
+        let label = if knit { "Knit" } else { "Render" };
+        el("render-label").set_inner_text(label);
+        el("auto-label").set_inner_text(&format!("{label} on save"));
+        disabled("source-save", self.saved);
         field("preview-auto").set_checked(self.auto);
-        select_box("preview-mode").set_value(if self.reuse { "reuse" } else { "draft" });
-        disabled("preview-mode", pending || self.running || !self.saved);
-        disabled("preview-data", pending || !self.saved);
-        el("preview-data").set_hidden(self.running);
+        let busy = pending || self.running || !self.saved;
+        for (id, current) in [
+            ("preview-draft", !self.reuse),
+            ("preview-reuse", self.reuse),
+        ] {
+            el(id)
+                .set_attribute("aria-checked", if current { "true" } else { "false" })
+                .unwrap();
+            disabled(id, busy);
+        }
+        disabled("preview-data", busy);
         el("preview-cancel").set_hidden(!self.running);
         disabled("preview-refresh", self.data);
         if let Some(html) = self.html {
             page(&html);
         }
         let status = el("preview-state");
+        let stale = format!("{label} to update");
         let text = if self.running {
             if self.data {
                 "Running in clean R…"
@@ -149,7 +157,7 @@ impl Preview {
         } else if !self.saved {
             "Unsaved changes"
         } else if self.stale {
-            "Render to update"
+            stale.as_str()
         } else {
             match self.kind.as_deref() {
                 Some("data") => "Updated · clean R",
@@ -236,17 +244,17 @@ pub(super) fn run_next() {
     }
 }
 
-pub(super) fn insert_chunk() {
+pub(super) fn insert_chunk(language: &str) {
     let editor = area("script");
+    focus("script");
     let (start, _) = assistance::selection();
     let Some((text, caret)) = UI.with_borrow(|ui| {
         let (from, to) = caret(ui);
-        ui.source.new_chunk(from, to)
+        ui.source.new_chunk(from, to, language)
     }) else {
         el("state").set_inner_text("Place the cursor in text or in an R chunk");
         return;
     };
-    focus("script");
     if type_text(&editor, &text, "insert a chunk") {
         // Everything before the caret in the new text is ASCII.
         let at = start + caret as u32;
@@ -333,7 +341,34 @@ pub(super) fn mount() {
             assistance::jump(row, 0);
         }
     });
-    click("insert-chunk", insert_chunk);
+    click("insert-chunk", || insert_chunk("r"));
+    click("chunk-more", || source_menu("chunk-menu", "chunk-more"));
+    listen(&el("chunk-menu"), "click", |e: MouseEvent| {
+        let item = e.target().unwrap().unchecked_into::<HtmlElement>();
+        let item = item.closest("[data-language]").unwrap();
+        if let Some(language) = item.and_then(|item| item.get_attribute("data-language")) {
+            close_menu("chunk-menu", false);
+            insert_chunk(&language);
+        }
+    });
+    click("source-save", || {
+        UI.with_borrow_mut(|ui| {
+            ui.save.get_or_insert(Action::Save);
+            ui.sync_edit();
+        });
+    });
+    click("render-more", || source_menu("render-menu", "render-more"));
+    for (id, action) in [
+        ("preview-draft", "draft"),
+        ("preview-reuse", "reuse"),
+        ("preview-data", "data"),
+    ] {
+        click(id, move || {
+            close_menu("render-menu", true);
+            select("viewer");
+            send(Action::Preview { action });
+        });
+    }
     click("section-previous", || section(false));
     click("section-next", || section(true));
     click("outline-toggle", toggle_outline);
@@ -353,14 +388,8 @@ pub(super) fn mount() {
         })
     });
     click("preview-refresh", refresh);
-    click("preview-data", || send(Action::Preview { action: "data" }));
     click("preview-cancel", || {
         send(Action::Preview { action: "cancel" })
-    });
-    listen(&el("preview-mode"), "change", |_: web_sys::Event| {
-        send(Action::Preview {
-            action: &select_box("preview-mode").value(),
-        })
     });
     for (id, delta) in [
         ("preview-less", -10),

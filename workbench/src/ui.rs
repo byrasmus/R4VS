@@ -1018,7 +1018,8 @@ impl Ui {
             self.pending = true;
             if self.source.literate {
                 disabled("preview-data", true);
-                disabled("preview-mode", true);
+                disabled("preview-draft", true);
+                disabled("preview-reuse", true);
             }
         } else {
             if let Some(action) = self.save.take() {
@@ -2235,17 +2236,44 @@ impl Ui {
     }
 }
 
-fn close_directory(restore: bool) {
-    el("wd-menu").set_hidden(true);
-    el("wd").set_attribute("aria-expanded", "false").unwrap();
+// Each menu and the button it belongs to.
+const MENUS: [(&str, &str); 4] = [
+    ("wd-menu", "wd"),
+    ("r-menu", "r-version"),
+    ("render-menu", "render-more"),
+    ("chunk-menu", "chunk-more"),
+];
+
+fn close_menu(menu: &str, restore: bool) {
+    let (_, anchor) = MENUS.iter().find(|(id, _)| *id == menu).unwrap();
+    el(menu).set_hidden(true);
+    el(anchor).set_attribute("aria-expanded", "false").unwrap();
     if restore {
-        focus("wd");
+        focus(anchor);
     }
+}
+
+// Opens a Source menu under its button, or closes it.
+fn source_menu(menu: &'static str, anchor: &str) {
+    let list = el(menu);
+    if !list.hidden() {
+        return close_menu(menu, true);
+    }
+    list.set_hidden(false);
+    let button = el(anchor);
+    button.set_attribute("aria-expanded", "true").unwrap();
+    let pane = el("source").get_bounding_client_rect();
+    let left = button.get_bounding_client_rect().left() - pane.left();
+    let left = left.min(pane.width() - f64::from(list.offset_width()) - 8.0);
+    list.style()
+        .set_property("left", &format!("{}px", left.max(8.0)))
+        .unwrap();
+    menu_step(menu, true);
 }
 
 /// Runs a visible setwd() in the Console. A busy or paused R keeps its folder and says so.
 fn set_directory(target: &'static str) {
-    close_directory(true);
+    close_menu("wd-menu", true);
     UI.with_borrow(|ui| {
         if ui.debug_scope.is_some() {
             el("state").set_inner_text("Working directory unchanged · R is paused in the debugger");
@@ -2293,20 +2321,10 @@ fn menu_step(menu: &str, down: bool) -> bool {
     true
 }
 
-fn close_versions(restore: bool) {
-    el("r-menu").set_hidden(true);
-    el("r-version")
-        .set_attribute("aria-expanded", "false")
-        .unwrap();
-    if restore {
-        focus("r-version");
-    }
-}
-
 /// Opens the restart confirmation. It names the session, the objects lost and, for a version
 /// switch, the R that starts from then on.
 fn open_restart(path: Option<String>) {
-    close_versions(false);
+    close_menu("r-menu", false);
     UI.with_borrow_mut(|ui| {
         let target = path
             .as_ref()
@@ -2453,7 +2471,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             el("wd-label").set_inner_text(&short);
             el("wd-path").set_inner_text(&wd);
             if wd.is_empty() && !el("wd-menu").hidden() {
-                close_directory(false);
+                close_menu("wd-menu", false);
             }
         }
         Message::Versions { versions, error } => {
@@ -2726,7 +2744,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             el("r-version").set_hidden(version.is_empty());
             el("restart").set_hidden(ui.session.is_empty());
             if ui.session.is_empty() {
-                close_versions(false);
+                close_menu("r-menu", false);
                 close_restart(false);
             }
             if debugging && !keep_output {
@@ -3210,7 +3228,8 @@ fn dispatch(operation: Operation, id: &str) {
             show("console");
             UI.with_borrow_mut(|ui| ui.run_chunks(0..ui.source.text.len()));
         }
-        Operation::InsertChunk => report::insert_chunk(),
+        Operation::InsertChunk => report::insert_chunk("r"),
+        Operation::Travel { back } => assistance::travel(back),
         Operation::Section { down } => report::section(down),
         Operation::Outline => report::toggle_outline(),
         Operation::Fold { close, all } => UI.with_borrow_mut(|ui| ui.fold(close, all)),
@@ -3297,18 +3316,16 @@ fn keyboard(event: KeyboardEvent) {
         return;
     }
     // Tab leaves the menu like a click elsewhere and moves focus on as usual.
-    if key == "Tab" && !el("wd-menu").hidden() {
-        close_directory(false);
-        return;
-    }
-    if key == "Tab" && !el("r-menu").hidden() {
-        close_versions(false);
+    let menu = MENUS.iter().map(|(menu, _)| *menu);
+    let menu = menu.into_iter().find(|menu| !el(menu).hidden());
+    if let Some(menu) = menu
+        && key == "Tab"
+    {
+        close_menu(menu, false);
         return;
     }
     if matches!(key.as_str(), "ArrowDown" | "ArrowUp")
-        && ["r-menu", "wd-menu"]
-            .iter()
-            .any(|menu| menu_step(menu, key == "ArrowDown"))
+        && menu.is_some_and(|menu| menu_step(menu, key == "ArrowDown"))
     {
         event.prevent_default();
         return;
@@ -3321,8 +3338,7 @@ fn keyboard(event: KeyboardEvent) {
             focus("expand-data");
         }
         (_, "Escape") if !el("clear-confirm").hidden() => close_clear(true),
-        (_, "Escape") if !el("wd-menu").hidden() => close_directory(true),
-        (_, "Escape") if !el("r-menu").hidden() => close_versions(true),
+        (_, "Escape") if menu.is_some() => close_menu(menu.unwrap_or_default(), true),
         (_, "Escape") if !el("restart-confirm").hidden() => close_restart(true),
         ("filter", "Escape") => {
             field("filter").set_value("");
@@ -3622,7 +3638,7 @@ pub fn mount() {
     });
     click("r-version", || {
         if !el("r-menu").hidden() {
-            return close_versions(true);
+            return close_menu("r-menu", true);
         }
         el("r-menu").set_hidden(false);
         el("r-version")
@@ -3643,13 +3659,13 @@ pub fn mount() {
             return;
         };
         if item.get_attribute("aria-checked").as_deref() == Some("true") {
-            return close_versions(true);
+            return close_menu("r-menu", true);
         }
         open_restart(item.get_attribute("data-path"));
     });
     click("wd", || {
         if !el("wd-menu").hidden() {
-            return close_directory(true);
+            return close_menu("wd-menu", true);
         }
         el("wd-menu").set_hidden(false);
         el("wd").set_attribute("aria-expanded", "true").unwrap();
@@ -3855,11 +3871,10 @@ pub fn mount() {
                         el(popover).contains(Some(node)) || el(anchor).contains(Some(node))
                     })
             };
-            if outside("wd-menu", "wd") {
-                close_directory(false);
-            }
-            if outside("r-menu", "r-version") {
-                close_versions(false);
+            for (menu, anchor) in MENUS {
+                if outside(menu, anchor) {
+                    close_menu(menu, false);
+                }
             }
             if outside("restart-confirm", "restart") {
                 close_restart(false);

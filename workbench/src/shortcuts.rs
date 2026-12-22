@@ -19,7 +19,7 @@ impl Operation {
     fn surfaces(self) -> &'static [Surface] {
         use Surface::*;
         match self {
-            Self::Run { .. } | Self::CommentLines => &[Source],
+            Self::Run { .. } | Self::CommentLines | Self::Travel { .. } => &[Source],
             _ if self.report() => &[Source],
             Self::ClearConsole | Self::BlockExternalTerminal => &[Console],
             Self::Tab(_) | Self::FocusSource | Self::Explorer => {

@@ -902,6 +902,47 @@ fn toggle_comment(text: &str, start: usize, end: usize) -> (Range<usize>, String
     (first..last, replaced, selection)
 }
 
+// Where the caret was before each jump, like RStudio's source history. Offsets move with edits.
+#[derive(Default)]
+struct Trail {
+    back: Vec<usize>,
+    forward: Vec<usize>,
+}
+
+impl Trail {
+    fn leave(&mut self, from: usize) {
+        self.forward.clear();
+        if self.back.last() != Some(&from) {
+            self.back.push(from);
+        }
+    }
+
+    // Goes one step from here and remembers here in the other direction.
+    fn step(&mut self, back: bool, here: usize) -> Option<usize> {
+        let (from, to) = match back {
+            true => (&mut self.back, &mut self.forward),
+            false => (&mut self.forward, &mut self.back),
+        };
+        while let Some(at) = from.pop() {
+            if at != here {
+                to.push(here);
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    fn edited(&mut self, edit: source::Edit) {
+        for at in self.back.iter_mut().chain(&mut self.forward) {
+            if *at >= edit.to {
+                *at = *at + edit.end - edit.to;
+            } else if *at > edit.from {
+                *at = edit.from;
+            }
+        }
+    }
+}
+
 /// Where Source rows are drawn. Chunk results make space below a row and folds hide rows.
 #[derive(Default, Clone, PartialEq, Debug)]
 struct Gaps {
@@ -970,6 +1011,25 @@ impl Gaps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_trail_goes_both_ways_and_follows_edits() {
+        let mut trail = Trail::default();
+        trail.leave(5);
+        trail.leave(40);
+        assert_eq!(trail.step(true, 90), Some(40));
+        assert_eq!(trail.step(true, 40), Some(5));
+        assert_eq!(trail.step(true, 5), None);
+        // Three characters replace 10..20. A place inside them moves to their start.
+        trail.edited(source::Edit {
+            from: 10,
+            to: 20,
+            end: 13,
+        });
+        assert_eq!(trail.step(false, 5), Some(33));
+        trail.leave(33);
+        assert_eq!(trail.step(false, 60), None);
+    }
 
     #[test]
     fn gaps_keep_rows_and_heights_consistent() {

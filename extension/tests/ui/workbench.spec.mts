@@ -206,7 +206,7 @@ test('report preview keeps the last page, blocks active markup and toggles in So
   await expect(page.locator('#paper :is([href], [id], [src], [onerror],script)')).toHaveCount(0);
   await source.press('Control+Enter');
   await expect(page.locator('#state')).toContainText('inside one R chunk');
-  const control = page.getByRole('switch', {name: 'Render on save'});
+  const control = page.getByRole('switch', {name: 'Knit on save'});
   await control.click();
   expect(await page.evaluate(() => window.preview.action)).toBe('pause');
   await post({...state, auto: false, stale: true});
@@ -235,6 +235,60 @@ test('report preview keeps the last page, blocks active markup and toggles in So
   await expect(page.locator('#paper h1')).toHaveText('Ny side');
   await page.locator('#preview-more').click();
   await expect(page.locator('#preview-size')).toHaveText('110%');
+
+  // The menu shows the choice the host reports, whoever made it, and sends its own.
+  const menu = page.locator('#render-menu');
+  await page.locator('#render-more').click();
+  await expect(menu.getByRole('menuitemradio', {checked: true})).toHaveText('Text and code, nothing run');
+  await post({...state, reuse: true});
+  await expect(menu.getByRole('menuitemradio', {checked: true})).toHaveText('Results from the last run');
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeHidden();
+  await expect(page.locator('#render-more')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('End');
+  await menu.getByRole('menuitem').click();
+  await expect(menu).toBeHidden();
+  expect(await page.evaluate(() => window.preview.action)).toBe('data');
+  await post({...state, saved: false, stale: true});
+  await page.locator('#render-more').click();
+  await expect(menu.getByRole('menuitem')).toBeDisabled();
+  await source.click();
+  await expect(menu).toBeHidden();
+  await expect(page.locator('#source-save')).toBeEnabled();
+});
+
+test('Source goes back and forward between jumps and inserts chunks in other languages', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const text = '# Æ\n\nTekst\n\n# To\n\n' + 'linje\n'.repeat(80) + '# Tre\n';
+  await post({type: 'document', text, crlf: false, literate: true, version: 1});
+  const script = page.locator('#script');
+  const row = () => script.evaluate((e: HTMLTextAreaElement) => e.value.slice(0, e.selectionStart).split('\n').length);
+  const [back, forward] = [page.locator('#source-back'), page.locator('#source-forward')];
+  await expect(back).toBeDisabled();
+  await script.evaluate((e: HTMLTextAreaElement) => (e.focus(), e.setSelectionRange(5, 5)));
+  await page.locator('#outline-toggle').click();
+  await page.locator('#outline').getByText('Tre').click();
+  await expect.poll(row).toBe(87);
+  // A line typed above moves the place to return to.
+  await script.evaluate((e: HTMLTextAreaElement) => e.setSelectionRange(0, 0));
+  await page.keyboard.type('ny\n');
+  await back.click();
+  await expect.poll(row).toBe(4);
+  await expect(back).toBeDisabled();
+  await page.keyboard.press('Control+F10');
+  await expect.poll(row).toBe(2);
+  await expect(forward).toBeDisabled();
+  await page.keyboard.press('Control+F9');
+  await expect.poll(row).toBe(4);
+  // A new jump ends the way forward.
+  await page.keyboard.press('Control+PageDown');
+  await expect(forward).toBeDisabled();
+  await page.keyboard.press('Control+F9');
+  await page.locator('#chunk-more').click();
+  await page.getByRole('menuitem', {name: 'Python'}).click();
+  await expect(script).toHaveValue(/```\{python\}\n\n```/);
+  await expect(script).toBeFocused();
 });
 
 test('Explorer shortcut preserves the output selection and Console draft', async ({page}) => {
@@ -2076,6 +2130,14 @@ test('Source follows its pane, page keys keep the column and long lines scroll',
   const wide = await sheet.evaluate(e => [e.scrollWidth, e.clientWidth]);
   expect(wide[0]).toBeGreaterThan(wide[1]! * 2);
   expect(await script.evaluate(e => [e.scrollLeft, e.scrollWidth - e.clientWidth])).toEqual([0, 0]);
+  // Typing far to the right stays there.
+  await script.evaluate((e: HTMLTextAreaElement) => (e.focus(), e.setSelectionRange(500, 500)));
+  await sheet.evaluate(e => (e.scrollLeft = 2000));
+  await page.keyboard.type('x');
+  await expect(script).toHaveValue(/x/);
+  expect(await sheet.evaluate(e => e.scrollLeft)).toBeGreaterThan(1000);
+  await page.keyboard.press('Backspace');
+  await sheet.evaluate(e => (e.scrollLeft = 0));
 
   // Column 3 lies inside an emoji on every other line and is kept past it.
   await script.evaluate((e: HTMLTextAreaElement) => (e.focus(), e.setSelectionRange(3, 3)));

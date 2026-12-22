@@ -23,6 +23,7 @@ pub(super) struct Hints {
     along: bool,
     // The column that repeated page keys aim for, past shorter lines.
     goal: Option<u32>,
+    pub(super) trail: super::super::Trail,
     viewport: Viewport,
     pending: Option<(String, String)>,
 }
@@ -48,6 +49,13 @@ struct Viewport {
     exact: f64,
     left: i32,
     origin: i32,
+}
+
+impl Ui {
+    fn draw_trail(&self) {
+        disabled("source-back", self.hints.trail.back.is_empty());
+        disabled("source-forward", self.hints.trail.forward.is_empty());
+    }
 }
 
 impl Hints {
@@ -515,7 +523,9 @@ impl Ui {
         if web_sys::css::supports_with_value("field-sizing", "content").unwrap_or(false) {
             return;
         }
-        let script = el("script");
+        let (script, sheet) = (el("script"), el("source-sheet"));
+        // Measuring at the pane's width would lose the horizontal scroll.
+        let left = sheet.scroll_left();
         script.style().remove_property("width").unwrap();
         let width = script.scroll_width();
         if width > script.client_width() {
@@ -523,6 +533,7 @@ impl Ui {
                 .style()
                 .set_property("width", &format!("{width}px"))
                 .unwrap();
+            sheet.set_scroll_left(left);
         }
     }
 
@@ -842,21 +853,41 @@ fn choices(card: &Card, start: usize) -> String {
 }
 
 pub(super) fn jump(row: usize, column: u32) {
-    let offset = UI.with_borrow_mut(|ui| {
+    let from = head();
+    let to = UI.with_borrow(|ui| ui.source.line_offset(row)?.checked_add(column));
+    if let Some(to) = to {
+        go(to);
+        UI.with_borrow_mut(|ui| {
+            if to != from {
+                ui.hints.trail.leave(from as usize);
+            }
+            ui.draw_trail();
+        });
+    }
+}
+
+/// Goes to the caret's place before the last jump, or forward again.
+pub(super) fn travel(back: bool) {
+    let here = head() as usize;
+    if let Some(at) = UI.with_borrow_mut(|ui| ui.hints.trail.step(back, here)) {
+        go(at as u32);
+    }
+    UI.with_borrow(Ui::draw_trail);
+}
+
+fn go(at: u32) {
+    let row = UI.with_borrow_mut(|ui| {
         ui.hints.dismiss();
-        let at = ui.source.line_offset(row)?.checked_add(column)?;
+        let row = ui.source.row(ui.source.byte(at));
         ui.show_row(row);
         ui.align(row);
-        Some(at)
+        row
     });
-    if let Some(at) = offset {
-        let editor = area("script");
-        focus("script");
-        editor.set_selection_range(at, at).unwrap();
-        let sheet = el("source-sheet");
-        let top = UI.with_borrow(|ui| ui.hints.gaps.top(row, line_height()));
-        sheet.set_scroll_top(top - sheet.client_height() / 3);
-    }
+    focus("script");
+    area("script").set_selection_range(at, at).unwrap();
+    let sheet = el("source-sheet");
+    let top = UI.with_borrow(|ui| ui.hints.gaps.top(row, line_height()));
+    sheet.set_scroll_top(top - sheet.client_height() / 3);
 }
 
 fn find_calls() {
@@ -1011,6 +1042,8 @@ pub(super) fn key(key: &str, profile: bool) -> bool {
 }
 
 pub(super) fn mount() {
+    click("source-back", || travel(true));
+    click("source-forward", || travel(false));
     let script = el("script");
     let editor = el("editor");
     for name in ["pointerdown", "pointermove"] {
@@ -1034,6 +1067,8 @@ pub(super) fn mount() {
                     ui.align(row);
                 }
                 let key = event.key();
+                // Selection events can arrive together, so the key press tells where it began.
+                ui.hints.head = Some(head());
                 ui.hints.along = matches!(key.as_str(), "ArrowLeft" | "ArrowRight");
                 let page = matches!(key.as_str(), "PageUp" | "PageDown");
                 if !page && key != "Shift" {

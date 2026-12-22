@@ -42,6 +42,16 @@ RStudio shows text, errors and plots under the chunk that ran. The reference was
 
 Open: results are kept in the page, so closing the editor clears them, while RStudio stores them. Show in New Window, chunk options such as `fig.width`, HTML widgets and paged data frames are not shown under the chunk.
 
+## Report toolbar
+
+The order follows RStudio: back and forward, save, Knit or Render with its choices, on save, Insert Chunk with languages, sections, Outline. Only actions with a working operation are shown. Publish has none and is left out.
+
+- **Render menu.** Its three choices are the existing `PreviewAction` values `draft`, `reuse` and `data`, moved from Viewer. Viewer keeps status, Cancel and zoom. The check mark comes from the host's `preview` message.
+- **Back and forward.** Rust keeps the caret offset from before each jump, moved with edits. It is view state for one document, never sent or saved. RStudio's history also crosses files.
+- **Menus.** One table pairs each menu with its button for arrows, Tab, Escape and an outside click.
+
+Copilot: “vis resultaterne i min rapport” resolves through `preview.id` and `previewAction`, the same `act` the menu calls. The epoch rejects a changed report while approval waits. A choice made by either side moves the same check mark. A chunk is inserted through Source's native edit. Copilot cannot see the location history, a recorded gap.
+
 ## Folding in the report editor
 
 RStudio folds the front matter, chunks and sections. Its own fold ranges for a test report, read from RStudio Desktop on 2026-12-22, are the expected values in the Rust test.

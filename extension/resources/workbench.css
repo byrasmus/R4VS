@@ -2393,6 +2393,97 @@ main.literate {
 #section-previous svg {
   transform: rotate(180deg);
 }
+#source-forward svg {
+  transform: scaleX(-1);
+}
+#source {
+  position: relative;
+}
+#source-header {
+  container: source-header / inline-size;
+  gap: 2px;
+  padding-left: 6px;
+}
+#source-header button {
+  height: 24px;
+  min-width: 24px;
+  gap: 5px;
+}
+#source-header svg {
+  width: 16px;
+  height: 16px;
+}
+#source-header [aria-haspopup] svg {
+  width: 12px;
+  height: 12px;
+}
+#report-controls::before,
+#outline-toggle::before {
+  content: '';
+  align-self: center;
+  height: 16px;
+  border-left: 1px solid var(--line);
+}
+#outline-toggle::before {
+  margin-right: 4px;
+}
+/* A button and the menu with its other choices. */
+.pair {
+  display: flex;
+  border-radius: 4px;
+}
+.pair > button:first-child {
+  border-start-end-radius: 0;
+  border-end-end-radius: 0;
+}
+.pair > button:last-child {
+  min-width: 18px;
+  padding: 0 3px;
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+}
+.pair.main > button {
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+}
+:is(.vscode-high-contrast, .vscode-high-contrast-light) .pair.main {
+  outline: 1px solid var(--line);
+}
+.pair.main > button:hover {
+  background: var(--vscode-button-hoverBackground);
+}
+.pair.main > button:last-child {
+  border-left: 1px solid var(--vscode-button-separator, #fff4);
+}
+#source > .popover.menu {
+  right: auto;
+  width: max-content;
+  min-width: 140px;
+  max-width: min(320px, calc(100% - 16px));
+}
+.popover.menu hr {
+  width: 100%;
+  margin: 4px 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+#render-menu [role^='menuitem'] {
+  gap: 8px;
+}
+#render-menu svg {
+  width: 14px;
+  height: 14px;
+}
+#render-menu [aria-checked='false'] svg {
+  visibility: hidden;
+}
+@container source-header (max-width: 500px) {
+  #auto-label,
+  #insert-chunk span,
+  #outline-toggle span {
+    display: none;
+  }
+}
 #outline-toggle[aria-pressed='true'] {
   background: var(--vscode-toolbar-activeBackground, var(--raised));
 }
@@ -2400,22 +2491,16 @@ main.literate {
 #report-controls label {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 6px;
 }
 #report-controls label {
-  gap: 6px;
+  margin-left: 6px;
   cursor: pointer;
   color: var(--fg);
 }
 #preview-refresh {
-  background: var(--vscode-button-background);
-  color: var(--vscode-button-foreground);
   padding: 0 9px;
-  gap: 5px;
   font-weight: 600;
-}
-#preview-refresh:hover {
-  background: var(--vscode-button-hoverBackground);
 }
 #preview-auto {
   appearance: none;
@@ -2455,9 +2540,6 @@ main.literate {
   flex: 1;
   min-height: 0;
 }
-#preview-data {
-  color: var(--dim);
-}
 #preview-less,
 #preview-more {
   font-size: 15px;
@@ -2472,10 +2554,11 @@ main.literate {
   min-width: 42px;
 }
 #preview-state {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--dim);
-  padding: 5px 10px;
-  border-bottom: 1px solid var(--line);
-  background: var(--bar);
 }
 #preview-error {
   white-space: pre-wrap;

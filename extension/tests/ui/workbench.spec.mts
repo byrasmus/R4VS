@@ -2003,6 +2003,19 @@ test('Grid geometry follows the actual visible rows when expanding and restoring
   await expect(range).toHaveText(before!);
 });
 
+test('Source and Console follow the editor size independently of toolbars and tabs', async ({page}) => {
+  await page.addStyleTag({content: ':root { --vscode-editor-font-size: 16px; --vscode-font-size: 12px; }'});
+  for (const id of ['script', 'input']) await expect(page.locator('#' + id)).toHaveCSS('font-size', '16px');
+  await expect(page.locator('.toolbar').first()).toHaveCSS('font-size', '12px');
+  await expect(page.locator('.tabs button').first()).toHaveCSS('font-size', '11px');
+  await page.evaluate(() => {
+    const objects = [{name: 'x', kind: 'double', length: 1, sample: '99'}];
+    window.postMessage({type: 'snapshot', count: 1, objects}, location.origin);
+  });
+  await expect(page.locator('#objects h3').first()).toHaveCSS('font-size', '11px');
+  await expect(page.locator('#objects .values')).toHaveCSS('font-size', '16px');
+});
+
 for (const pane of ['inspect', 'output']) {
   test(`Visual check of ${pane}`, async ({page}) => {
     await expect(page.locator('#' + pane)).toHaveScreenshot(pane + '.png');

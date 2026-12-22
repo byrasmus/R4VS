@@ -20,7 +20,7 @@
   --tint: color-mix(in srgb, var(--accent) 14%, var(--bg));
   --subline: color-mix(in srgb, var(--fg) 7%, var(--bg));
   --bar: var(--vscode-sideBar-background, var(--bg));
-  --code-size: max(11px, calc(var(--vscode-editor-font-size) - 2px));
+  --code-size: var(--vscode-editor-font-size, 14px);
   --code:
     var(--code-size) / round(nearest, calc(var(--code-size) * 1.4), 1px) var(--vscode-editor-font-family), monospace;
 }
@@ -29,7 +29,7 @@ body.vscode-high-contrast-light {
   --line: var(--vscode-contrastBorder);
 }
 body {
-  font-size: 11px;
+  font-size: var(--vscode-font-size, 13px);
   font-family: var(--vscode-font-family);
   margin: 0;
   padding: 0;
@@ -119,7 +119,6 @@ header,
   align-items: center;
   white-space: nowrap;
   overflow: hidden;
-  font-size: 11px;
 }
 header,
 .bar,
@@ -380,7 +379,6 @@ textarea {
 #data {
   container-type: size;
   overflow: auto;
-  font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
 #data .toolbar {
@@ -1483,7 +1481,6 @@ section > .output-text:nth-child(2) {
 /* The R version dropdown carries the session's status dot (design.md). */
 #r-version {
   gap: 6px;
-  font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
 #r-version::before {
@@ -1723,7 +1720,6 @@ section > .output-text:nth-child(2) {
 }
 #objects {
   padding: 0 0 8px;
-  font-size: 11.5px;
   font-variant-numeric: tabular-nums;
 }
 #objects h3 {
@@ -1734,7 +1730,7 @@ section > .output-text:nth-child(2) {
   margin: 0;
   padding: 0 9px;
   color: var(--fg);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.55px;
@@ -1793,10 +1789,14 @@ section > .output-text:nth-child(2) {
   text-overflow: ellipsis;
 }
 .row code,
+.member code,
+.row > .values,
+.member span {
+  font-family: var(--vscode-editor-font-family), monospace;
+  font-size: var(--code-size);
+}
+.row code,
 .member code {
-  font:
-    11.5px var(--vscode-editor-font-family),
-    monospace;
   padding: 0;
   color: inherit;
   background: none;
@@ -1813,12 +1813,6 @@ section > .output-text:nth-child(2) {
 .row > span:not(:empty, .values)::before {
   content: '\00b7  ';
   color: var(--dim);
-}
-.row > .values,
-.member span {
-  font:
-    11.5px var(--vscode-editor-font-family),
-    monospace;
 }
 .row small {
   max-width: 34%;
@@ -2105,7 +2099,6 @@ select option {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 11px;
   padding: 0 4px;
 }
 #sharing.shared {

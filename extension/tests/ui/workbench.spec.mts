@@ -356,6 +356,57 @@ test('The status line names the section or chunk of the caret and goes to anothe
   await expect(items.first()).toBeHidden();
 });
 
+test("Source follows VS Code's typography, caret and line numbers", async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const script = page.locator('#script');
+  const sheet = page.locator('#source-sheet');
+  const css = (id: string, name: string) =>
+    page.locator('#' + id).evaluate((e, n) => getComputedStyle(e).getPropertyValue(n), name);
+  const settings = {
+    type: 'typography',
+    lineHeight: 0,
+    letterSpacing: 0,
+    tabSize: 4,
+    lineNumbers: 'on',
+    cursorStyle: 'line',
+    cursorBlinking: 'blink',
+    cursorWidth: 0,
+    terminal: {}
+  };
+  const text = Array.from({length: 300}, (_, i) => '\tx <- ' + (i + 1)).join('\n');
+  await post({type: 'document', text, crlf: false, version: 1});
+  await post(settings);
+  await expect.poll(() => css('script', 'line-height')).toBe('19px');
+  await expect(page.locator('#caret-section')).toBeHidden();
+  await expect(page.locator('#selection .caret')).toHaveCount(0);
+  await sheet.evaluate(e => (e.scrollTop = 100 * 19));
+  await expect(page.locator('#gutter')).toContainText('101');
+  await post({...settings, lineHeight: 1.7, letterSpacing: 0.5, cursorStyle: 'block', cursorBlinking: 'solid'});
+  for (const id of ['script', 'paint', 'gutter', 'selection']) {
+    await expect.poll(() => css(id, 'line-height')).toBe('24px');
+    expect(await css(id, 'letter-spacing')).toBe('0.5px');
+    expect(await css(id, 'tab-size')).toBe('4');
+  }
+  // The line that was on top stays there, and the page fits every line at the new height.
+  await expect.poll(() => sheet.evaluate(e => e.scrollTop)).toBe(100 * 24);
+  expect(await page.locator('#source-page').evaluate(e => e.getBoundingClientRect().height)).toBeGreaterThanOrEqual(
+    300 * 24
+  );
+  await sheet.evaluate(e => (e.scrollTop = 0));
+  await script.evaluate((e: HTMLTextAreaElement) => (e.focus(), e.setSelectionRange(3, 3)));
+  const caret = page.locator('#selection .caret');
+  await expect(caret).toHaveCSS('animation-name', 'none');
+  expect((await caret.boundingBox())!.width).toBeGreaterThan(5);
+  await expect(script).toHaveCSS('caret-color', 'rgba(0, 0, 0, 0)');
+  await post({...settings, lineHeight: 30, lineNumbers: 'off'});
+  await expect.poll(() => css('script', 'line-height')).toBe('30px');
+  await expect(page.locator('#gutter')).toBeHidden();
+  await expect(caret).toHaveCount(0);
+  await page.evaluate(() => document.documentElement.style.setProperty('--vscode-editor-font-size', '20px'));
+  await post(settings);
+  await expect.poll(() => css('script', 'line-height')).toBe('27px');
+});
+
 test('Sweave and LaTeX show only the report tools they can use', async ({page}) => {
   const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
   const script = page.locator('#script');
@@ -1106,7 +1157,10 @@ test('Terminal stays in the Console pane and rejects output from the previous sh
   const first = await page.evaluate(() => window.shell.id);
   const post = (data: object) =>
     page.evaluate(data => window.postMessage({type: 'terminal', ...data}, location.origin), data);
-  await post({id: first, bytes: 'shell ready'});
+  await page.addStyleTag({content: ':root { --vscode-terminal-ansiRed: #c62d2a; }'});
+  await page.evaluate(() => document.body.classList.add('retheme'));
+  await post({id: first, bytes: 'shell \u001b[31mready\u001b[0m'});
+  await expect(screen.getByText('ready', {exact: true})).toHaveCSS('color', 'rgb(198, 45, 42)');
   await expect(screen).toContainText('shell ready');
   await page.getByRole('tab', {name: 'R Console', exact: true}).click();
   await expect(draft).toHaveValue('sum(x,');

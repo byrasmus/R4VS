@@ -6,6 +6,7 @@ declare module '*/r4vs_ui.js' {
   export function mount_zoom(): void;
   export function grid_resized(): void;
   export function source_resized(): void;
+  export function restyle(): void;
   export function plot_resized(view: 'pane' | 'zoom'): void;
 }
 declare module '*/xterm.mjs' {

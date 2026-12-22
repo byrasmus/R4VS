@@ -118,6 +118,14 @@ The line under Source shows the caret's line and column and the section or chunk
 
 Copilot runs one approved chunk at a time and reads `chunk` from status. “Kør resten” means that it asks for each one in turn. It cannot yet read the section name or queue several chunks after one approval. That gap is open.
 
+## VS Code owns the typography
+
+Code in Source and Console uses `editor.fontFamily`, `fontSize`, `fontWeight` and `fontLigatures` through the variables VS Code gives every webview. It gives none for `lineHeight`, `letterSpacing`, `tabSize`, `lineNumbers` and the cursor, so the host sends those settings, scoped to the document, and again when they change. `host.mts` applies VS Code's own rule for the line height and Rust then fits folds, chunk output and the scroll position to the new rows. The browser draws a blinking line itself. Other carets are drawn with the selection. `Terminal` takes the `terminal.integrated` settings and the theme's terminal colors. xterm writes text colors as style attributes, so the workbench page's policy allows those. Rust's allowlist strips them from every report before it reaches Viewer.
+
+Tabs and small headings keep the sizes in design.md, and Viewer keeps the look of a printed page in every theme. The theme decides every other color. Only error text changes: its lightness moves when a theme makes it too weak to read, its hue stays.
+
+These are the user's settings, so Copilot changes them with VS Code's own settings tools and needs nothing from R4VS.
+
 ## Colors in other languages
 
 `languages.rs` colors Python, shell, SQL, Julia, Stan, C++ and JavaScript chunks from one table and one scanner. A library such as syntect or tree-sitter would add a regular expression engine or a C grammar per language for colors alone. It knows comments, text, numbers, keywords and calls, and nothing in R4VS decides anything from it. A chunk's code is scanned from its first line, because a string or comment can begin above the view, but above the view only the characters that can begin one are looked for. An unknown language stays plain. The `#|`, `//|` and `--|` lines a chunk begins with show as options in every language, R included. Shell here-documents, JavaScript regular expressions and nested template literals can get wrong colors. R keeps its own lexer. Copilot reads the text, so colors need no tool.

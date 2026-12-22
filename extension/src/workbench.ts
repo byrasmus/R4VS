@@ -104,6 +104,9 @@ type Table = {
   names: string[];
   columns: {name: string; kind: string; cells: (string | null)[]}[];
 };
+const pick = (settings: vscode.WorkspaceConfiguration, keys: string[]) =>
+  Object.fromEntries(keys.map(key => [key, settings.get(key)]));
+
 export type Query =
   | {packages: object}
   | {reference: {package: string; topic: string}}
@@ -1575,6 +1578,38 @@ export class Workbench implements vscode.CustomTextEditorProvider {
         sharing: !!settings.get('agentTools') && !!settings.get<string[]>('sharedSurfaces')?.includes('plot')
       });
     };
+    // VS Code gives a webview the editor's font but none of these.
+    const typography = () => {
+      const editor = vscode.workspace.getConfiguration('editor', doc);
+      const shell = vscode.workspace.getConfiguration('terminal.integrated');
+      send({
+        type: 'typography',
+        ...pick(editor, [
+          'lineHeight',
+          'letterSpacing',
+          'tabSize',
+          'lineNumbers',
+          'cursorStyle',
+          'cursorBlinking',
+          'cursorWidth'
+        ]),
+        terminal: pick(shell, [
+          'fontFamily',
+          'fontSize',
+          'fontWeight',
+          'fontWeightBold',
+          'lineHeight',
+          'letterSpacing',
+          'cursorStyle',
+          'cursorStyleInactive',
+          'cursorBlinking',
+          'cursorWidth',
+          'scrollback',
+          'minimumContrastRatio',
+          'drawBoldTextInBrightColors'
+        ])
+      });
+    };
     const fixes = new Map<number, NonNullable<Feedback['fix']>>();
     let syntaxErrors = 0;
     const clearFeedback = () => {
@@ -1596,6 +1631,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     const config = vscode.workspace.onDidChangeConfiguration(event => {
       if (event.affectsConfiguration('r4vs.rstudioBindings')) shortcuts();
       if (event.affectsConfiguration('r4vs')) preferences();
+      if (event.affectsConfiguration('editor', doc) || event.affectsConfiguration('terminal.integrated')) typography();
     });
     const restore = () => {
       send(this.panelState(panel));
@@ -1673,6 +1709,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             this.panels.set(panel, doc);
             shortcuts(true);
             preferences();
+            typography();
             if (!viewer) sync();
             // Start R with the first workbench only. A stopped or crashed session never restarts by itself.
             const start = this.autoStart && this.state.phase === 'off' ? this.start(doc) : undefined;
@@ -2118,9 +2155,11 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     const nonce = randomBytes(16).toString('hex');
     const terminal =
       view === 'workbench' ? `<link rel="stylesheet" href="${asset('node_modules/@xterm/xterm/css/xterm.css')}">` : '';
+    // xterm writes its text colors as style attributes.
+    const attributes = view === 'workbench' ? " style-src-attr 'unsafe-inline';" : '';
     return `<!doctype html><html lang="en"><head>
       <meta charset="utf-8">
-      <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}' 'strict-dynamic' 'wasm-unsafe-eval'; connect-src ${web.cspSource}; style-src ${web.cspSource}; style-src-elem ${web.cspSource} 'unsafe-inline'; img-src blob: data:; form-action 'none'; base-uri 'none'">
+      <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}' 'strict-dynamic' 'wasm-unsafe-eval'; connect-src ${web.cspSource}; style-src ${web.cspSource}; style-src-elem ${web.cspSource} 'unsafe-inline';${attributes} img-src blob: data:; form-action 'none'; base-uri 'none'">
       ${terminal}
       <link rel="stylesheet" href="${asset('resources/workbench.css')}">
       </head><body data-view="${view}"><script nonce="${nonce}" type="module" src="${asset('out/host.mjs')}"></script></body></html>`;

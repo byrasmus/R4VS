@@ -8,6 +8,8 @@ pub(super) struct Hints {
     cursor: Option<(u32, u32)>,
     hover: Option<usize>,
     composing: bool,
+    // The native caret has one shape. Every other one is drawn with the selection.
+    drawn: bool,
     // A command is typing text that can span lines.
     pub(super) typing: bool,
     chunks: Chunks,
@@ -359,7 +361,6 @@ impl Ui {
         }
         gears.set_inner_html(&html);
         folds.set_inner_html(&fold::arrows_html(&chunks.arrows));
-        // The webview's content policy refuses style attributes in markup.
         let place = |layer: &HtmlElement, i: usize, row: usize, rows: usize| {
             let item: HtmlElement = layer.children().item(i as u32).unwrap().unchecked_into();
             let shown = rows - (chunks.gaps.skipped(row + rows) - chunks.gaps.skipped(row));
@@ -456,7 +457,7 @@ impl Ui {
     // owns text, undo, selection and input methods, while this layer shows caret and selection.
     fn draw_selection(&self) {
         let layer = el("selection");
-        if self.hints.gaps.is_empty() {
+        if self.hints.gaps.is_empty() && !self.hints.drawn {
             if layer.has_child_nodes() {
                 layer.set_inner_html("");
             }
@@ -516,6 +517,22 @@ impl Ui {
             el("source-sheet").set_scroll_top(top + moved);
         }
         self.source_viewport();
+    }
+
+    /// Fits the text again after VS Code's typography or caret changed. The top row stays.
+    pub(super) fn restyle(&mut self) {
+        let Viewport { line, top, .. } = self.hints.viewport;
+        let row = self.hints.gaps.row_at(top, line.max(1));
+        self.hints.drawn = el("editor").class_list().contains("drawn");
+        self.widen();
+        self.resize_outputs();
+        self.source_viewport();
+        self.align(self.source.row(self.source.byte(head())));
+        self.fit();
+        if top > 0 {
+            el("source-sheet").set_scroll_top(self.hints.gaps.top(row, line_height()));
+        }
+        self.reposition_source();
     }
 
     // Moves the native text so this row lies exactly under its painted line.

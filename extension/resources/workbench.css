@@ -21,8 +21,22 @@
   --subline: color-mix(in srgb, var(--fg) 7%, var(--bg));
   --bar: var(--vscode-sideBar-background, var(--bg));
   --code-size: var(--vscode-editor-font-size, 14px);
+  /* host.mts sets these from the editor settings that VS Code does not give a webview. */
+  --line-ratio: 1.35;
+  --line-height: max(8px, round(nearest, calc(var(--code-size) * var(--line-ratio)), 1px));
   --code:
-    var(--code-size) / round(nearest, calc(var(--code-size) * 1.4), 1px) var(--vscode-editor-font-family), monospace;
+    var(--vscode-editor-font-weight, normal) var(--code-size) / var(--line-height) var(--vscode-editor-font-family),
+    monospace;
+}
+body {
+  --error: var(--vscode-errorForeground);
+}
+/* Some themes have an error color that is hard to read as text. Keep its hue and move only its lightness. */
+body.vscode-light {
+  --error: oklch(from var(--vscode-errorForeground) min(l, 0.55) c h);
+}
+body.vscode-dark {
+  --error: oklch(from var(--vscode-errorForeground) max(l, 0.7) c h);
 }
 body.vscode-high-contrast,
 body.vscode-high-contrast-light {
@@ -309,9 +323,9 @@ pre,
 textarea,
 #log {
   font: var(--code);
-  tab-size: 2;
-  font-variant-ligatures: none;
-  letter-spacing: 0;
+  tab-size: var(--tab-size, 2);
+  font-feature-settings: var(--vscode-editor-font-feature-settings, 'liga' 0, 'calt' 0);
+  letter-spacing: var(--letter-spacing, 0);
   margin: 0;
 }
 textarea {
@@ -611,7 +625,7 @@ textarea {
 }
 #data-error {
   padding: 6px 12px;
-  color: var(--vscode-errorForeground);
+  color: var(--error);
   max-height: 25%;
   overflow: auto;
 }
@@ -1062,7 +1076,7 @@ textarea {
   overflow-wrap: anywhere;
 }
 #chunk-options-error {
-  color: var(--vscode-errorForeground);
+  color: var(--error);
 }
 #chunk-actions {
   position: absolute;
@@ -1112,6 +1126,34 @@ textarea {
   box-shadow: 0 0 0 0.5px var(--vscode-editorCursor-foreground, var(--fg));
   animation: caret 1s step-end infinite;
 }
+#editor[data-blink='solid'] .caret {
+  animation: none;
+}
+#editor[data-caret^='line'] .caret {
+  box-shadow: none;
+  width: var(--caret-width, 2px);
+  margin-right: calc(-1 * var(--caret-width, 2px));
+  background: var(--vscode-editorCursor-foreground, var(--fg));
+}
+#editor:is([data-caret^='block'], [data-caret^='underline']) .caret {
+  box-shadow: none;
+  width: 1ch;
+  margin-right: -1ch;
+}
+#editor[data-caret='block'] .caret {
+  background: color-mix(in srgb, var(--vscode-editorCursor-foreground, var(--fg)) 50%, transparent);
+}
+#editor[data-caret='block-outline'] .caret {
+  outline: 1px solid var(--vscode-editorCursor-foreground, var(--fg));
+  outline-offset: -1px;
+}
+#editor[data-caret^='underline'] .caret {
+  border-bottom: 2px solid var(--vscode-editorCursor-foreground, var(--fg));
+  box-sizing: border-box;
+}
+#editor[data-caret='underline-thin'] .caret {
+  border-bottom-width: 1px;
+}
 #source-sheet:not(:focus-within) ~ #selection .caret {
   display: none;
 }
@@ -1122,10 +1164,10 @@ textarea {
   }
 }
 /* Results between lines. The field keeps the selection, #selection shows it. */
-#editor.spaced #script {
+#editor:is(.spaced, .drawn) #script {
   caret-color: transparent;
 }
-#editor.spaced #script::selection {
+#editor:is(.spaced, .drawn) #script::selection {
   background: transparent;
 }
 #editor .space {
@@ -1133,6 +1175,18 @@ textarea {
 }
 .literate #editor {
   --text: 50px;
+}
+#editor[data-numbers='off'] {
+  --text: 6px;
+  & #gutter {
+    display: none;
+  }
+  & #folds {
+    left: 1px;
+  }
+}
+.literate #editor[data-numbers='off'] {
+  --text: 18px;
 }
 #folds {
   position: absolute;
@@ -1417,7 +1471,7 @@ section > .output-text:nth-child(2) {
 }
 #conflict,
 .error {
-  color: var(--vscode-errorForeground);
+  color: var(--error);
 }
 .c {
   color: var(--dim);
@@ -2691,7 +2745,7 @@ main.literate {
   max-height: 30%;
   overflow: auto;
   padding: 8px 12px;
-  color: var(--vscode-errorForeground);
+  color: var(--error);
   font: var(--code);
 }
 #page-zoom:not([hidden]) {
@@ -2777,8 +2831,15 @@ main.literate {
   font-family: var(--vscode-editor-font-family), monospace;
   font-size: 0.86em;
   color: #115554;
+  /* The page is always light. VS Code's own style for code and quotes follows the theme. */
+  background: #f3f6f7;
+}
+#paper pre code {
+  background: none;
 }
 #paper pre {
+  font-feature-settings: normal;
+  letter-spacing: normal;
   background: #f3f6f7;
   border-left: 2px solid #91b9b5;
   padding: 0.6em 1em;
@@ -2802,7 +2863,11 @@ main.literate {
 #paper th {
   border-top: 1px solid #607c84;
 }
+#paper a {
+  color: #1f5fa8;
+}
 #paper blockquote {
+  background: none;
   margin: 1em 0;
   border-left: 2px solid #91b9b5;
   padding-left: 1em;

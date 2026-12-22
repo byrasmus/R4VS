@@ -824,6 +824,11 @@ pub fn source_resized() {
     });
 }
 
+#[wasm_bindgen]
+pub fn restyle() {
+    UI.with_borrow_mut(Ui::restyle);
+}
+
 fn row_index(event: &MouseEvent, attribute: &str) -> Option<usize> {
     let target = event.target()?.unchecked_into::<HtmlElement>();
     let row = target.closest(&format!("[{attribute}]")).unwrap()?;

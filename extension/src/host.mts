@@ -1,9 +1,36 @@
-import type {Terminal} from '@xterm/xterm';
-import init, {receive, grid_resized, source_resized, mount, mount_zoom, plot_resized} from './r4vs_ui.js';
+import type {ITerminalOptions, Terminal} from '@xterm/xterm';
+import init, {receive, grid_resized, source_resized, mount, mount_zoom, plot_resized, restyle} from './r4vs_ui.js';
 
 type Bytes = Uint8Array<ArrayBuffer>;
 type Send = (action: string, options?: object) => void;
 type PlotView = 'pane' | 'zoom';
+// VS Code's settings under editor and terminal.integrated, with their own names.
+type Typography = {
+  lineHeight: number;
+  letterSpacing: number;
+  tabSize: number;
+  lineNumbers: string;
+  cursorStyle: string;
+  cursorBlinking: string;
+  cursorWidth: number;
+  terminal: {
+    fontFamily?: string;
+    fontSize?: number;
+    lineHeight?: number;
+    cursorStyle?: string;
+    cursorStyleInactive?: string;
+    cursorBlinking?: boolean;
+    cursorWidth?: number;
+  } & Pick<
+    ITerminalOptions,
+    | 'fontWeight'
+    | 'fontWeightBold'
+    | 'letterSpacing'
+    | 'scrollback'
+    | 'minimumContrastRatio'
+    | 'drawBoldTextInBrightColors'
+  >;
+};
 // Only the messages that need the page. Rust validates and handles every other one.
 type Message =
   | {type: 'terminal'; id: string; warning?: string; reason?: string; bytes?: Bytes}
@@ -11,7 +38,8 @@ type Message =
   | {type: 'plot'; view?: string; keep?: boolean; png?: Bytes | string}
   | {type: 'chunkPlot'; png?: Bytes | string}
   | {type: 'file'; image?: Bytes | string; mime?: string}
-  | {type: 'state'; session?: string};
+  | {type: 'state'; session?: string}
+  | ({type: 'typography'} & Typography);
 
 declare global {
   function acquireVsCodeApi(): {postMessage(message: unknown): void};
@@ -41,7 +69,7 @@ window.r4vsCopy = message => {
   host.postMessage(message);
 };
 let session: string | undefined;
-let terminal: {term: Terminal; id: string; send: Send; close(): void} | undefined;
+let terminal: {term: Terminal; id: string; send: Send; theme(): void; close(): void} | undefined;
 let opening = false;
 // One object URL per plot view. The pane, Zoom and the export preview show different sizes.
 const plotUrls = new Map<string, string>();
@@ -52,6 +80,68 @@ const info = (message: string, restart = false) => {
   bar.firstElementChild!.textContent = message;
   (bar.lastElementChild as HTMLElement).hidden = !restart;
 };
+
+const mac = /Mac/.test(navigator.platform);
+let typography: Typography | undefined;
+// VS Code's own rule: 0 follows the font size, below 8 is a factor and the rest is pixels.
+function typeset() {
+  if (!typography || document.body.dataset.view === 'zoom') return;
+  const {lineHeight, letterSpacing, tabSize, lineNumbers, cursorStyle, cursorBlinking, cursorWidth} = typography;
+  const style = document.documentElement.style;
+  const set = (name: string, value: string) => {
+    if (style.getPropertyValue(name) !== value) style.setProperty(name, value);
+  };
+  if (lineHeight >= 8) set('--line-height', Math.round(lineHeight) + 'px');
+  else style.removeProperty('--line-height');
+  set('--line-ratio', String(lineHeight > 0 && lineHeight < 8 ? lineHeight : mac ? 1.5 : 1.35));
+  set('--letter-spacing', letterSpacing + 'px');
+  set('--tab-size', String(tabSize));
+  set('--caret-width', (cursorWidth || (cursorStyle === 'line-thin' ? 1 : 2)) + 'px');
+  const editor = el('editor');
+  editor.dataset.numbers = lineNumbers;
+  editor.dataset.caret = cursorStyle;
+  editor.dataset.blink = cursorBlinking;
+  const native = cursorStyle.startsWith('line') && cursorBlinking !== 'solid' && !cursorWidth;
+  editor.classList.toggle('drawn', !native);
+}
+// The font also follows a VS Code zoom or theme change, which only shows in the computed style.
+let fonts = '';
+function refit(force = false) {
+  if (document.body.dataset.view === 'zoom') return;
+  const {font} = getComputedStyle(el('script'));
+  if (!force && font === fonts) return;
+  fonts = font;
+  restyle();
+}
+
+const camel = (color: string) => color[0]!.toLowerCase() + color.slice(1);
+const ansi = ['Black', 'Red', 'Green', 'Yellow', 'Blue', 'Magenta', 'Cyan', 'White'].flatMap(c => [c, 'Bright' + c]);
+const caretStyle = (style: string) => (style === 'line' ? 'bar' : style);
+function terminalOptions(screen: HTMLElement): ITerminalOptions {
+  const css = getComputedStyle(screen);
+  const color = (name: string) => css.getPropertyValue('--vscode-' + name).trim() || undefined;
+  const {fontFamily, fontSize, lineHeight, cursorStyle, cursorStyleInactive, cursorBlinking, cursorWidth, ...rest} =
+    typography?.terminal ?? {};
+  return {
+    ...rest,
+    cursorStyle: caretStyle(cursorStyle ?? 'block') as ITerminalOptions['cursorStyle'],
+    cursorInactiveStyle: caretStyle(cursorStyleInactive ?? 'outline') as ITerminalOptions['cursorInactiveStyle'],
+    cursorBlink: cursorBlinking ?? false,
+    cursorWidth: Math.max(1, cursorWidth ?? 1),
+    fontFamily: fontFamily || css.fontFamily,
+    fontSize: fontSize ?? parseFloat(css.fontSize),
+    lineHeight: Math.max(1, lineHeight ?? 1),
+    theme: {
+      background: css.backgroundColor,
+      foreground: css.color,
+      cursor: color('terminalCursor-foreground') ?? css.color,
+      cursorAccent: color('terminalCursor-background') ?? css.backgroundColor,
+      selectionBackground: color('terminal-selectionBackground'),
+      selectionForeground: color('terminal-selectionForeground'),
+      ...Object.fromEntries(ansi.map(name => [camel(name), color('terminal-ansi' + name)]))
+    }
+  };
+}
 
 window.r4vsTerminal = async () => {
   if (terminal) return terminal.term.focus();
@@ -73,21 +163,16 @@ window.r4vsTerminal = async () => {
     const send: Send = (action, options) =>
       host.postMessage({type: 'terminal', id, session: target, action, ...options});
     const term = new Terminal({
-      cursorStyle: 'bar',
-      cursorInactiveStyle: 'none',
-      scrollback: 2000,
+      ...terminalOptions(screen),
       linkHandler: {activate() {}},
       screenReaderMode: document.body.classList.contains('vscode-using-screen-reader')
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
     const theme = () => {
-      const css = getComputedStyle(screen);
-      term.options.theme = {background: css.backgroundColor, foreground: css.color, cursor: css.color};
-      term.options.fontFamily = css.fontFamily;
-      term.options.fontSize = parseFloat(css.fontSize);
+      Object.assign(term.options, terminalOptions(screen));
+      if (screen.clientWidth && screen.clientHeight) fit.fit();
     };
-    theme();
     screen.replaceChildren();
     term.open(screen);
     fit.fit();
@@ -101,6 +186,7 @@ window.r4vsTerminal = async () => {
       term,
       id,
       send,
+      theme,
       close() {
         resize.disconnect();
         colors.disconnect();
@@ -122,6 +208,13 @@ window.r4vsTerminal = async () => {
 };
 
 function onMessage({data}: MessageEvent<Message>) {
+  if (data.type === 'typography') {
+    typography = data;
+    typeset();
+    refit(true);
+    terminal?.theme();
+    return;
+  }
   if (data.type === 'clipboard') {
     if (data.png) copying?.resolve(new Blob([data.png], {type: 'image/png'}));
     else copying?.reject(new Error(data.error ?? 'R returned no image.'));
@@ -188,7 +281,10 @@ try {
   // VS Code changes body classes and theme variables when the color theme changes.
   // Plots draw in the editor colours, so a theme change redraws them.
   const view: PlotView = document.body.dataset.view === 'zoom' ? 'zoom' : 'pane';
-  const recolor = new MutationObserver(() => plot_resized(view));
+  const recolor = new MutationObserver(() => {
+    refit();
+    plot_resized(view);
+  });
   for (const node of [document.documentElement, document.body])
     recolor.observe(node, {attributes: true, attributeFilter: ['class', 'style']});
   window.addEventListener('message', onMessage);

@@ -88,19 +88,6 @@ function(input) {
     grDevices::replayPlot(plot)
     finish(opened)
   }
-  render_plot <- function(request) {
-    plot <- recorded(request$plot)
-    size <- list(
-      width = pixels(request$width), height = pixels(request$height), scale = scaling(request$scale),
-      colors = theme(request$colors)
-    )
-    raster <- replay(
-      function() capture_device(size$width, size$height, size$scale, !is.null(size$colors)), plot,
-      function(capture) capture(native = TRUE)
-    )
-    if (isTRUE(request$pane)) screen <<- size
-    c(list(raster = raster), size)
-  }
   export_plot <- function(request) {
     plot <- recorded(request$plot)
     width <- pixels(request$width)
@@ -679,7 +666,20 @@ function(input) {
           reference = hint <- reference(command$reference$package, command$reference$topic),
           object = detail <- object_detail(command$object),
           help = help <- find_help(command$help$topic, command$help$package),
-          render = rendered <- render_plot(command$render),
+          render = {
+            request <- command$render
+            plot <- recorded(request$plot)
+            size <- list(
+              width = pixels(request$width), height = pixels(request$height), scale = scaling(request$scale),
+              colors = theme(request$colors)
+            )
+            raster <- replay(
+              function() capture_device(size$width, size$height, size$scale, !is.null(size$colors)), plot,
+              function(capture) capture(native = TRUE)
+            )
+            if (isTRUE(request$pane)) screen <<- size
+            rendered <- c(list(raster = raster), size)
+          },
           export = exported <- export_plot(command$export),
           forget = {
             name <- command$forget$plot

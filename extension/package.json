@@ -370,6 +370,33 @@
         }
       },
       {
+        "name": "r4vs_remove_plot",
+        "displayName": "Remove Selected R Plot",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "rPlotRemove",
+        "icon": "$(trash)",
+        "userDescription": "Remove one selected plot from the live session after confirmation. Saved files stay unchanged.",
+        "modelDescription": "Only for an explicit request to remove the selected plot, such as 'fjern mit plot'. Copy session and plot from idle r4vs_session_status. Removes one page from Plots permanently. No image or code is shared. Never use to clear all plots. Recheck status for the remaining page count and selection. Stop if the target changes or removal is uncertain. Never retry automatically.",
+        "when": "config.r4vs.agentTools && r4vs.active",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "session": {
+              "type": "string"
+            },
+            "plot": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "session",
+            "plot"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
         "name": "r4vs_export_plot",
         "displayName": "Save R Plot as Image",
         "canBeReferencedInPrompt": true,

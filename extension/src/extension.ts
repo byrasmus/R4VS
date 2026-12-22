@@ -125,7 +125,7 @@ export function activate(context: vscode.ExtensionContext) {
   let id = 0;
   let readCapacity = 0;
   let approvalRevision = 0;
-  type Operation = 'read' | 'wait' | 'execute' | 'cancel' | 'respond' | 'interrupt';
+  type Operation = 'read' | 'forget' | 'wait' | 'execute' | 'cancel' | 'respond' | 'interrupt';
   // Reads, such as a plot redraw, never change R state. Only other requests make R busy.
   const busy = () => [...pending.values()].some(p => p.operation !== 'read');
   const pending = new Map<
@@ -436,9 +436,10 @@ export function activate(context: vscode.ExtensionContext) {
     const {chunk: submittedChunk, ...sent} = selection ? input : {chunk: undefined};
     const command = selection ? (ui.embedded ? (sent as ConsoleInput) : input.console) : input;
     const cancel = typeof command === 'object' && 'cancel' in command;
+    const forget = typeof command === 'object' && 'forget' in command;
     const consoleInput = typeof command === 'object' && 'console' in command;
     if (pending.size) {
-      if (cancel || busy()) throw new Error('R is busy. Nothing was queued.');
+      if (cancel || forget || busy()) throw new Error('R is busy. Nothing was queued.');
       if (typeof command === 'string' || consoleInput) {
         const version = source?.version;
         const turn = await dispatch({wait: true}, origin, 'wait');
@@ -473,14 +474,15 @@ export function activate(context: vscode.ExtensionContext) {
       return reply;
     }
     if (typeof command !== 'string' && !consoleInput) {
-      const answer = dispatch(command, origin, 'read');
+      const answer = dispatch(command, origin, forget ? 'forget' : 'read');
       const cancellation = interruptOnCancel(origin, token);
       const reply = await answer.finally(() => cancellation?.dispose());
       if (
         session !== target ||
         project !== selectedProject() ||
         !vscode.workspace.isTrusted ||
-        (source && (!belongsToSession(source) || (sender && !ui.connected(sender, source))))
+        // A confirmed removal belongs to the session even if its submitting editor closed.
+        (!forget && source && (!belongsToSession(source) || (sender && !ui.connected(sender, source))))
       )
         throw new Error('Read target changed. Result withheld.');
       const failure = reply.rejected ?? reply.result.error;
@@ -709,9 +711,8 @@ export function activate(context: vscode.ExtensionContext) {
     return target;
   }
   type BuildRequest = {session: string; revision: number; action: string};
-  type PlotExport = {
-    session: string;
-    plot: number;
+  type PlotRequest = {session: string; plot: number};
+  type PlotExport = PlotRequest & {
     format: PlotFormat;
     width: number;
     height: number;
@@ -719,12 +720,15 @@ export function activate(context: vscode.ExtensionContext) {
     path: string;
     open?: boolean;
   };
-  // Resolve the export inside the open project. The plot must still be the one the user sees.
-  function checkPlotExport(input: PlotExport) {
+  function checkPlot(input: PlotRequest) {
     if (input.session !== toolSession() || busy() || ui.awaitingInput) throw new Error('Busy or stale R session.');
     checkSharing('plot');
     if (!ui.plotId || ui.plotId !== input.plot)
       throw new Error('Missing or changed plot. Refresh session status and confirm the intended target.');
+  }
+  // Resolve the export inside the open project. The plot must still be the one the user sees.
+  function checkPlotExport(input: PlotExport) {
+    checkPlot(input);
     if (!(input.format in plotFormats)) throw new Error('Use png, jpeg, tiff, svg or pdf.');
     const size = checkPlotResolution(input.width, input.height, input.dpi);
     const folder = vscode.workspace.workspaceFolders?.[0]?.uri;
@@ -1007,6 +1011,31 @@ export function activate(context: vscode.ExtensionContext) {
           durationMs,
           verification:
             'Read the log with action log and this revision. The exit status alone does not show which checks ran.'
+        });
+      }
+    }),
+    vscode.lm.registerTool<PlotRequest>('r4vs_remove_plot', {
+      prepareInvocation({input}) {
+        checkPlot(input);
+        const {title, detail} = ui.plotRemoval();
+        return {
+          confirmationMessages: {
+            title,
+            message: new vscode.MarkdownString().appendText(detail)
+          }
+        };
+      },
+      async invoke({input}, token) {
+        checkPlot(input);
+        if (token.isCancellationRequested) throw new Error('Cancelled.');
+        const approval = approvalRevision;
+        // After dispatch cancellation cannot undo the removal. Reconcile the UI before withholding results.
+        await ui.removePlot(input.plot, 'agent', async command => (await run(command, 'agent')).result);
+        if (approval !== approvalRevision || input.session !== toolSession() || token.isCancellationRequested)
+          throw new Error('Removal dispatched. Refresh session status before taking any further action.');
+        return toolResult({
+          removed: input.plot,
+          verification: 'Refresh session status and check the remaining page count.'
         });
       }
     }),

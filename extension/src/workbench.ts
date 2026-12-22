@@ -1251,18 +1251,56 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     return this.chosenFolders.get(project.toString()) ?? project;
   }
 
-  private async plotAction(message: {action: string; id: number}, doc: vscode.TextDocument) {
-    const current = this.currentPlot(message.id);
+  plotRemoval() {
+    const {label, session} = this.state;
+    return {
+      title: `Remove plot ${this.plotIndex + 1} of ${this.plots.length}?`,
+      detail: `${label} · ${session}\nRemove one plot from memory. This cannot be undone. Saved files stay unchanged. No image or code is shared.`
+    };
+  }
+
+  async removePlot(revision: number, origin: 'user' | 'agent', run: (command: Query) => Promise<Result>) {
+    if (!revision || revision !== this.plotId) throw new Error('The plot has changed. Select it again.');
+    const plot = this.currentPlot();
+    const page = this.plotIndex + 1;
+    this.broadcast({type: 'plotStatus', text: `Removing plot ${page}…`});
+    try {
+      const {error} = await run({forget: {plot: plot.id}});
+      if (error) throw new Error(error);
+    } catch (error) {
+      if (this.plots.includes(plot)) {
+        this.broadcast({type: 'plotStatus', text: `Removal of plot ${page} not confirmed. Check R before retrying.`});
+        this.renderPlots();
+      }
+      throw error;
+    }
+    // A new session can reuse the same R plot ID. Only remove the original object.
+    const index = this.plots.indexOf(plot);
+    if (index < 0) throw new Error('Plot history changed during removal. Refresh session status.');
+    this.plots.splice(index, 1);
+    for (const [view, shown] of this.plotViews) {
+      if (shown.plot === plot) this.plotViews.delete(view);
+    }
+    this.selectPlot(this.plotIndex > index ? this.plotIndex - 1 : this.plotIndex);
+    const by = origin === 'agent' ? 'Copilot removed' : 'Removed';
+    this.broadcast({type: 'plotStatus', text: `${by} plot ${page}.`});
+  }
+
+  private async plotAction(message: {action: string; id: number}, panel: vscode.WebviewPanel) {
+    if (!Number.isSafeInteger(message.id)) throw new Error('Missing plot selection.');
+    this.currentPlot(message.id);
     const {action} = message;
     if (action === 'zoom') return this.openZoom();
     if (action === 'clear') {
-      this.plots.splice(this.plotIndex, 1);
-      for (const [view, shown] of this.plotViews) {
-        if (shown.plot === current) this.plotViews.delete(view);
-      }
-      this.selectPlot(this.plotIndex);
-      // Free the recording. A failure leaves only memory behind.
-      void this.run({forget: {plot: current.id}}, doc, this.state.session).catch(() => undefined);
+      const revision = this.revision;
+      const {session} = this.state;
+      const {title, detail} = this.plotRemoval();
+      const answer = await vscode.window.showWarningMessage(title, {modal: true, detail}, 'Remove');
+      if (answer !== 'Remove') return;
+      const doc = this.panels.get(panel);
+      if (!doc || !panel.active || session !== this.state.session)
+        throw new Error('The original plot or editor is no longer active.');
+      await this.removePlot(revision, 'user', command => this.run(command, doc, session, panel));
     } else if (action === 'prev' || action === 'next') {
       this.selectPlot(this.plotTarget(action === 'prev' ? 'previous' : 'next').index);
     }
@@ -1705,7 +1743,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
           case 'plot':
             if (!this.belongs(doc) || message.session !== this.state.session) return;
             if (message.action !== 'export') {
-              await this.plotAction(message, doc);
+              await this.plotAction(message, panel);
               break;
             }
             // The dialog stays open with its settings until R answers.

@@ -1461,7 +1461,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     const name = viewer ? 'script' : (documentKind(doc.uri.path) ?? 'script');
     if (name === 'markdown' || name === 'sweave') this.chunked.add(panel);
     const report =
-      name === 'markdown' ? new DocumentPreview(doc, this.root, panel, () => this.connected(panel, doc)) : undefined;
+      name !== 'script' ? new DocumentPreview(doc, this.root, panel, () => this.connected(panel, doc)) : undefined;
     if (report) this.reports.set(panel, report);
     const releasePrompt = () => {
       if (this.active?.panel === panel) this.releaseCallback();

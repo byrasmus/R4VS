@@ -30,7 +30,7 @@ pub(super) struct Preview {
 
 // Template contents are inert, including network resources. Only move plain
 // document structure, MathML and embedded raster figures into the live view.
-fn page(html: &str) {
+fn draw(html: &str) {
     let paper = el("paper");
     let template: web_sys::HtmlTemplateElement = paper
         .owner_document()
@@ -133,9 +133,15 @@ fn page(html: &str) {
 }
 
 impl Preview {
-    pub(super) fn show(self, pending: bool) {
-        let knit = self.name.to_ascii_lowercase().ends_with(".rmd");
-        let label = if knit { "Knit" } else { "Render" };
+    pub(super) fn show(self, pending: bool, kind: Kind) {
+        let page = kind == Kind::Markdown;
+        let label = if !page {
+            "Compile PDF"
+        } else if self.name.to_ascii_lowercase().ends_with(".rmd") {
+            "Knit"
+        } else {
+            "Render"
+        };
         el("render-label").set_inner_text(label);
         el("auto-label").set_inner_text(&format!("{label} on save"));
         disabled("source-save", self.saved);
@@ -172,8 +178,12 @@ impl Preview {
         }
         el("preview-cancel").set_hidden(!self.running);
         disabled("preview-refresh", self.data);
+        if !page && (self.running || self.error.is_some() || self.file.is_some()) {
+            el("viewer-empty").set_hidden(true);
+            el("report-view").set_hidden(false);
+        }
         if let Some(html) = self.html {
-            page(&html);
+            draw(&html);
         }
         let status = el("preview-state");
         let stale = format!("{label} to update");
@@ -190,11 +200,17 @@ impl Preview {
                 "Rendering…"
             }
         } else if self.error.is_some() {
-            "Preview stopped"
+            if page {
+                "Preview stopped"
+            } else {
+                "Compile failed"
+            }
         } else if !self.saved {
             "Unsaved changes"
         } else if self.stale {
             stale.as_str()
+        } else if !page {
+            "PDF written"
         } else {
             match self.kind.as_deref() {
                 Some("data") => "Updated · clean R",
@@ -228,21 +244,39 @@ pub(super) fn open(kind: Kind) {
         .unwrap();
     el("chunk-tools").set_hidden(kind == Kind::Latex);
     // Sweave and LaTeX have neither a preview nor chunks in other languages.
+    el("report-controls").set_hidden(false);
     if kind == Kind::Markdown {
-        el("report-controls").set_hidden(false);
         el("viewer-empty").set_hidden(true);
         el("report-view").set_hidden(false);
         select("viewer");
     } else {
-        el("chunk-more").set_hidden(true);
+        for id in [
+            "chunk-more",
+            "render-more",
+            "auto-choice",
+            "page-zoom",
+            "paper-scroll",
+        ] {
+            el(id).set_hidden(true);
+        }
+        el("render-icon").set_attribute("href", "#i-pdf").unwrap();
+        el("preview-refresh")
+            .set_attribute(
+                "title",
+                if kind == Kind::Sweave {
+                    "Save, run all code, replace the .tex and .pdf files and open the PDF (Ctrl+Shift+K)"
+                } else {
+                    "Save, replace the PDF and open it (Ctrl+Shift+K)"
+                },
+            )
+            .unwrap();
     }
 }
 
 pub(super) fn refresh() {
-    if el("report-controls").hidden() {
-        el("state").set_inner_text("Compiling this kind of file is not available yet");
-    } else if !el("preview-refresh").has_attribute("disabled") {
-        request("refresh");
+    if !el("preview-refresh").has_attribute("disabled") {
+        let page = UI.with_borrow(|ui| ui.source.kind == Kind::Markdown);
+        request(if page { "refresh" } else { "pdf" });
     }
 }
 

@@ -2519,7 +2519,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 ui.sharing_status();
             }
         }
-        Message::Preview(preview) => preview.show(ui.pending),
+        Message::Preview(preview) => preview.show(ui.pending, ui.source.kind),
         Message::Document {
             text,
             version,
@@ -3016,7 +3016,8 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             ..
         } => {
             ui.plot(id, png, page, total, shared);
-            if el("report-view").hidden() || el("viewer").hidden() {
+            // A Markdown page in Viewer stays. A compiled file has only its status there.
+            if ui.source.kind != crate::source::Kind::Markdown || el("viewer").hidden() {
                 show("plots");
             }
         }

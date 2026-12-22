@@ -105,7 +105,7 @@
         ></button>
         <div class="pair">
           <button id="preview-refresh" title="Save and update Viewer without running code (Ctrl+Shift+K)"
-            ><svg><use href="#i-knit" /></svg><span id="render-label">Render</span></button
+            ><svg><use id="render-icon" href="#i-knit" /></svg><span id="render-label">Render</span></button
           ><button
             id="render-more"
             title="Render options"
@@ -116,7 +116,7 @@
             ><svg><use href="#i-chevron" /></svg
           ></button>
         </div>
-        <label title="Automatically update Viewer when this document is saved. Never runs code."
+        <label id="auto-choice" title="Automatically update Viewer when this document is saved. Never runs code."
           ><input type="checkbox" role="switch" id="preview-auto" aria-labelledby="auto-label" checked /><span
             id="auto-label"
             >Render on save</span
@@ -687,12 +687,14 @@
             ><svg><use href="#i-export" /></svg><span></span
           ></button>
           <button id="preview-cancel" hidden>Cancel</button>
-          <button id="preview-less" aria-label="Zoom out">−</button>
-          <button id="preview-size" title="Reset zoom">100%</button>
-          <button id="preview-more" aria-label="Zoom in">+</button>
+          <div id="page-zoom">
+            <button id="preview-less" aria-label="Zoom out">−</button>
+            <button id="preview-size" title="Reset zoom">100%</button>
+            <button id="preview-more" aria-label="Zoom in">+</button>
+          </div>
         </div>
         <div id="preview-error" role="alert" hidden></div>
-        <button id="preview-jump" hidden>Go to chunk</button>
+        <button id="preview-jump" hidden>Go to line</button>
         <div id="paper-scroll" tabindex="0" role="region" aria-label="Document preview"
           ><article id="paper" hidden></article
         ></div>

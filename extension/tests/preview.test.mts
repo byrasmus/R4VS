@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, {type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn, spawnSync} from 'node:child_process';
 import {once} from 'node:events';
@@ -9,48 +9,54 @@ import {tmpdir} from 'node:os';
 const build = process.env.R4VS_TEST_OUT || path.join(import.meta.dirname, '../out');
 const binary = path.join(build, process.platform === 'win32' ? 'r4vs-runtime.exe' : 'r4vs-runtime');
 
+/** Starts a preview worker in its own folder and ends it with the test. */
+function worker(t: TestContext, env = process.env) {
+  const cwd = fs.mkdtempSync(path.join(tmpdir(), 'r4vs-report-'));
+  const child = spawn(binary, ['--preview'], {cwd, env, stdio: ['pipe', 'pipe', 'inherit']});
+  const exited = once(child, 'close');
+  // Hooks run in order: end a chunk's leftover process before waiting for the worker.
+  let pid = 0;
+  t.after(() => {
+    try {
+      if (pid) process.kill(pid);
+    } catch {}
+  });
+  t.after(async () => {
+    try {
+      child.stdin.end();
+      assert.deepEqual(await exited, [0, null]);
+    } finally {
+      fs.rmSync(cwd, {recursive: true, force: true});
+    }
+  });
+  const stream = child.stdout.setEncoding('utf8')[Symbol.asyncIterator]();
+  let id = 0;
+  function send(mode: string, text = '') {
+    child.stdin.write(++id + ' ' + mode + ' ' + Buffer.byteLength(text) + '\n' + text);
+  }
+  async function render(mode: string, text: string, expected: string) {
+    send(mode, text);
+    let response = '';
+    while (!response.endsWith('\0')) {
+      const part = await stream.next();
+      assert.equal(part.done, false, 'Preview closed early');
+      response += part.value;
+    }
+    const header = response.slice(0, response.indexOf('\n'));
+    const output = response.slice(header.length + 1, -1);
+    if (header !== id + ' ' + expected) throw Error(header + ' ' + output);
+    return output;
+  }
+  return {cwd, send, render, watch: (leftover: number) => (pid = leftover)};
+}
+
 test(
   'report preview skips code, reuses only matching results and recovers after failure and stop',
   {
     timeout: 120000
   },
   async t => {
-    const cwd = fs.mkdtempSync(path.join(tmpdir(), 'r4vs-report-'));
-    const child = spawn(binary, ['--preview'], {cwd, stdio: ['pipe', 'pipe', 'inherit']});
-    const exited = once(child, 'close');
-    // Hooks run in order: end a chunk's leftover process before waiting for the worker.
-    let pid = 0;
-    t.after(() => {
-      try {
-        if (pid) process.kill(pid);
-      } catch {}
-    });
-    t.after(async () => {
-      try {
-        child.stdin.end();
-        assert.deepEqual(await exited, [0, null]);
-      } finally {
-        fs.rmSync(cwd, {recursive: true, force: true});
-      }
-    });
-    const stream = child.stdout.setEncoding('utf8')[Symbol.asyncIterator]();
-    let id = 0;
-    function send(mode: string, text = '') {
-      child.stdin.write(++id + ' ' + mode + ' ' + Buffer.byteLength(text) + '\n' + text);
-    }
-    async function render(mode: string, text: string, expected: string) {
-      send(mode, text);
-      let response = '';
-      while (!response.endsWith('\0')) {
-        const part = await stream.next();
-        assert.equal(part.done, false, 'Preview closed early');
-        response += part.value;
-      }
-      const header = response.slice(0, response.indexOf('\n'));
-      const output = response.slice(header.length + 1, -1);
-      if (header !== id + ' ' + expected) throw Error(header + ' ' + output);
-      return output;
-    }
+    const {cwd, send, render, watch} = worker(t);
     const doc = fs.readFileSync(path.resolve(import.meta.dirname, '../../fixtures/report.qmd'), 'utf8');
     if (
       (spawnSync('pandoc', ['--version']).error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT' &&
@@ -116,6 +122,7 @@ test(
       'quit(status=as.integer(!requireNamespace("processx",quietly=TRUE)))'
     ]);
     if (processx.status === 1) return t.skip('Install processx to test Stop with a child process.');
+    let pid = 0;
     const watcher = fs.watch(cwd);
     try {
       const started = once(watcher, 'change', {signal: AbortSignal.timeout(15000)});
@@ -132,6 +139,7 @@ test(
       // The file name carries the process ID, so it is complete when the event arrives.
       const [, name] = await started;
       pid = Number(String(name).slice('running-'.length));
+      watch(pid);
       assert.ok(pid > 0);
       send('stop');
     } finally {
@@ -142,3 +150,109 @@ test(
     assert.throws(() => process.kill(pid, 0), {code: 'ESRCH'}, 'Stop left the chunk process running');
   }
 );
+
+// Stands in for a TeX engine. It proves what R4VS starts and reads, not that TeX accepts the document.
+const engine = `
+import fs from 'node:fs';
+import path from 'node:path';
+const file = process.argv.at(-1)!;
+const base = path.parse(file).name;
+const text = fs.readFileSync(file, 'utf8');
+const inputs = (process.env.TEXINPUTS ?? '').split(path.delimiter);
+fs.writeFileSync(base + '.aux', '');
+const fail = (line: string) => {
+  fs.writeFileSync(base + '.log', line);
+  process.exit(1);
+};
+if (text.includes('{Sweave}') && !inputs.some(d => d && fs.existsSync(path.join(d, 'Sweave.sty'))))
+  fail('! LaTeX Error: File Sweave.sty not found.\\n\\nl.2 x\\n');
+// TeX also writes a page after most errors.
+if (text.includes('fejl')) {
+  fs.writeFileSync(base + '.pdf', 'half');
+  fail('! Undefined control sequence.\\nl.3 \\\\fejl\\n                \\n');
+}
+if (text.includes('vent')) {
+  fs.writeFileSync('running-' + process.pid, '');
+  setInterval(() => {}, 1000);
+} else {
+  fs.writeFileSync(base + '.log', '');
+  fs.writeFileSync(base + '.pdf', process.env.STAND_IN + text);
+}
+`;
+
+test('Sweave and LaTeX become a PDF, and a failure or Stop claims none', {timeout: 120000}, async t => {
+  if (spawnSync('Rscript', ['--vanilla', '-e', 'q()']).error) return t.skip('Rscript is required.');
+  const bin = fs.mkdtempSync(path.join(tmpdir(), 'r4vs-tex-'));
+  t.after(() => fs.rmSync(bin, {recursive: true, force: true}));
+  fs.writeFileSync(path.join(bin, 'engine.mts'), engine);
+  const script = path.join(bin, 'engine.mts');
+  for (const name of ['pdflatex', 'xelatex'])
+    if (process.platform === 'win32')
+      fs.writeFileSync(
+        path.join(bin, name + '.bat'),
+        `@set STAND_IN=${name}\r\n@"${process.execPath}" "${script}" %*\r\n`
+      );
+    else
+      fs.writeFileSync(
+        path.join(bin, name),
+        `#!/bin/sh\nSTAND_IN=${name} exec "${process.execPath}" "${script}" "$@"\n`,
+        {mode: 0o755}
+      );
+  const key = Object.keys(process.env).find(name => name.toUpperCase() === 'PATH')!;
+  // R4VS then compiles with R's own driver, not a texi2dvi from this machine.
+  const env = {...process.env, [key]: bin + path.delimiter + process.env[key], R_TEXI2DVICMD: 'emulation'};
+  const {cwd, send, render, watch} = worker(t, env);
+  const compile = (name: string, text: string, expected = 'pdf') => {
+    fs.writeFileSync(path.join(cwd, name), text);
+    return render('pdf', name + '\n' + text, expected);
+  };
+  const tex = '\\documentclass{article}\n\\begin{document}\nÆ\n\\end{document}\n';
+  const pdf = await compile('artikel æ.tex', tex);
+  assert.equal(pdf, path.join(fs.realpathSync.native(cwd), 'artikel æ.pdf'));
+  assert.match(fs.readFileSync(pdf, 'utf8'), /^pdflatex[^]*Æ/);
+  assert.deepEqual(fs.readdirSync(cwd).sort(), ['artikel æ.pdf', 'artikel æ.tex'], 'only the PDF is left');
+  await compile('artikel æ.tex', '% !TeX program = XeLaTeX\n' + tex);
+  assert.match(fs.readFileSync(pdf, 'utf8'), /^xelatex/);
+  // Names that look like patterns are only names, and files from before stay.
+  fs.writeFileSync(path.join(cwd, 'b1.aux'), 'mine');
+  fs.writeFileSync(path.join(cwd, 'b[1].log'), 'mine');
+  await compile('b[1].tex', tex);
+  assert.deepEqual(
+    fs.readdirSync(cwd).filter(name => name.startsWith('b')),
+    ['b1.aux', 'b[1].log', 'b[1].pdf', 'b[1].tex']
+  );
+  // A failed run leaves a PDF behind, so only the answer tells that it failed.
+  assert.match(await compile('artikel æ.tex', tex.replace('Æ', '\\fejl'), 'error'), /^Line 3 · [^]*Undefined control/);
+
+  const chunk = '<<a, echo=FALSE>>=\nfile.create("ran")\ncat("støj", 6 * 7)\n@\n';
+  const sweave = tex.replace('Æ\n', chunk);
+  assert.match(fs.readFileSync(await compile('s.Rnw', sweave), 'utf8'), /\{Sweave\}[^]*støj 42/);
+  const knitr = await compile('k.Rnw', '% !Rnw weave = knitr\n' + sweave);
+  assert.match(fs.readFileSync(knitr, 'utf8'), /\{knitrout\}[^]*støj 42/);
+  const plots = tex.replace('Æ\n', '<<>>=\nplot(1)\n@\n<<fig=TRUE, echo=FALSE>>=\nplot(2)\n@\n');
+  assert.match(fs.readFileSync(await compile('s.Rnw', plots), 'utf8'), /includegraphics\{s-002\}/);
+  assert.ok(fs.statSync(path.join(cwd, 's-002.pdf')).size > 0);
+  assert.equal(fs.existsSync(path.join(cwd, 'Rplots.pdf')), false);
+  assert.match(
+    await compile('s.Rnw', sweave.replace('cat(', 'stop("av") #'), 'error'),
+    /^Render failed\n\D*chunk 1 [^]*av/
+  );
+  fs.rmSync(path.join(cwd, 'ran'));
+  // A document names a program to run. Only a TeX engine is accepted, and before any code runs.
+  assert.match(await compile('s.Rnw', '% !TeX program = cmd\n' + sweave, 'error'), /instead of cmd/);
+  assert.equal(fs.existsSync(path.join(cwd, 'ran')), false);
+
+  const waits = tex.replace('Æ', 'vent');
+  fs.writeFileSync(path.join(cwd, 'v.tex'), waits);
+  const changes = fs.promises.watch(cwd, {signal: AbortSignal.timeout(15000)});
+  send('pdf', 'v.tex\n' + waits);
+  let pid = 0;
+  for await (const {filename} of changes) {
+    pid = Number(/^running-(\d+)$/.exec(filename ?? '')?.[1] ?? 0);
+    if (pid) break;
+  }
+  watch(pid);
+  send('stop');
+  await compile('artikel æ.tex', tex);
+  assert.throws(() => process.kill(pid, 0), {code: 'ESRCH'}, 'Stop left the engine running');
+});

@@ -629,6 +629,8 @@ export function activate(context: vscode.ExtensionContext) {
         ui.report?.status.id !== input.preview
       )
         throw new Error('Missing or stale report. Refresh status and select the intended document.');
+      if (!ui.report.accepts(input.previewAction))
+        throw new Error('This kind of document only compiles to PDF. Use pdf, inspect, open or cancel.');
     }
     if (input.feedback !== undefined || input.fixDelimiter !== undefined) {
       if (
@@ -1070,15 +1072,23 @@ export function activate(context: vscode.ExtensionContext) {
             const report = ui.report!;
             const action = input.previewAction;
             const format = formatOf(action);
+            const kind = documentKind(report.doc.uri.path);
+            const files =
+              kind === 'sweave'
+                ? 'Runs all code, then TeX. Writes the .tex, .pdf and figure files beside the document, replaces earlier ones and opens the PDF. No output is shared by this action.'
+                : 'Runs TeX and no R code. Writes the .pdf file beside the document, replaces an earlier one and opens it. No output is shared by this action.';
             const message = new vscode.MarkdownString().appendText(
               report.doc.uri.fsPath +
                 ' · version ' +
                 report.doc.version +
                 '\n' +
                 (format
-                  ? 'Run the saved document in a clean process with your permissions, including file and network access. Writes the ' +
-                    format +
-                    ' file beside the document or in the project output folder, replaces an earlier one and opens it. No output is shared by this action.'
+                  ? 'Run the saved document in a clean process with your permissions, including file and network access. ' +
+                    (kind === 'markdown'
+                      ? 'Writes the ' +
+                        format +
+                        ' file beside the document or in the project output folder, replaces an earlier one and opens it. No output is shared by this action.'
+                      : files)
                   : action === 'data'
                     ? 'Run the saved document in a clean R process with your permissions, including file and network access. No output is shared by this action.'
                     : action === 'inspect'

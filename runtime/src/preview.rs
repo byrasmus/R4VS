@@ -113,23 +113,27 @@ impl Worker<'_> {
         let folder = std::env::current_dir()?;
         let document = folder.join(name);
         unchanged(&document, text)?;
-        let result = self.write_file(id, format, &document);
+        let result = self.write_file(id, format, &document, text);
         unchanged(&document, text)?;
         result
     }
 
-    // R Markdown goes through rmarkdown and Quarto through its own command, like RStudio.
-    fn write_file(&self, id: u64, format: &str, document: &Path) -> io::Result<String> {
-        let quarto = document
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("qmd"));
+    // Quarto goes through its own command, like in RStudio. knit.R picks the tool for the rest.
+    fn write_file(&self, id: u64, format: &str, document: &Path, text: &str) -> io::Result<String> {
+        let is = |name| {
+            document
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case(name))
+        };
+        let quarto = is("qmd");
+        let latex = if is("tex") { text } else { "" };
         if !quarto {
             let input = format!("{}\n{format}_document\n", document.display());
             // A run that quits early must not hand over the path of an earlier one.
             let written = self.scratch.join("knitted");
             let _ = std::fs::remove_file(&written);
             self.r(id, include_str!("knit.R"), &input)
-                .map_err(|e| failed(&e.to_string(), format))?;
+                .map_err(|e| failed(&e.to_string(), format, latex))?;
             let path = std::fs::read_to_string(written)
                 .map_err(|_| io::Error::other("R stopped before the file was written."))?;
             return Ok(path.trim_end().to_owned());
@@ -154,7 +158,7 @@ impl Worker<'_> {
             io::ErrorKind::NotFound => {
                 io::Error::other("Install Quarto on the workspace host, or set QUARTO_PATH to it.")
             }
-            _ => failed(&e.to_string(), format),
+            _ => failed(&e.to_string(), format, latex),
         })?;
         // Quarto names it from the document's folder, also inside a project.
         log.lines()
@@ -305,7 +309,23 @@ fn unchanged(document: &Path, text: &str) -> io::Result<()> {
 
 // knitr names the lines of the chunk that failed, as "report.Rmd:6-8 [label]" or, before
 // version 1.45, "lines 6-8 [label] (report.Rmd)". A child document comes before its parent.
-fn failed(reason: &str, format: &str) -> io::Error {
+fn failed(reason: &str, format: &str, latex: &str) -> io::Error {
+    // TeX gives the number and start of a line but not its file, which can be an included one.
+    // Only trust it when the document has that text on that line.
+    let in_tex = || {
+        let mut lines = reason.lines().filter_map(|line| line.strip_prefix("l."));
+        lines.find_map(|line| {
+            let (number, shown) = line.split_once(' ')?;
+            let number = number.parse::<usize>().ok()?;
+            let own = latex.lines().nth(number.checked_sub(1)?)?;
+            let shown = shown.trim();
+            let found = match shown.strip_prefix("...") {
+                Some(end) => !end.is_empty() && own.contains(end),
+                None => own.trim_start().starts_with(shown),
+            };
+            (found && !shown.is_empty()).then_some(number)
+        })
+    };
     let line = reason
         .lines()
         .rev()
@@ -316,7 +336,8 @@ fn failed(reason: &str, format: &str) -> io::Error {
                 place[..label].rsplit(':').next().unwrap_or_default()
             });
             place.split('-').next()?.trim().parse::<usize>().ok()
-        });
+        })
+        .or_else(in_tex);
     let reason = reason.replace("\r\n", "\n");
     // Quarto, tinytex and a shell each say it their own way.
     let no_tex = [
@@ -587,14 +608,30 @@ mod tests {
             ),
             ("pandoc missing", "Render failed\npandoc missing"),
         ] {
-            let text = failed(log, "html").to_string();
+            let text = failed(log, "html", "").to_string();
             assert!(text.starts_with(line), "{text}");
         }
         for log in [
             "No TeX installation was detected.",
             "'\"pdflatex\"' not found",
         ] {
-            assert!(failed(log, "pdf").to_string().starts_with("PDF needs TeX."));
+            let text = failed(log, "pdf", "").to_string();
+            assert!(text.starts_with("PDF needs TeX."), "{text}");
+        }
+        for (shown, latex, start) in [
+            ("l.2 \\fejl", "a\n  \\fejl her\n", "Line 2 · "),
+            (
+                "l.2 ...æ \\fejl",
+                "a\nen lang linje æ \\fejl her\n",
+                "Line 2 · ",
+            ),
+            // The same number in an included file, and in the .tex Sweave wrote.
+            ("l.2 \\fejl", "a\nb\n", "Render failed"),
+            ("l.2 \\fejl", "", "Render failed"),
+        ] {
+            let log = format!("LaTeX errors:\n! Undefined control sequence.\n{shown}\n");
+            let text = failed(&log, "pdf", latex).to_string();
+            assert!(text.starts_with(start), "{text}");
         }
     }
 

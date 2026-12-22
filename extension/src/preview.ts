@@ -50,6 +50,8 @@ export class DocumentPreview {
   private closed = false;
   private dirty = false;
   private readonly save: vscode.Disposable;
+  // Sweave and LaTeX only become a PDF. There is no page of them to draft or update.
+  private readonly kind: ReturnType<typeof documentKind>;
 
   constructor(
     readonly doc: vscode.TextDocument,
@@ -57,6 +59,8 @@ export class DocumentPreview {
     private readonly panel: vscode.WebviewPanel,
     private readonly current: () => boolean
   ) {
+    this.kind = documentKind(doc.uri.path);
+    this.auto = this.kind === 'markdown';
     this.save = vscode.workspace.onDidSaveTextDocument(saved => {
       if (saved !== doc) return;
       this.dirty = false;
@@ -69,9 +73,16 @@ export class DocumentPreview {
     });
   }
 
+  /** Whether the action means anything for this kind of document. */
+  accepts(action: PreviewAction) {
+    return this.kind === 'markdown' || ['pdf', 'open', 'inspect', 'cancel'].includes(action);
+  }
+
   get status() {
+    const shown = this.kind === 'markdown' ? this.last?.version : this.output?.version;
     return {
       id: this.epoch,
+      documentKind: this.kind,
       document: this.document,
       version: this.doc.version,
       saved: !this.doc.isDirty,
@@ -89,7 +100,7 @@ export class DocumentPreview {
       artifactVersion: this.last?.version,
       kind: this.last?.kind,
       failed: !!this.error,
-      stale: this.doc.isDirty || this.last?.version !== this.doc.version || !!this.error || !!this.running
+      stale: this.doc.isDirty || shown !== this.doc.version || !!this.error || !!this.running
     };
   }
 
@@ -151,7 +162,9 @@ export class DocumentPreview {
     this.worker = undefined;
     this.reuse = false;
     this.job = undefined;
-    this.fail('Rendering context changed. Refresh the saved document.');
+    if (this.kind === 'markdown') this.fail('Rendering context changed. Refresh the saved document.');
+    else if (this.running) this.fail('Rendering context changed. Compile the document again.');
+    else this.publish();
   }
 
   private fail(error: string) {
@@ -274,6 +287,7 @@ export class DocumentPreview {
   async act(action: PreviewAction, agent = false) {
     if (this.closed || !this.current() || !this.panel.active || !vscode.workspace.isTrusted)
       throw new Error('The active report or project changed.');
+    if (!this.accepts(action)) throw new Error('This kind of document only compiles to PDF.');
     if (action === 'inspect') return {...this.status, output: this.last?.html, error: this.error};
     if (action === 'open') {
       if (!this.output) throw new Error('Knit or render the report to a file first.');
@@ -284,7 +298,7 @@ export class DocumentPreview {
     } else if (action === 'cancel') {
       if (!this.running) throw new Error('This preview has already stopped.');
       this.stop();
-      this.fail('Cancelled. Refresh when ready.');
+      this.fail(this.kind === 'markdown' ? 'Cancelled. Refresh when ready.' : 'Cancelled. Compile when ready.');
     } else {
       if (!isPreviewAction(action)) throw new Error('Unknown preview action.');
       const format = formatOf(action);

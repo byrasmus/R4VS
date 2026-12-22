@@ -323,7 +323,8 @@ test('Sweave and LaTeX show only the report tools they can use', async ({page}) 
   const text = '\\section{Æ}\n<<a>>=\nx <- 1\n@\n';
   await post({type: 'document', text, crlf: false, kind: 'sweave', version: 1});
   await expect(script).toHaveAttribute('aria-label', 'Report source');
-  for (const id of ['report-controls', 'chunk-more', 'report-view', 'execute'])
+  await expect(page.locator('#preview-refresh')).toHaveAttribute('title', /run all code, replace the \.tex and \.pdf/);
+  for (const id of ['render-more', 'preview-auto', 'chunk-more', 'report-view', 'execute'])
     await expect(page.locator('#' + id)).toBeHidden();
   await script.evaluate((e: HTMLTextAreaElement) => (e.focus(), e.setSelectionRange(0, 0)));
   await page.locator('#insert-chunk').click();
@@ -340,10 +341,40 @@ test('LaTeX has sections and no chunks', async ({page}) => {
   await post({type: 'document', text: '\\section{Æ}\n<<a>>=\n1\n@\n', crlf: false, kind: 'latex', version: 1});
   await expect(page.locator('#outline-toggle')).toBeVisible();
   await expect(page.locator('#section-next')).toBeVisible();
+  for (const id of ['insert-chunk', 'preview-auto', 'execute']) await expect(page.locator('#' + id)).toBeHidden();
+  const status = {
+    type: 'preview',
+    name: 'a.tex',
+    version: 1,
+    auto: false,
+    reuse: false,
+    running: false,
+    saved: true,
+    data: false,
+    stale: true
+  };
+  await post(status);
+  const compile = page.getByRole('button', {name: 'Compile PDF'});
+  await expect(compile).toBeVisible();
+  await expect(page.locator('#report-view')).toBeHidden();
   await page.locator('#script').press('Control+Shift+K');
-  await expect(page.locator('#state')).toContainText('not available yet');
-  await expect(page.locator('#viewer')).toBeHidden();
-  for (const id of ['insert-chunk', 'report-controls', 'execute']) await expect(page.locator('#' + id)).toBeHidden();
+  await expect.poll(() => page.evaluate(() => window.preview?.action)).toBe('pdf');
+  const state = page.locator('#preview-state');
+  await post({...status, running: true, data: true, format: 'pdf'});
+  await expect(state).toHaveText('Writing PDF…');
+  await expect(compile).toBeDisabled();
+  // Viewer only holds the status here, so a new plot still comes forward.
+  await post({type: 'plot', id: 7, png: 'data:image/png;base64,', page: 1, total: 1, shared: false});
+  await expect(page.locator('#plots')).toBeVisible();
+  await post({...status, error: 'Line 2 · Render failed\n! Undefined control sequence.'});
+  await page.getByRole('tab', {name: 'Viewer'}).click();
+  await expect(state).toHaveText('Compile failed');
+  await page.getByRole('button', {name: 'Go to line'}).click();
+  await expect(page.locator('#script')).toBeFocused();
+  await post({...status, stale: false, file: {name: 'a.pdf', version: 1}});
+  await expect(state).toHaveText('PDF written');
+  await expect(page.getByRole('button', {name: 'a.pdf'})).toBeVisible();
+  await expect(page.locator('#paper-scroll')).toBeHidden();
   await expect(page.locator('#chunk-actions button')).toHaveCount(0);
 });
 

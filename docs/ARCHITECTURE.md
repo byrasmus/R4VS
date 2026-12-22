@@ -72,13 +72,24 @@ The owner asked on 2026-12-22 for Sweave and LaTeX beside Quarto and R Markdown.
 | Chunk | fence with `{r}` | `<<options>>=` to `@` | none |
 | Section | `#` to `######` | `\part` to `\subparagraph` | as Sweave |
 | Folds | front matter, chunks, sections | chunks | nothing |
-| Tools | all | Chunk in R, arrows, Outline | arrows, Outline |
+| Tools | all | Compile PDF, Chunk in R, arrows, Outline | Compile PDF, arrows, Outline |
+| Written by | rmarkdown or Quarto | Sweave or knitr, then TeX | TeX |
 
 - **Owner.** The host names the kind from the file name, once, in `documentKind`. Rust holds it as `Kind` and reads chunks, sections, options, colours and Insert Chunk from it. Running, results, folding, Outline and approvals use the same code for every kind. Adding a kind means adding its grammar there.
 - **Safety.** A line that can open or close a chunk or a section always triggers a new scan, so a run or an approval never uses old chunk limits. A new header ends the chunk before it, as in knitr. A line that starts with `@` ends it too, as in R's Sweave, even where knitr would go on. The host decides which files have chunks and refuses a claim from the view.
 - **LaTeX files.** `.tex` opens in R4VS like the other kinds. Clean, unpinned text tabs move there at startup, and the first workbench starts R as always. A user with a LaTeX extension can choose it with VS Code's `workbench.editorAssociations`.
 
-Copilot: “kør denne chunk” in a `.Rnw` resolves through the same `chunk.id`, approval and stale checks as in R Markdown. A `.tex` has no chunk and refuses execution. Selected text is shared as `source`. The preview actions are absent from status until these kinds can be compiled.
+Copilot: “kør denne chunk” in a `.Rnw` resolves through the same `chunk.id`, approval and stale checks as in R Markdown. A `.tex` has no chunk and refuses execution. Selected text is shared as `source`.
+
+### Compile PDF
+
+The button, Ctrl+Shift+K and Copilot's `pdf` are one action. It uses the process, version check, Stop and approval of Knit, and [knit.R](../runtime/src/knit.R) picks the tool.
+
+- **Choices.** `% !Rnw weave = knitr` and `% !TeX program = xelatex` work as in RStudio, and Sweave with pdflatex is the default, also as in RStudio. Only names on a fixed list may start a program.
+- **TeX.** R's own `tools::texi2pdf` runs it, because R keeps `Sweave.sty` in its own folder and that driver looks there. It installs nothing itself, but MiKTeX can be set to. The engine is looked up before any code runs. Its `clean` option removes every file that appears in the folder meanwhile, so R4VS removes only the helper files named after the document that this run created. A failed run keeps its log and a stopped run its helper files. They then count as the user's and are never removed.
+- **State.** These kinds have no page. Viewer shows only the progress, the error, with its line when that text is on that line of the `.tex` and not in an included file, and the written file. Nothing starts on open or save, and the host refuses every other preview action.
+
+Copilot: “lav en PDF af min artikel” resolves through `preview.id` and `preview.documentKind`. The approval names the document and version, that Sweave runs all code, and that the `.tex`, `.pdf` and figure files are replaced. An edit, a save or another job expires it. The result is `file` with its version in fresh status, or the error through `inspect`. knitr goes on after a failed chunk, so a PDF does not show that all code succeeded.
 
 ## Folding in the report editor
 

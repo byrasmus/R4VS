@@ -933,6 +933,46 @@ export async function run() {
       await vscode.workspace.fs.delete(slow);
     }
   }
+  // Sweave and LaTeX compile only on request. Opening and saving run nothing, and a page is refused.
+  for (const [name, kind] of [
+    ['.Rnw', 'sweave'],
+    ['.tex', 'latex']
+  ]) {
+    const file = vscode.Uri.file(path.join(path.dirname(fixture), 'r4vs-kind-' + process.pid + name));
+    await vscode.workspace.fs.writeFile(file, Buffer.from('<<a>>=\n1\n@\n'));
+    // Only the running workbench knows what it opened.
+    const {connect} = Workbench.prototype;
+    let chunked;
+    Workbench.prototype.connect = function (doc: vscode.TextDocument, panel: vscode.WebviewPanel, ...rest: unknown[]) {
+      connect.call(this, doc, panel, ...rest);
+      if (doc.uri.path === file.path) chunked = this.chunked.has(panel);
+    };
+    try {
+      await vscode.commands.executeCommand('vscode.open', file, {preview: false});
+      let opened;
+      const deadline = Date.now() + 15000;
+      while ((opened = (await status()).preview)?.documentKind !== kind)
+        assert.ok(Date.now() < deadline, 'Missing compile status');
+      assert.equal(chunked, kind === 'sweave');
+      const edit = new vscode.WorkspaceEdit();
+      edit.insert(file, new vscode.Position(0, 0), '% x\n');
+      assert.ok(await vscode.workspace.applyEdit(edit));
+      assert.ok(await (await vscode.workspace.openTextDocument(file)).save());
+      opened = (await status()).preview;
+      assert.deepEqual([opened.job, opened.running, opened.failed, opened.saved], [undefined, false, false, true]);
+      await assert.rejects(
+        inspect({surface: 'source', preview: opened.id, previewAction: 'refresh'}),
+        /only compiles to PDF/
+      );
+    } finally {
+      Workbench.prototype.connect = connect;
+      try {
+        await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+      } finally {
+        await vscode.workspace.fs.delete(file);
+      }
+    }
+  }
   // The bar's restart runs only for the session, count and listed R the user confirmed. Choosing the
   // default R clears r4vs.rPath, so R4VS follows PATH and the registry again.
   const restarts = new Workbench(ui.root, () => true);

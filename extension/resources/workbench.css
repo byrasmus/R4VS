@@ -2586,6 +2586,9 @@ main.literate {
   color: var(--vscode-errorForeground);
   font: var(--code);
 }
+#page-zoom:not([hidden]) {
+  display: contents;
+}
 #paper-scroll {
   overflow: auto;
   flex: 1;

@@ -629,6 +629,54 @@ impl Source {
         }
     }
 
+    /// The row and column of a byte, both from zero.
+    pub fn position(&self, byte: usize) -> (usize, usize) {
+        let row = self.row(byte);
+        let start = self.lines.get(row).map_or(0, |line| line.byte);
+        (row, self.text[start..byte].chars().count())
+    }
+
+    fn chunk_title(&self, index: usize) -> (usize, String) {
+        let block = &self.blocks[index];
+        let row = self.row(block.start);
+        let label = options::get(&self.text[self.lines[row].byte..block.end], "label");
+        let label = label.filter(|l| !l.is_empty()).map(|l| format!(": {l}"));
+        (
+            row,
+            format!("Chunk {}{}", index + 1, label.unwrap_or_default()),
+        )
+    }
+
+    /// The chunk or else the section that holds this byte, as its row and title.
+    pub fn section_at(&self, byte: usize) -> Option<(usize, String)> {
+        let index = self.blocks.partition_point(|r| r.end <= byte);
+        if self.blocks.get(index).is_some_and(|r| r.start <= byte) {
+            return Some(self.chunk_title(index));
+        }
+        let above = self.headings.partition_point(|at| *at <= byte);
+        let at = self.headings[above.checked_sub(1)?];
+        let (_, title) = self.kind.heading(self.text[at..].lines().next()?)?;
+        Some((self.row(at), title.to_owned()))
+    }
+
+    /// Every section and chunk in order. A chunk lies one level below its section.
+    pub fn sections(&self) -> impl Iterator<Item = (usize, usize, String)> {
+        let mut sections = self.outline().peekable();
+        let mut chunks = (0..self.blocks.len())
+            .map(|i| self.chunk_title(i))
+            .peekable();
+        let mut depth = 1;
+        std::iter::from_fn(move || {
+            let chunk = chunks.peek().map(|(row, _)| *row);
+            let first = |(row, _, _): &(usize, usize, &str)| chunk.is_none_or(|c| *row < c);
+            if let Some((row, level, title)) = sections.next_if(first) {
+                depth = level + 1;
+                return Some((row, level, title.to_owned()));
+            }
+            chunks.next().map(|(row, title)| (row, depth, title))
+        })
+    }
+
     // The row, level and title of each heading.
     pub fn outline(&self) -> impl Iterator<Item = (usize, usize, &str)> {
         let heading = |at: usize| self.kind.heading(self.text[at..].lines().next()?);
@@ -1989,6 +2037,33 @@ fn qualified(text: &str, name: Range<usize>) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sections_and_chunks_are_listed_in_order_and_found_from_the_caret() {
+        let mut s = Source {
+            kind: Kind::Markdown,
+            ..Default::default()
+        };
+        let text = "æ\n\n```{r}\n1\n```\n# En\n\n```{python b}\n2\n```\n## To\nx";
+        s.update(text.into());
+        let list: Vec<_> = s.sections().collect();
+        let list: Vec<_> = list.iter().map(|(r, l, t)| (*r, *l, t.as_str())).collect();
+        assert_eq!(
+            list,
+            [
+                (2, 1, "Chunk 1"),
+                (5, 1, "En"),
+                (7, 2, "Chunk 2: b"),
+                (10, 2, "To")
+            ]
+        );
+        let at = |needle: &str| s.section_at(text.find(needle).unwrap()).map(|(_, t)| t);
+        assert_eq!(at("æ"), None);
+        assert_eq!(at("1\n").as_deref(), Some("Chunk 1"));
+        assert_eq!(at("2\n").as_deref(), Some("Chunk 2: b"));
+        assert_eq!(at("x").as_deref(), Some("To"));
+        assert_eq!(s.position(2), (0, 1));
+    }
+
     #[test]
     fn options_replace_only_what_changed_in_the_same_chunk() {
         let mut s = Source {

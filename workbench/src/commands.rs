@@ -6,6 +6,7 @@ pub(super) enum Operation {
     RunChunk,
     RunNextChunk,
     RunChunksAbove,
+    RunChunksBelow,
     RunAllChunks,
     InsertChunk,
     Section { down: bool },
@@ -36,6 +37,7 @@ impl Operation {
             RunChunk
                 | RunNextChunk
                 | RunChunksAbove
+                | RunChunksBelow
                 | RunAllChunks
                 | InsertChunk
                 | Section { .. }
@@ -53,6 +55,7 @@ pub(super) const COMMANDS: &[(&str, Operation)] = {
         ("executeCurrentChunk", RunChunk),
         ("executeNextChunk", RunNextChunk),
         ("executePreviousChunks", RunChunksAbove),
+        ("executeSubsequentChunks", RunChunksBelow),
         ("executeAllCode", RunAllChunks),
         ("insertChunk", InsertChunk),
         ("goToPrevSection", Section { down: false }),

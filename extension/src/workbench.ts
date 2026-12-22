@@ -1279,7 +1279,8 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       if (error) throw new Error(error);
     } catch (error) {
       if (this.plots.includes(plot)) {
-        this.broadcast({type: 'plotStatus', text: `Removal of ${target} not confirmed. Check R before retrying.`});
+        const reason = error instanceof Error ? error.message : String(error);
+        this.broadcast({type: 'plotStatus', text: `Could not confirm removal of ${target}. ${reason}`});
         this.renderPlots();
       }
       throw error;

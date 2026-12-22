@@ -313,6 +313,21 @@ pub(super) fn run_above(chunk: Option<u32>) {
     });
 }
 
+pub(super) fn run_below() {
+    show("console");
+    UI.with_borrow_mut(|ui| {
+        let at = caret(ui).0;
+        // The chunk holding the caret is not below it either, also from its first line.
+        let from = ui.source.block(at).map_or(at, |block| block.end);
+        ui.run_chunks(from..ui.source.text.len());
+    });
+}
+
+pub(super) fn run_all() {
+    show("console");
+    UI.with_borrow_mut(|ui| ui.run_chunks(0..ui.source.text.len()));
+}
+
 pub(super) fn run_next() {
     show("console");
     let row = UI.with_borrow_mut(|ui| {
@@ -378,8 +393,46 @@ pub(super) fn toggle_outline() {
     UI.with_borrow_mut(Ui::draw_outline);
 }
 
+fn open_sections() {
+    let list = el("section-menu");
+    if list.hidden() {
+        let html = UI.with_borrow(|ui| {
+            let at = ui.source.byte(assistance::selection().0);
+            let here = ui.source.section_at(at).map(|(row, _)| row);
+            let mut html = String::new();
+            for (row, level, title) in ui.source.sections() {
+                let current = if Some(row) == here { " aria-current='location'" } else { "" };
+                let title = escape(&title);
+                write!(html, "<button role='menuitem' class='level-{level}' data-row='{row}'{current}>{title}</button>").unwrap();
+            }
+            html
+        });
+        list.set_inner_html(&html);
+    }
+    source_menu("section-menu", "caret-section");
+    if let Ok(Some(item)) = list.query_selector("[aria-current]") {
+        let _ = item.unchecked_into::<HtmlElement>().focus();
+    }
+}
+
 impl Ui {
+    // The line, column and section or chunk of the caret, like RStudio's status bar.
+    pub(super) fn draw_place(&self) {
+        let at = self.source.byte(self.hints.head.unwrap_or_default());
+        let (row, column) = self.source.position(at);
+        el("caret-place").set_inner_text(&format!("{}:{}", row + 1, column + 1));
+        let place = self.source.section_at(at);
+        let title = place.map_or_else(|| "(Top Level)".to_owned(), |(_, title)| title);
+        el("caret-title").set_inner_text(&title);
+        el("caret-section").set_hidden(self.source.sections().next().is_none());
+    }
+
     pub(super) fn draw_outline(&mut self) {
+        self.draw_place();
+        // The open list holds the rows from before the text changed.
+        if !el("section-menu").hidden() {
+            close_menu("section-menu", false);
+        }
         let list = el("outline");
         if list.hidden() {
             return;
@@ -442,6 +495,25 @@ pub(super) fn mount() {
         if let Some(language) = item.and_then(|item| item.get_attribute("data-language")) {
             close_menu("chunk-menu", false);
             insert_chunk(&language);
+        }
+    });
+    let runs: [(&str, fn()); 3] = [
+        ("chunks-above", || run_above(None)),
+        ("chunks-below", run_below),
+        ("chunks-all", run_all),
+    ];
+    for (id, run) in runs {
+        click(id, move || {
+            close_menu("chunk-menu", false);
+            focus("script");
+            run();
+        });
+    }
+    click("caret-section", open_sections);
+    listen(&el("section-menu"), "click", |e: MouseEvent| {
+        if let Some(row) = row_index(&e, "data-row") {
+            close_menu("section-menu", false);
+            assistance::jump(row, 0);
         }
     });
     click("source-save", || {

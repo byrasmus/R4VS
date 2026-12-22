@@ -16,7 +16,7 @@ pub(super) struct Hints {
     shift: i32,
     size: (i32, i32),
     // Where the caret was, to leave a fold in the direction it moves.
-    head: Option<u32>,
+    pub(super) head: Option<u32>,
     // The keyboard, not the mouse, was used last. Its selection changes scroll to the caret.
     pub(super) keyed: bool,
     // The last key moves along the line, not between lines.
@@ -1133,6 +1133,7 @@ pub(super) fn mount() {
                 ui.follow_caret(caret);
             }
             ui.draw_selection();
+            ui.draw_place();
             ui.publish_selection((start, end));
             if ui.hints.cursor == Some((start, end)) {
                 return;

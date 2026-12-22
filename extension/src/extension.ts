@@ -476,10 +476,11 @@ export function activate(context: vscode.ExtensionContext) {
       const reply = await answer.finally(() => cancellation?.dispose());
       if (
         session !== target ||
-        project !== selectedProject() ||
-        !vscode.workspace.isTrusted ||
-        // A confirmed removal belongs to the session even if its submitting editor closed.
-        (!forget && source && (!belongsToSession(source) || (sender && !ui.connected(sender, source))))
+        // R has already dropped the plots of a confirmed removal, whatever changed since.
+        (!forget &&
+          (project !== selectedProject() ||
+            !vscode.workspace.isTrusted ||
+            (source && (!belongsToSession(source) || (sender && !ui.connected(sender, source))))))
       )
         throw new Error('Read target changed. Result withheld.');
       const failure = reply.rejected ?? reply.result.error;

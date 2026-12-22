@@ -317,6 +317,45 @@ test('Source goes back and forward between jumps and inserts chunks in other lan
   await expect(script).toBeFocused();
 });
 
+test('The status line names the section or chunk of the caret and goes to another', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const script = page.locator('#script');
+  const [place, section] = [page.locator('#caret-place'), page.locator('#caret-section')];
+  const text = 'æø\n\n# En\n\n```{r a}\n1\n```\n\n## To <b>\n\n```{r}\n2\n```\n\n```{r}\n3\n```\n';
+  const caret = (at: number) =>
+    script.evaluate((e: HTMLTextAreaElement, n) => (e.focus(), e.setSelectionRange(n, n)), at);
+  await post({type: 'document', text, crlf: false, kind: 'markdown', version: 1});
+  await post({type: 'status', state: 'ready', session: 's', executable: true});
+  await caret(2);
+  await expect(place).toHaveText('1:3');
+  await expect(section).toHaveText('(Top Level)');
+  await caret(text.indexOf('1\n'));
+  await expect(section).toHaveText('Chunk 1: a');
+  await section.click();
+  const items = page.locator('#section-menu').getByRole('menuitem');
+  await expect(items).toHaveText(['En', 'Chunk 1: a', 'To <b>', 'Chunk 2', 'Chunk 3']);
+  await expect(items.nth(1)).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(section).toBeFocused();
+  await section.click();
+  await items.nth(2).click();
+  await expect(script).toBeFocused();
+  await expect(place).toHaveText('9:1');
+  await expect(section).toHaveText('To <b>');
+  // Below leaves out the chunk that holds the caret.
+  // The code starts after its first line, and the caret's own chunk must still stay out.
+  await caret(text.indexOf('```{r}\n2'));
+  await page.locator('#chunk-more').click();
+  await page.locator('#chunks-below').click();
+  await expect.poll(() => page.evaluate(() => window.execute?.code)).toMatch(/^3\s*$/);
+  await expect(script).toBeFocused();
+  // The open list closes when the text under it changes.
+  await section.click();
+  await expect(items.first()).toBeVisible();
+  await post({type: 'document', kind: 'markdown', text: `# Ny\n\n${text}`, crlf: false, version: 2});
+  await expect(items.first()).toBeHidden();
+});
+
 test('Sweave and LaTeX show only the report tools they can use', async ({page}) => {
   const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
   const script = page.locator('#script');

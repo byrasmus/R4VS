@@ -2241,11 +2241,12 @@ impl Ui {
 }
 
 // Each menu and the button it belongs to.
-const MENUS: [(&str, &str); 4] = [
+const MENUS: [(&str, &str); 5] = [
     ("wd-menu", "wd"),
     ("r-menu", "r-version"),
     ("render-menu", "render-more"),
     ("chunk-menu", "chunk-more"),
+    ("section-menu", "caret-section"),
 ];
 
 fn close_menu(menu: &str, restore: bool) {
@@ -3235,10 +3236,8 @@ fn dispatch(operation: Operation, id: &str) {
         }
         Operation::RunNextChunk => report::run_next(),
         Operation::RunChunksAbove => report::run_above(None),
-        Operation::RunAllChunks => {
-            show("console");
-            UI.with_borrow_mut(|ui| ui.run_chunks(0..ui.source.text.len()));
-        }
+        Operation::RunChunksBelow => report::run_below(),
+        Operation::RunAllChunks => report::run_all(),
         Operation::InsertChunk => report::insert_chunk("r"),
         Operation::Travel { back } => assistance::travel(back),
         Operation::Section { down } => report::section(down),

@@ -135,8 +135,8 @@
             ><svg><use href="#i-chunk" /></svg><span>Chunk</span></button
           ><button
             id="chunk-more"
-            title="Insert a chunk in another language"
-            aria-label="Chunk language"
+            title="Insert another language or run several chunks"
+            aria-label="Chunk menu"
             aria-haspopup="menu"
             aria-expanded="false"
             aria-controls="chunk-menu"
@@ -197,7 +197,8 @@
         preview and never runs code.</p
       >
     </div>
-    <div id="chunk-menu" class="popover menu" role="menu" aria-label="Chunk language" hidden>
+    <div id="chunk-menu" class="popover menu" role="menu" aria-label="Chunk menu" hidden>
+      <strong role="presentation">Insert</strong>
       <button role="menuitem" data-language="r">R</button>
       <button role="menuitem" data-language="python">Python</button>
       <button role="menuitem" data-language="bash">Bash</button>
@@ -205,6 +206,11 @@
       <button role="menuitem" data-language="julia">Julia</button>
       <button role="menuitem" data-language="stan">Stan</button>
       <button role="menuitem" data-language="Rcpp">Rcpp</button>
+      <hr role="presentation" />
+      <strong role="presentation">Run</strong>
+      <button id="chunks-above" role="menuitem">All Chunks Above</button>
+      <button id="chunks-below" role="menuitem">All Chunks Below</button>
+      <button id="chunks-all" role="menuitem">All Chunks</button>
     </div>
     <div id="chunk-options" class="popover" role="dialog" aria-labelledby="chunk-options-title" hidden>
       <strong id="chunk-options-title">Chunk Options</strong>
@@ -293,6 +299,18 @@
       <pre id="measure" aria-hidden="true"></pre>
       <aside id="hints" aria-label="R code assistance" hidden></aside>
     </div>
+    <footer id="source-foot"
+      ><span id="caret-place" title="Line and column"></span
+      ><button
+        id="caret-section"
+        title="Go to a section or chunk"
+        aria-haspopup="menu"
+        aria-expanded="false"
+        aria-controls="section-menu"
+        hidden
+        ><span id="caret-title"></span><svg><use href="#i-chevron" /></svg></button
+    ></footer>
+    <div id="section-menu" class="popover menu" role="menu" aria-label="Sections and chunks" hidden></div>
     <div id="file" class="panel" aria-labelledby="file-title" hidden>
       <div class="toolbar dataset">
         <svg><use href="#i-chart" /></svg>

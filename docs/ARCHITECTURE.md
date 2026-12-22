@@ -112,6 +112,12 @@ The gear on each Markdown chunk opens RStudio's Chunk Options: name, output, war
 
 Copilot: “skjul koden i den her chunk” resolves through `chunk.id` for R at the caret. Surface `source` holds the code without the header, so Copilot reads the header line in the file, edits it with VS Code's own reviewable file edit and reads the file again to verify it. The user sees the change in Source. A changed document gives a new identifier, so an earlier approval cannot run it.
 
+## Sections, chunks below and the status line
+
+The line under Source shows the caret's line and column and the section or chunk that holds it, like RStudio's status bar. The name opens a list of every section and chunk to go to. The Rust `Source` finds the name by binary search in the index it already has and builds the list only when it opens. The Chunk menu also runs all chunks above, below or in the document through the same queue as the keys. Below leaves out the chunk that holds the caret. An error, Stop or an edit ends the run. RStudio gives this command no key, but `executeSubsequentChunks` can be bound.
+
+Copilot runs one approved chunk at a time and reads `chunk` from status. “Kør resten” means that it asks for each one in turn. It cannot yet read the section name or queue several chunks after one approval. That gap is open.
+
 ## Colors in other languages
 
 `languages.rs` colors Python, shell, SQL, Julia, Stan, C++ and JavaScript chunks from one table and one scanner. A library such as syntect or tree-sitter would add a regular expression engine or a C grammar per language for colors alone. It knows comments, text, numbers, keywords and calls, and nothing in R4VS decides anything from it. A chunk's code is scanned from its first line, because a string or comment can begin above the view, but above the view only the characters that can begin one are looked for. An unknown language stays plain. The `#|`, `//|` and `--|` lines a chunk begins with show as options in every language, R included. Shell here-documents, JavaScript regular expressions and nested template literals can get wrong colors. R keeps its own lexer. Copilot reads the text, so colors need no tool.

@@ -29,6 +29,22 @@
       <rect x="3" y="4" width="7" height="16" rx="1" />
       <rect x="14" y="4" width="7" height="16" rx="1" />
     </symbol>
+    <symbol id="i-lines" viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h16" /></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7" /></symbol>
+    <symbol id="i-replace" viewBox="0 0 16 16">
+      <path d="M5.500 2.500h-2a1 1 0 0 0-1 1v4M.8 6l1.700 1.700L4.200 6M6.500 8.500h7v6h-7z" />
+      <g fill="currentColor" stroke="none" font-size="7.500" font-weight="600">
+        <text x="7.500" y="6.500">b</text>
+        <text x="8" y="13.500">c</text>
+      </g>
+    </symbol>
+    <symbol id="i-replace-all" viewBox="0 0 18 16">
+      <path d="M5 2.500H3.500a1 1 0 0 0-1 1v4M.8 6l1.700 1.700L4.200 6M5.500 8.500h11v6h-11z" />
+      <g fill="currentColor" stroke="none" font-size="7.500" font-weight="600">
+        <text x="7" y="6.500">ab</text>
+        <text x="7" y="13.500">ac</text>
+      </g>
+    </symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6" /></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24">
       <rect x="8" y="8" width="12" height="12" rx="2" />
@@ -128,6 +144,14 @@
           ></label
         >
       </div>
+      <button
+        id="find-toggle"
+        title="Find and Replace (Ctrl+F)"
+        aria-label="Find and Replace"
+        aria-pressed="false"
+        aria-controls="find-bar"
+        ><svg><use href="#i-search" /></svg
+      ></button>
       <span class="space"></span>
       <div id="report-tools" hidden>
         <div id="chunk-tools" class="pair">
@@ -274,6 +298,66 @@
         <button id="chunk-options-apply" class="primary">Apply</button>
       </div>
     </div>
+    <div id="find-bar" role="search" aria-label="Find and replace in Source" hidden>
+      <button
+        id="replace-toggle"
+        title="Toggle Replace"
+        aria-label="Toggle Replace"
+        aria-expanded="false"
+        aria-controls="replace-row"
+        ><svg><use href="#i-chevron" /></svg
+      ></button>
+      <div class="line">
+        <div class="entry"
+          ><input
+            id="find-text"
+            type="text"
+            aria-label="Find"
+            placeholder="Find"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button id="find-case" title="Match Case" aria-label="Match Case" aria-pressed="false">Aa</button
+          ><button id="find-word" title="Match Whole Word" aria-label="Match Whole Word" aria-pressed="false"
+            ><u>ab</u></button
+          ><button
+            id="find-regex"
+            title="Use Regular Expression"
+            aria-label="Use Regular Expression"
+            aria-pressed="false"
+            >.*</button
+          ></div
+        >
+        <span id="find-count" role="status"></span>
+        <button id="find-previous" title="Previous Match (Shift+F3)" aria-label="Previous Match" disabled
+          ><svg><use href="#i-up" /></svg></button
+        ><button id="find-next" title="Next Match (F3)" aria-label="Next Match" disabled
+          ><svg><use href="#i-up" /></svg
+        ></button>
+        <button id="find-selection" title="Find in Selection" aria-label="Find in Selection" aria-pressed="false"
+          ><svg><use href="#i-lines" /></svg
+        ></button>
+        <button id="find-close" title="Close (Escape)" aria-label="Close"
+          ><svg><use href="#i-close" /></svg
+        ></button>
+      </div>
+      <div id="replace-row" class="line" hidden>
+        <div class="entry"
+          ><input
+            id="replace-text"
+            type="text"
+            aria-label="Replace"
+            placeholder="Replace"
+            autocomplete="off"
+            spellcheck="false"
+        /></div>
+        <button id="replace" title="Replace and Find (Ctrl+Shift+J)" aria-label="Replace" disabled
+          ><svg><use href="#i-replace" /></svg></button
+        ><button id="replace-all" title="Replace All" aria-label="Replace All" disabled
+          ><svg><use href="#i-replace-all" /></svg
+        ></button>
+      </div>
+    </div>
     <div id="editor">
       <div id="chunk-bands" aria-hidden="true"></div>
       <pre id="gutter" aria-hidden="true"></pre><pre id="paint" aria-hidden="true"></pre>
@@ -291,6 +375,8 @@
           ></textarea
           ><div id="field-width"></div></div
       ></div>
+      <pre id="find-scope" aria-hidden="true"></pre>
+      <pre id="matches" aria-hidden="true"></pre>
       <pre id="selection" aria-hidden="true"></pre>
       <div id="chunk-gears" role="group" aria-label="Chunk options"></div>
       <fieldset id="chunk-actions" aria-label="R chunks" disabled></fieldset>

@@ -341,7 +341,9 @@ impl Ui {
     }
 
     pub(super) fn move_rows(&mut self, edit: crate::source::Edit) {
-        self.hints.trail.edited(edit);
+        let source = &self.source;
+        self.hints.trail.edited(edit, |at| source.follow(at));
+        self.find.edited(edit);
         let wrapped = self.wrap_edit(edit);
         if self.outputs.list.is_empty() && self.folds.is_empty() {
             if wrapped {
@@ -350,15 +352,65 @@ impl Ui {
             return;
         }
         self.move_folds(edit);
+        let source = &self.source;
+        // Chunks open alike, so the first that changed can begin before the edit.
+        let from = source.byte(edit.from as u32);
+        let from = source.block(from).map_or(from, |block| block.start);
+        let changed = from..source.byte(edit.end as u32);
+        let first = source.offset(from).min(edit.from);
         self.outputs.list.retain_mut(|output| {
             if output.at >= edit.to {
                 output.at = output.at + edit.end - edit.to;
-            } else if output.at >= edit.from {
-                output.view.remove();
-                return false;
+            } else if output.at >= first {
+                // Chunks can also have moved. The result belongs to the code it came from.
+                let run = output.pending.as_ref().or(output.shows.as_ref());
+                let ran = |byte: &usize| {
+                    let block = source.block(*byte).filter(|block| block.start == *byte);
+                    block.is_some_and(|b| run.is_some_and(|run| source.text[b] == run.code))
+                };
+                let row = Some(output.at).filter(|at| *at < edit.from);
+                let row = row.or_else(|| source.follow(output.at));
+                let followed = row.map(|at| source.byte(at as u32));
+                let followed =
+                    followed.filter(|at| source.block(*at).is_some_and(|b| b.start == *at));
+                let mut same = source.chunk_starts(changed.clone()).filter(ran);
+                let moved = same.next().filter(|_| same.next().is_none());
+                let chunk = followed.filter(ran).or(moved).or(followed);
+                let chunk = chunk.map(|byte| source.offset(byte));
+                let Some(at) = chunk else {
+                    // The edit left this fence alone. A broken one above only hides the result.
+                    if output.at < edit.from {
+                        return true;
+                    }
+                    output.view.remove();
+                    return false;
+                };
+                output.at = at;
             }
             true
         });
+        // A moved result can come after another, or to a chunk that has one for older code.
+        let current = |output: &Output| {
+            let block = source.block(source.byte(output.at as u32));
+            let run = output.pending.as_ref().or(output.shows.as_ref());
+            run.map(|run| run.code.as_str()) == block.map(|block| &source.text[block])
+        };
+        let list = &mut self.outputs.list;
+        let ordered = list.is_sorted_by_key(|output| output.at);
+        list.sort_by_key(|output| (output.at, output.pending.is_none(), !current(output)));
+        list.dedup_by(|later, first| {
+            let double = later.at == first.at;
+            if double {
+                later.view.remove();
+            }
+            double
+        });
+        // Tab and screen readers meet results in the order of the report.
+        if !ordered {
+            for output in list {
+                el("chunk-outputs").append_child(&output.view).unwrap();
+            }
+        }
         self.place_rows();
     }
 

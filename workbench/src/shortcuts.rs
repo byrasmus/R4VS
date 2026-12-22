@@ -6,6 +6,7 @@ pub(super) enum Surface {
     Source,
     Console,
     Terminal,
+    Find,
     Other,
 }
 
@@ -23,10 +24,13 @@ impl Operation {
             _ if self.report() => &[Source],
             Self::ClearConsole | Self::BlockExternalTerminal => &[Console],
             Self::Tab(_) | Self::FocusSource | Self::Explorer => {
-                &[Source, Console, Terminal, Other]
+                &[Source, Console, Terminal, Find, Other]
             }
-            Self::HelpSearch | Self::Button(..) | Self::RefreshPackages => {
-                &[Source, Console, Other]
+            Self::Find | Self::FindSelection | Self::FindNext { .. } | Self::ReplaceAndFind => {
+                &[Source, Find]
+            }
+            Self::HelpSearch | Self::Button(..) | Self::RefreshPackages | Self::FindInFiles => {
+                &[Source, Console, Find, Other]
             }
             _ => &[Source, Console],
         }
@@ -189,6 +193,25 @@ mod tests {
                 keys.lookup(Surface::Other, "F5", CTRL),
                 (!mac).then_some(Operation::Tab("connections"))
             );
+        }
+    }
+
+    #[test]
+    fn find_keys_work_in_source_and_in_the_bar_on_every_platform() {
+        for (mac, next, all) in [(false, ("F3", 0), CTRL), (true, ("g", META), META)] {
+            let keys = Keymap::resolve(&[], mac).unwrap();
+            for surface in [Surface::Source, Surface::Find] {
+                assert_eq!(keys.lookup(surface, "f", all), Some(Operation::Find));
+                let found = |back| Some(Operation::FindNext { back });
+                assert_eq!(keys.lookup(surface, next.0, next.1), found(false));
+                assert_eq!(keys.lookup(surface, next.0, next.1 | SHIFT), found(true));
+                let action = keys.lookup(surface, "J", all | SHIFT);
+                assert_eq!(action, Some(Operation::ReplaceAndFind));
+            }
+            assert_eq!(keys.lookup(Surface::Other, "f", all), None);
+            let files = Some(Operation::FindInFiles);
+            assert_eq!(keys.lookup(Surface::Console, "F", all | SHIFT), files);
+            assert_eq!(keys.lookup(Surface::Terminal, "F", all | SHIFT), None);
         }
     }
 

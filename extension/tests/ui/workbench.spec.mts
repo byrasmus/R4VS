@@ -70,6 +70,7 @@ test.beforeEach(async ({page}) => {
           window.plotSize = {...window.plotSize, [message.view]: message};
         } else if (
           [
+            'findInFiles',
             'selection',
             'preview',
             'execute',
@@ -2720,6 +2721,283 @@ test('Source follows its pane, page keys keep the column and long lines scroll',
   await expect(script).toHaveValue(/ny$/);
   await page.waitForFunction(() => new Promise(done => requestAnimationFrame(() => setTimeout(() => done(true)))));
   expect(await sheet.evaluate(e => e.scrollTop)).toBe(0);
+});
+
+test('Find shows, counts and steps through matches, and replace is one undo step', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const text = '# 🌊 Ærø\n\nærø og ÆRØ, færøsk\n\n```{r}\nærø <- 1\n```\n\n# B\n\n' + 'Tekst\n'.repeat(120) + 'ærø';
+  await post({type: 'document', text, crlf: false, kind: 'markdown', version: 1});
+  const script = page.locator('#script');
+  const find = page.locator('#find-text');
+  const count = page.locator('#find-count');
+  const selected = () =>
+    script.evaluate((e: HTMLTextAreaElement) => [e.selectionStart, e.value.slice(e.selectionStart, e.selectionEnd)]);
+  const start = async () => {
+    await script.evaluate((e: HTMLTextAreaElement) => (e.focus(), e.setSelectionRange(0, 0)));
+  };
+  await start();
+  await page.keyboard.press('Control+f');
+  await expect(find).toBeFocused();
+  await page.keyboard.type('ærø');
+  await expect(count).toHaveText('1 of 6');
+  await expect(find).toBeFocused();
+  expect(await selected()).toEqual([5, 'Ærø']);
+  await expect(page.locator('#matches mark')).toHaveText(['Ærø', 'ærø', 'ÆRØ', 'ærø', 'ærø']);
+  await expect(page.locator('#matches .current')).toHaveText('Ærø');
+  // The painted match lies behind the painted text.
+  const offsets = await page.evaluate(() => {
+    const walk = document.createTreeWalker(document.getElementById('paint')!, NodeFilter.SHOW_TEXT);
+    const mark = document.querySelectorAll('#matches mark')[2]!.getBoundingClientRect();
+    for (let node = walk.nextNode(); node; node = walk.nextNode()) {
+      const at = node.textContent!.indexOf('ÆRØ');
+      if (at < 0) continue;
+      const range = document.createRange();
+      range.setStart(node, at);
+      range.setEnd(node, at + 3);
+      const box = range.getBoundingClientRect();
+      return [mark.left - box.left, mark.top - box.top];
+    }
+    return null;
+  });
+  expect(offsets!.map(n => Math.abs(n) < 1)).toEqual([true, true]);
+  await page.keyboard.press('Shift+Enter');
+  await expect(count).toHaveText('6 of 6');
+  expect((await selected())[0]).toBe(text.length - 3);
+  await expect(page.locator('#matches .current')).toBeInViewport();
+  await page.keyboard.press('F3');
+  await expect(count).toHaveText('1 of 6');
+  await page.locator('#find-word').click();
+  await expect(count).toHaveText('1 of 5');
+  await page.locator('#find-case').click();
+  await expect(count).toHaveText('3 results');
+  await page.locator('#find-next').click();
+  await expect(count).toHaveText('1 of 3');
+  // A folded chunk opens for its match.
+  await script.evaluate((e: HTMLTextAreaElement) => {
+    e.focus();
+    const at = e.value.indexOf('```{r}');
+    e.setSelectionRange(at, at);
+  });
+  await page.keyboard.press('Alt+l');
+  await expect(page.locator('#paint')).not.toContainText('<- 1');
+  await page.keyboard.press('F3');
+  await expect(page.locator('#paint')).toContainText('<- 1');
+  await expect(count).toHaveText('2 of 3');
+  // Replace changes the selected match and goes on. The field stays unfocused.
+  const value = () => script.evaluate((e: HTMLTextAreaElement) => e.value);
+  await page.keyboard.press('Control+Shift+J');
+  expect(await value()).toBe(text);
+  await expect(page.locator('#replace-toggle')).toHaveAttribute('aria-expanded', 'true');
+  await page.locator('#replace-text').fill('ø$1');
+  await page.locator('#replace-text').press('Enter');
+  await expect(page.locator('#replace-text')).toBeFocused();
+  expect(await value()).toBe(text.replace('ærø <- 1', 'ø$1 <- 1'));
+  await expect(count).toHaveText('2 of 2');
+  // Typing goes on where it was.
+  await page.keyboard.type('Q');
+  await expect(page.locator('#replace-text')).toHaveValue('ø$1Q');
+  await page.keyboard.press('Backspace');
+  await page.locator('#replace-all').click();
+  await expect(count).toHaveText('2 occurrences replaced');
+  expect(await value()).toBe(text.replace('ærø og', 'ø$1 og').replace('ærø <- 1', 'ø$1 <- 1').replace(/ærø$/, 'ø$1'));
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#find-bar')).toBeHidden();
+  await expect(script).toBeFocused();
+  await expect(page.locator('#matches mark')).toHaveCount(0);
+  await page.keyboard.press('Control+z');
+  expect(await value()).toBe(text.replace('ærø <- 1', 'ø$1 <- 1'));
+  await page.keyboard.press('Control+z');
+  expect(await value()).toBe(text);
+  // Nothing in place of a match deletes it, and an edit elsewhere finds again.
+  await start();
+  await page.keyboard.press('Control+f');
+  await page.locator('#replace-text').fill('');
+  await page.locator('#replace-all').click();
+  expect(await value()).toBe(text.replace('ærø og', ' og').replace('ærø <- 1', ' <- 1').replace(/ærø$/, ''));
+  await script.focus();
+  await page.keyboard.type('ærø');
+  await expect(count).toHaveText('1 result');
+});
+
+test('Replace keeps chunk results, folds, the pattern and the undo history of the document', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const text = 'mål 1\n\n```{r}\n1\n```\n\n# A\nmål 22\n\n# B\nmål 3\n';
+  const script = page.locator('#script');
+  const count = page.locator('#find-count');
+  const find = page.locator('#find-text');
+  const result = page.locator('#chunk-outputs section:not([hidden])');
+  const value = () => script.evaluate((e: HTMLTextAreaElement) => e.value);
+  const caret = (at: number) =>
+    script.evaluate((e: HTMLTextAreaElement, at) => (e.focus(), e.setSelectionRange(at, at)), at);
+  await post({type: 'document', text, crlf: false, kind: 'markdown', version: 1});
+  await page.locator('[data-chunk]').first().click();
+  await post({type: 'command', id: 1, origin: 'user', text: '1', started: '', status: 'running', submitted: true});
+  await post({type: 'chunkRun', id: 1, version: 1, start: text.indexOf('1\n`'), submitted: true});
+  await post({type: 'finished', id: 1, status: 'completed', durationMs: 1});
+  await post({type: 'chunkResult', id: 1, output: '[1] 1\n', plots: []});
+  await expect(result).toHaveCount(1);
+  // The empty line at the end belongs to one part of the text only.
+  await caret(text.length);
+  await expect(page.locator('#selection .caret')).toHaveCount(1);
+  await caret(text.indexOf('# A'));
+  await page.keyboard.press('Alt+l');
+  await expect(page.locator('#folds [aria-expanded=false]')).toHaveCount(1);
+
+  await caret(0);
+  await page.keyboard.press('Control+f');
+  await page.locator('#find-regex').click();
+  await find.fill('\\d+$');
+  await expect(count).toHaveText('1 of 4');
+  // A match in the selection is not a new pattern.
+  await page.keyboard.press('Control+Shift+J');
+  await expect(find).toHaveValue('\\d+$');
+  await expect(page.locator('#replace-text')).toBeFocused();
+  await page.keyboard.type('æ');
+  await page.locator('#replace-all').click();
+  const replaced = text.replace(/(mål) \d+/g, '$1 æ');
+  // The chunk's own line is a match too, so the result is now for older code.
+  expect(await value()).toBe(replaced.replace('\n1\n', '\næ\n'));
+  await expect(result).toHaveCount(1);
+  await expect(page.locator('#folds [aria-expanded=false]')).toHaveCount(1);
+  // What was typed in the bar is not in the way of undo in Source.
+  await page.locator('#replace-text').click();
+  await page.keyboard.type('xy');
+  await page.keyboard.press('Escape');
+  await expect(script).toBeFocused();
+  await page.keyboard.press('Control+z');
+  expect(await value()).toBe(text);
+  await expect(result).toHaveCount(1);
+  await expect(page.locator('#folds [aria-expanded=false]')).toHaveCount(1);
+  await expect(page.locator('#replace-text')).toHaveValue('æxy');
+  // Several selected lines are where to search, also after the search has moved the selection.
+  await script.evaluate((e: HTMLTextAreaElement) => (e.focus(), e.setSelectionRange(0, e.value.indexOf('# B'))));
+  await page.keyboard.press('Control+f');
+  await page.locator('#find-text').click();
+  await page.keyboard.press('Control+a');
+  await page.keyboard.type('^');
+  await expect(count).toHaveText('Matches no text');
+  await page.keyboard.type('mål');
+  await expect(count).toHaveText('1 of 2');
+  await expect(page.locator('#find-selection')).toHaveAttribute('aria-pressed', 'true');
+  await page.locator('#replace-text').fill('');
+  await page.locator('#replace-all').click();
+  await expect(count).toHaveText('2 occurrences replaced');
+  await script.focus();
+  await page.keyboard.press('Control+z');
+  await expect(count).toHaveText(/2/);
+  await expect(page.locator('#matches mark')).toHaveText(['mål', 'mål']);
+  await caret(0);
+  await script.evaluate((e: HTMLTextAreaElement) => e.setSelectionRange(0, 3));
+  await page.keyboard.press('Control+Shift+F');
+  expect(await page.evaluate(() => window.findInFiles.query)).toBe('mål');
+});
+
+test('Chunk results follow their code when chunks change places', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const chunk = (code: string) => '```{r}\n' + code + '\n```\n';
+  const text = chunk('1') + '\n' + chunk('2') + '\nEn linje\n';
+  await post({type: 'document', text, crlf: false, kind: 'markdown', version: 1});
+  for (const id of [1, 2]) {
+    await page
+      .locator('[data-chunk]')
+      .nth(id - 1)
+      .click();
+    await post({type: 'command', id, origin: 'user', text: '1', started: '', status: 'running', submitted: true});
+    await post({type: 'chunkRun', id, version: 1, start: text.indexOf(`${id}\n`), submitted: true});
+    await post({type: 'finished', id, status: 'completed', durationMs: 1});
+    await post({type: 'chunkResult', id, output: `svar ${id}\n`, plots: []});
+  }
+  const shown = async () => {
+    const boxes = page.locator('#chunk-outputs section:not([hidden])');
+    const all = await boxes.evaluateAll(list =>
+      list.map(e => [e.getBoundingClientRect().top, e.querySelector('pre')!.textContent, e.className] as const)
+    );
+    return all.sort((a, b) => a[0] - b[0]).map(([, output, style]) => [output!.trim(), style.includes('stale')]);
+  };
+  expect(await shown()).toEqual([
+    ['svar 1', false],
+    ['svar 2', false]
+  ]);
+  const swapped = chunk('2') + '\n' + chunk('1') + '\nEn linje\n';
+  await post({type: 'document', text: swapped, crlf: false, kind: 'markdown', version: 2});
+  await expect.poll(shown).toEqual([
+    ['svar 2', false],
+    ['svar 1', false]
+  ]);
+  await expect(page.locator('#chunk-outputs pre')).toHaveText(['svar 2\n', 'svar 1\n']);
+
+  // Typing below a broken fence hides the result until the fence is whole again.
+  const script = page.locator('#script');
+  const caret = (at: number) =>
+    script.evaluate((e: HTMLTextAreaElement, at) => (e.focus(), e.setSelectionRange(at, at)), at);
+  const fence = chunk('2').length - 1;
+  await caret(fence);
+  await page.keyboard.press('Backspace');
+  await expect.poll(async () => (await shown()).length).toBeLessThan(2);
+  await caret(swapped.indexOf('1\n') - 1);
+  await page.keyboard.type('x');
+  await page.keyboard.press('Backspace');
+  await caret(fence - 1);
+  await page.keyboard.type('`');
+  await expect(script).toHaveValue(swapped);
+  await expect.poll(shown).toEqual([
+    ['svar 2', false],
+    ['svar 1', false]
+  ]);
+});
+
+test('Find uses RStudio regular expressions and can stay in the selection', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const text = '🌊 øl=1, ål = 22\nbål=3\n\nx=4\n';
+  await post({type: 'document', text, crlf: false, kind: 'markdown', version: 1});
+  const script = page.locator('#script');
+  const count = page.locator('#find-count');
+  const value = () => script.evaluate((e: HTMLTextAreaElement) => e.value);
+  await script.evaluate((e: HTMLTextAreaElement) => (e.focus(), e.setSelectionRange(0, 0)));
+  await page.keyboard.press('Control+f');
+  await page.locator('#find-regex').click();
+  await page.locator('#find-text').fill('(\\p{L}+)\\s*=\\s*(\\d+)');
+  await expect(count).toHaveText('1 of 4');
+  await expect(page.locator('#matches mark')).toHaveText(['øl=1', 'ål = 22', 'bål=3', 'x=4']);
+  await page.locator('#find-text').fill('(');
+  await expect(count).toHaveText('Invalid regex');
+  await expect(page.locator('#find-text')).toHaveAttribute('aria-invalid', 'true');
+  // Outside Unicode mode a dot can match half an emoji. That is no match.
+  await page.locator('#find-text').fill('.\\-?1');
+  await expect(page.locator('#matches mark')).toHaveText(['=1']);
+  await page.locator('#find-text').fill('.\\-?øl');
+  await expect(page.locator('#matches mark')).toHaveText([' øl']);
+  // Whole words know Danish letters, and a line break is only crossed when it is named.
+  await page.locator('#find-word').click();
+  await page.locator('#find-text').fill('ål');
+  await expect(count).toHaveText('1 of 1');
+  await page.locator('#find-word').click();
+  await page.locator('#find-text').fill('[^=]+=');
+  await expect(page.locator('#matches mark')).toHaveText(['🌊 øl=', '1, ål =', 'bål=', 'x=']);
+  await page.locator('#find-text').fill('3\\n\\nx');
+  await expect(count).toHaveText('1 of 1');
+  // A match over several lines is not a place to search, and closing keeps the pattern.
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Control+f');
+  await expect(page.locator('#find-text')).toHaveValue('3\\n\\nx');
+  await expect(page.locator('#find-selection')).toHaveAttribute('aria-pressed', 'false');
+  await expect(count).toHaveText('1 of 1');
+  // The match itself is not a place to search.
+  await page.locator('#find-selection').click();
+  await expect(count).toHaveText('Select text first');
+  await script.evaluate((e: HTMLTextAreaElement) => e.setSelectionRange(3, e.value.indexOf('\n\n')));
+  await page.locator('#find-selection').click();
+  await page.locator('#find-text').fill('(\\p{L}+)\\s*=\\s*(\\d+)');
+  await expect(count).toHaveText('1 of 3');
+  await page.locator('#replace-toggle').click();
+  await page.locator('#replace-text').fill('$2 <- $1');
+  await page.locator('#replace').click();
+  expect(await value()).toBe('🌊 1 <- øl, ål = 22\nbål=3\n\nx=4\n');
+  await expect(count).toHaveText('1 of 2');
+  await page.locator('#replace-all').click();
+  expect(await value()).toBe('🌊 1 <- øl, 22 <- ål\n3 <- bål\n\nx=4\n');
+  await expect(count).toHaveText('2 occurrences replaced');
+  await expect(page.locator('#replace-text')).toBeFocused();
 });
 
 test('A folded report scrolls to both ends and results keep their place', async ({page}) => {

@@ -92,12 +92,17 @@ impl Ui {
 
     /// Moves the folds with an edit and drops the ones that start in replaced text.
     pub(super) fn move_folds(&mut self, edit: crate::source::Edit) {
+        let source = &self.source;
         self.folds.retain_mut(|at| {
             if *at >= edit.to {
                 *at = *at + edit.end - edit.to;
-                return true;
+            } else if *at >= edit.from {
+                let Some(moved) = source.follow(*at) else {
+                    return false;
+                };
+                *at = moved;
             }
-            *at < edit.from
+            true
         });
     }
 

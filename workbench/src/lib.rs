@@ -2,6 +2,7 @@
 #![cfg(any(test, target_arch = "wasm32"))]
 
 mod commands;
+mod find;
 #[cfg(target_arch = "wasm32")]
 mod help;
 mod languages;
@@ -934,12 +935,12 @@ impl Trail {
         None
     }
 
-    fn edited(&mut self, edit: source::Edit) {
+    fn edited(&mut self, edit: source::Edit, follow: impl Fn(usize) -> Option<usize>) {
         for at in self.back.iter_mut().chain(&mut self.forward) {
             if *at >= edit.to {
                 *at = *at + edit.end - edit.to;
             } else if *at > edit.from {
-                *at = edit.from;
+                *at = follow(*at).unwrap_or(edit.from);
             }
         }
     }
@@ -1155,11 +1156,12 @@ mod tests {
         assert_eq!(trail.step(true, 40), Some(5));
         assert_eq!(trail.step(true, 5), None);
         // Three characters replace 10..20. A place inside them moves to their start.
-        trail.edited(source::Edit {
+        let edit = source::Edit {
             from: 10,
             to: 20,
             end: 13,
-        });
+        };
+        trail.edited(edit, |_| None);
         assert_eq!(trail.step(false, 5), Some(33));
         trail.leave(33);
         assert_eq!(trail.step(false, 60), None);

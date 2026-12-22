@@ -210,6 +210,8 @@ pub struct Source {
     headings: Vec<usize>,
     front: usize,
     lines: Vec<Line>,
+    // Where the last edit's lines began before it, and the row of the first, if it kept their number.
+    kept: (usize, Vec<usize>),
     pub issues: Vec<Issue>,
     functions: Vec<(usize, Function)>,
     pub live: Vec<Function>,
@@ -371,6 +373,7 @@ impl Source {
     // A native insertion or deletion leaves a collapsed caret just after
     // the replacement. The remaining suffix is unchanged, even for graphemes.
     pub fn input(&mut self, caret: u32, length: u32, insert: &str) -> Option<Edit> {
+        self.kept = Default::default();
         if self.lines.is_empty() || insert.contains('\r') {
             return None;
         }
@@ -489,13 +492,32 @@ impl Source {
                     && change.ends_with(shared)
             })
             .map_or(0, |start| from - self.offset(start));
+        let first = self.row(prefix);
+        let starts = self.lines[first..=self.row(stop)].iter().map(|l| l.offset);
+        let starts: Vec<_> = starts.collect();
         self.text = text;
         self.rescan(old_len, prefix, suffix);
+        let rows = self.row(self.text.len() - suffix) + 1 - first;
+        self.kept = if rows == starts.len() {
+            (first, starts)
+        } else {
+            Default::default()
+        };
         Some(Edit {
             from: from - slide,
             to: to - slide,
             end: self.offset(self.text.len() - suffix) - slide,
         })
+    }
+
+    /// Where the line that held this offset begins after the last edit. One edit can replace
+    /// a word in many lines, or undo that, and what belongs to a line stays with it.
+    pub fn follow(&self, at: usize) -> Option<usize> {
+        let (first, starts) = &self.kept;
+        let index = starts
+            .partition_point(|start| *start <= at)
+            .checked_sub(1)?;
+        Some(self.lines.get(first + index)?.offset)
     }
 
     pub fn literate(&self) -> bool {
@@ -818,6 +840,13 @@ impl Source {
     pub fn row_bytes(&self, rows: Range<usize>) -> Option<Range<usize>> {
         let end = self.lines.get(rows.end).map_or(self.text.len(), |l| l.byte);
         Some(self.lines.get(rows.start)?.byte..end)
+    }
+
+    /// Where the chunks that begin in this part of the text begin.
+    pub fn chunk_starts(&self, part: Range<usize>) -> impl Iterator<Item = usize> {
+        let from = self.blocks.partition_point(|b| b.start < part.start);
+        let blocks = self.blocks[from..].iter().map(|b| b.start);
+        blocks.take_while(move |start| *start < part.end)
     }
 
     // The chunk holding this byte, from its opening to its closing fence.
@@ -2594,6 +2623,24 @@ mod tests {
     }
 
     #[test]
+    fn a_line_is_followed_through_an_edit_that_keeps_the_lines() {
+        let mut s = Source::default();
+        s.update("🌊 a\nb\na\nc\na\n".into());
+        s.update("🌊 lang\nb\nlang\nc\nlang\n".into());
+        assert_eq!(
+            [0, 5, 7, 9].map(|at| s.follow(at)),
+            [0, 8, 10, 15].map(Some)
+        );
+        s.update("🌊 a\nb\na\nc\na\n".into());
+        assert_eq!([8, 10, 15].map(|at| s.follow(at)), [5, 7, 9].map(Some));
+        s.update("🌊 a\nc\na\n".into());
+        assert_eq!(s.follow(7), None);
+        s.update("🌊 b\nc\nb\n".into());
+        s.input(4, 9, "x").unwrap();
+        assert_eq!(s.follow(5), None);
+    }
+
+    #[test]
     fn folds_cover_the_rows_rstudio_hides() {
         let mut s = Source {
             kind: Kind::Markdown,
@@ -2619,6 +2666,9 @@ mod tests {
             [Some(0), None, Some(4), Some(8), Some(8), Some(4), Some(15)]
         );
         assert_eq!(s.folds(9..19).collect::<Vec<_>>(), [15]);
+        let (a, b) = (s.lines[8].byte, s.lines[19].byte);
+        assert_eq!(s.chunk_starts(a..b + 1).collect::<Vec<_>>(), [a, b]);
+        assert_eq!(s.chunk_starts(a + 1..b).count(), 0);
         assert_eq!((s.line(8), s.line(26)), ("```{r a}", ""));
     }
 

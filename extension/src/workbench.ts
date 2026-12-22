@@ -1898,6 +1898,13 @@ export class Workbench implements vscode.CustomTextEditorProvider {
               panel.visible
             );
             break;
+          case 'findInFiles':
+            if (typeof message.query !== 'string') break;
+            await vscode.commands.executeCommand('workbench.action.findInFiles', {
+              query: message.query,
+              triggerSearch: message.query !== ''
+            });
+            break;
           case 'explorer':
             await vscode.commands.executeCommand('workbench.view.explorer');
             break;

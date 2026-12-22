@@ -118,6 +118,23 @@ The line under Source shows the caret's line and column and the section or chunk
 
 Copilot runs one approved chunk at a time and reads `chunk` from status. “Kør resten” means that it asks for each one in turn. It cannot yet read the section name or queue several chunks after one approval. That gap is open.
 
+## Find and replace in Source
+
+Ctrl+F opens RStudio's find and replace with the look of Positron's and VS Code's find widget. It lies above the text instead of floating over it, so it never covers a match. The keys are RStudio's: F3 and Shift+F3, Ctrl+F3 for the selection and Ctrl+Shift+J to replace and go on. Ctrl+Shift+F opens VS Code's own Search with the selected text. R4VS has no search across files.
+
+- **Search.** `find.rs` searches the original text in Rust and returns byte ranges. Upper and lower case match for Danish letters too. A regular expression runs in the browser's engine, as in RStudio, so the same patterns work. Each line is searched alone unless the pattern names a line break. The bar shows an invalid pattern as such, and one like `^` that only finds places without text. Those are not replaced. A pattern with heavy backtracking blocks the workbench while it runs, which is an open miss (P28).
+- **Matches.** They are painted in their own layer behind the text, for the visible rows only. A match in a folded part opens it. An edit finds them again.
+- **In the selection.** Several selected lines are the place to search when the bar opens. The part is kept as UTF-16 offsets that move with edits. An edit across its edge or closing the bar ends it.
+- **Replace.** It goes through the editing command, so Replace All is one undo. The browser inserts plain text line by line, which took 220 seconds for 10,000 matches. Several lines are therefore inserted as escaped markup in one step. The length is checked, and a mismatch is undone and typed the slow way.
+- **What stays.** Replace All reaches `Source` as one edit from the first match to the last. If the number of lines is the same, `Source::follow` says where each line went, so chunk results, folds and the places to go back to stay with their line. Undo keeps them the same way. A result first looks for the code it came from, so it also follows a chunk that moved within the edit. Another chunk of the same length pasted over one keeps the old result, marked as changed, as if it had been rewritten by hand.
+- **Undo.** The page has one undo history for all its fields. A field in the bar is replaced by a copy when it loses the focus, which takes its typing out of the history in Chromium, and so in VS Code Desktop. In WebKit undo still passes through it.
+
+### Copilot design
+
+- “Hvad er det her for et fund?” resolves through the active Source selection, because the current match is the selection. Its identifier, consent and expiry are the ones every selection has.
+- “Erstat målinger med prøver i hele rapporten” is an edit of the document. Copilot uses VS Code's own search and reviewable file edit, and reads the file again to verify it. The user sees the change in Source, and an open find bar counts the matches again.
+- Copilot can neither read nor change what is typed in the bar, so it asks when “det jeg søger efter” is all it has. That gap is open.
+
 ## VS Code owns the typography
 
 Code in Source and Console uses `editor.fontFamily`, `fontSize`, `fontWeight` and `fontLigatures` through the variables VS Code gives every webview. It gives none for `lineHeight`, `letterSpacing`, `tabSize`, `lineNumbers`, `wordWrap` and the cursor, so the host sends those settings, scoped to the document, and again when they change. `host.mts` applies VS Code's own rule for the line height and Rust then fits folds, chunk output and the scroll position to the new rows. The browser draws a blinking line itself. Other carets are drawn with the selection. `Terminal` takes the `terminal.integrated` settings and the theme's terminal colors. xterm writes text colors as style attributes, so the workbench page's policy allows those. Rust's allowlist strips them from every report before it reaches Viewer.

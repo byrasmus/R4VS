@@ -90,6 +90,11 @@ enum Action<'a> {
     },
     Save,
     Explorer,
+    // VS Code owns the search in files. It starts from the text selected here.
+    #[serde(rename = "findInFiles")]
+    FindInFiles {
+        query: &'a str,
+    },
     Plot {
         action: &'a str,
         id: usize,
@@ -725,6 +730,7 @@ struct Ui {
     folds: Vec<usize>,
     // The chunk options being edited, and whether new ones become #| lines.
     options: Option<options::Draft>,
+    find: find::Find,
     quarto: bool,
     outline: String,
     history: Vec<Command>,
@@ -958,6 +964,7 @@ mod assistance;
 mod build;
 mod export;
 mod file;
+mod find;
 mod fold;
 mod options;
 mod output;
@@ -3136,7 +3143,8 @@ fn clear_console() {
 // which implements insertText for text areas. Report a refusal instead of dropping the key.
 fn type_text(editor: &HtmlTextAreaElement, text: &str, action: &str) -> bool {
     let document: web_sys::HtmlDocument = editor.owner_document().unwrap().unchecked_into();
-    UI.with_borrow_mut(|ui| ui.hints.typing = text.contains(['\n', '\r']));
+    let lines = text.contains(['\n', '\r']);
+    UI.with_borrow_mut(|ui| ui.hints.typing = lines);
     // An empty insertText doesn't describe the deletion in its input event.
     // Only delete a selection, never backspace at a collapsed caret.
     let typed = if text.is_empty()
@@ -3144,16 +3152,43 @@ fn type_text(editor: &HtmlTextAreaElement, text: &str, action: &str) -> bool {
             (editor.selection_start(), editor.selection_end()),
             (Ok(Some(start)), Ok(Some(end))) if start < end
         ) {
-        document.exec_command("delete")
+        document.exec_command("delete").unwrap_or(false)
     } else {
-        document.exec_command_with_show_ui_and_value("insertText", false, text)
-    }
-    .unwrap_or(false);
+        lines && insert_lines(&document, editor, text)
+            || document
+                .exec_command_with_show_ui_and_value("insertText", false, text)
+                .unwrap_or(false)
+    };
     UI.with_borrow_mut(|ui| ui.hints.typing = false);
     if !typed {
         append("error", &format!("Could not {action} here."));
     }
     typed
+}
+
+// insertText adds one line at a time, and each costs as much as the whole text. As escaped
+// markup the same characters arrive at once. WebKit can lose a line break at an edge, so the
+// length tells whether everything came.
+fn insert_lines(
+    document: &web_sys::HtmlDocument,
+    editor: &HtmlTextAreaElement,
+    text: &str,
+) -> bool {
+    let (start, end) = assistance::selection();
+    let added = text.encode_utf16().count() as u32;
+    let length = editor.text_length() - (end - start) + added;
+    let html = escape(text);
+    let typed = document.exec_command_with_show_ui_and_value("insertHTML", false, &html);
+    if !typed.unwrap_or(false) {
+        return false;
+    }
+    if editor.text_length() != length {
+        let _ = document.exec_command("undo");
+        return false;
+    }
+    editor
+        .set_selection_range(start + added, start + added)
+        .is_ok()
 }
 
 fn toggle_comment_lines() {
@@ -3296,6 +3331,23 @@ fn dispatch(operation: Operation, id: &str) {
         }),
         Operation::Tab("console") => show_console(),
         Operation::Explorer => send(Action::Explorer),
+        Operation::FindInFiles => {
+            let editor = matches!(id, "script" | "input").then(|| area(id));
+            let selected = editor.map(|editor| {
+                let at = |at: Result<Option<u32>, _>| at.ok().flatten().unwrap_or_default();
+                let text = editor.value();
+                let (start, end) = (at(editor.selection_start()), at(editor.selection_end()));
+                text[byte_at_utf16(&text, start)..byte_at_utf16(&text, end)].to_owned()
+            });
+            let query = selected
+                .filter(|text| !text.contains('\n'))
+                .unwrap_or_default();
+            send(Action::FindInFiles { query: &query });
+        }
+        Operation::Find => find::open(false),
+        Operation::FindSelection => find::open(true),
+        Operation::FindNext { back } => find::next(back),
+        Operation::ReplaceAndFind => find::replace(),
         Operation::Tab(pane) => show_and_focus(pane),
         Operation::HelpSearch => ask_help(""),
         Operation::RefreshPackages => show("packages"),
@@ -3327,8 +3379,10 @@ fn keyboard(event: KeyboardEvent) {
         event.stop_propagation();
         return;
     }
+    let finding = target.closest("#find-bar").ok().flatten().is_some();
     let surface = match id.as_str() {
         _ if terminal => Surface::Terminal,
+        _ if finding => Surface::Find,
         "script" => Surface::Source,
         "input" => Surface::Console,
         _ => Surface::Other,
@@ -3357,6 +3411,11 @@ fn keyboard(event: KeyboardEvent) {
     }
     // Every other key belongs to the shell.
     if terminal {
+        return;
+    }
+    if finding && !ctrl && !event.alt_key() && find::key(&id, &key, event.shift_key()) {
+        event.prevent_default();
+        event.stop_propagation();
         return;
     }
     // Tab leaves the menu like a click elsewhere and moves focus on as usual.
@@ -3884,6 +3943,7 @@ pub fn mount() {
     output::mount();
     fold::mount();
     options::mount();
+    find::mount();
     report::mount();
     build::mount();
     export::mount();

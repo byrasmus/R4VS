@@ -310,6 +310,7 @@ impl Ui {
         gutter.set_inner_html(&numbers);
         self.space(&paint, &rows);
         self.space(&gutter, &rows);
+        self.draw_matches();
         self.draw_selection();
         let (bands, actions) = (el("chunk-bands"), el("chunk-actions"));
         let folds = el("folds");
@@ -498,18 +499,8 @@ impl Ui {
         }
         let (start, end) = selection();
         let (start, end) = (self.source.byte(start), self.source.byte(end));
-        let rows = self.visible_rows();
-        let mut html = String::new();
-        for (part, spaced) in self.parts(rows.clone()) {
-            if spaced {
-                html.push_str(SPACE);
-            }
-            let last = part.end >= self.source.rows();
-            let Some(bytes) = self.source.row_bytes(part) else {
-                continue;
-            };
-            // The empty line that ends the text belongs to the last part only.
-            let text = &self.source.text;
+        let text = &self.source.text;
+        self.draw_layer(&layer, |html, bytes, last| {
             let (a, b) = (
                 start.clamp(bytes.start, bytes.end),
                 end.clamp(bytes.start, bytes.end),
@@ -521,13 +512,47 @@ impl Ui {
                 html.push_str("<i class='caret'></i>");
             }
             html.push_str(&escape(&text[b..bytes.end]));
+        });
+    }
+
+    /// Fills a layer behind the text with the visible rows, laid out like the text itself.
+    /// Says of each part whether it is the last, which the empty line at the end belongs to.
+    pub(super) fn draw_layer(
+        &self,
+        layer: &HtmlElement,
+        mut fill: impl FnMut(&mut String, Range<usize>, bool),
+    ) {
+        let rows = self.visible_rows();
+        let mut html = String::new();
+        for (part, spaced) in self.parts(rows.clone()) {
+            if spaced {
+                html.push_str(SPACE);
+            }
+            let last = part.end >= self.source.rows();
+            if let Some(bytes) = self.source.row_bytes(part) {
+                fill(&mut html, bytes, last);
+            }
         }
         layer.set_inner_html(&html);
         for name in ["transform", "clip-path"] {
             let value = el("paint").style().get_property_value(name).unwrap();
             layer.style().set_property(name, &value).unwrap();
         }
-        self.space(&layer, &rows);
+        self.space(layer, &rows);
+    }
+
+    /// Scrolls a place in the text into view, a third from the top if it was out of it.
+    pub(super) fn show_byte(&mut self, byte: usize) {
+        let row = self.source.row(byte);
+        self.align(row);
+        let line = line_height();
+        let within = self.wrapped_at(byte).map_or(0, |(lines, _)| lines * line);
+        let top = self.hints.gaps.top(row, line) + within;
+        let sheet = el("source-sheet");
+        let (from, height) = (sheet.scroll_top(), sheet.client_height());
+        if top < from || top + line + 12 > from + height {
+            sheet.set_scroll_top(top - height / 3);
+        }
     }
 
     pub(super) fn set_gaps(&mut self, gaps: super::super::Gaps) {
@@ -633,7 +658,14 @@ impl Ui {
             return false;
         }
         // Set on each layer. On the editor it would style the whole field again.
-        for id in ["paint", "selection", "ruler", "folds"] {
+        for id in [
+            "paint",
+            "selection",
+            "matches",
+            "find-scope",
+            "ruler",
+            "folds",
+        ] {
             el(id)
                 .style()
                 .set_property("--wrap-width", &format!("{width}px"))
@@ -748,6 +780,7 @@ impl Ui {
         self.widen_field();
         self.fit();
         self.align(self.source.row(self.source.byte(head())));
+        self.draw_matches();
         self.draw_selection();
     }
 
@@ -1443,6 +1476,7 @@ pub(super) fn mount() {
             if moved && ui.hints.numbers != super::super::Numbers::On {
                 ui.draw_source();
             } else {
+                ui.draw_matches();
                 ui.draw_selection();
             }
             ui.draw_place();

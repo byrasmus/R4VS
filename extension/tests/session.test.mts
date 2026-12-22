@@ -1250,13 +1250,16 @@ test.suite('R sessions', {concurrency}, () => {
     const r = await start(t);
     r.send(`x <- c(rawToChar(as.raw(c(0xc3,0xb8))), rawToChar(as.raw(255)), NA)
     Encoding(x) <- "bytes"
-    d <- data.frame(valid=x[c(1,1,3)], mixed=x)
+    broken <- rawToChar(as.raw(c(0x61,0xe2,0x82,0x22,0xc3,0xb8,0xff,0x0a,0xe2,0x82)))
+    Encoding(broken) <- "bytes"
+    d <- data.frame(valid=x[c(1,1,3)], mixed=x, broken=c(broken, "", NA))
     View(d)`);
     assert.ifError((await r.read()).result.error);
     const read = await viewer(r)({facet: 0, full: true});
     assert.ifError(read.error);
     assert.deepEqual(read.table.columns[0].cells, ['ø', 'ø', null]);
     assert.deepEqual(read.table.columns[1].cells, ['ø', '<ff>', null]);
+    assert.deepEqual(read.table.columns[2].cells, ['a<e2><82>"ø<ff>\n<e2><82>', '', null]);
     assert.deepEqual(read.table.facet.values, [['ø', 2]]);
     assert.match((await viewer(r)({facet: 1, full: true})).error, /utf-8/i);
     assert.deepEqual((await viewer(r)({})).table.columns[0].cells, ['ø', 'ø', null]);

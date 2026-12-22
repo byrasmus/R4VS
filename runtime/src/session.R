@@ -439,10 +439,9 @@ function(input) {
     else "text"
   }
 
-  clean <- function(text, jsonlite = TRUE) {
+  clean <- function(text) {
     text <- enc2utf8(text)
-    # Only jsonlite rejects byte-marked strings whose bytes are already valid UTF-8.
-    if (all(validUTF8(text)) && (!jsonlite || !any(Encoding(text) == "bytes"))) return(text)
+    if (all(validUTF8(text)) && !any(Encoding(text) == "bytes")) return(text)
     iconv(text, "UTF-8", "UTF-8", sub = "byte")
   }
 
@@ -531,8 +530,7 @@ function(input) {
     natural <- full && is.null(rows)
     if (!full && is.null(rows)) rows <- row + seq_len(min(100L, max(0, total - row)))
     cell <- function(text) {
-      text <- clean(text, jsonlite = !full)
-      if (full) text else I(substr(text, 1L, 120L))
+      if (full) enc2utf8(text) else I(substr(clean(text), 1L, 120L))
     }
     cols <- if (full) seq_along(data) else col + seq_len(min(30L, max(0L, length(data) - col)))
     automatic <- .row_names_info(data) < 0L

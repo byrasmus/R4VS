@@ -38,6 +38,22 @@ impl fmt::Display for Decimal {
     }
 }
 
+// Match R's iconv(sub = "byte") for malformed cells without allocating
+// a replacement vector or losing the valid text between bad bytes.
+struct ByteText<'a>(&'a [u8]);
+
+impl fmt::Display for ByteText<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for chunk in self.0.utf8_chunks() {
+            out.write_str(chunk.valid())?;
+            for byte in chunk.invalid() {
+                write!(out, "<{byte:02x}>")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 enum Values<'a> {
     Sequential(usize),
     Integers(&'a [i32], Option<&'a [i32]>),
@@ -94,12 +110,6 @@ impl Values<'_> {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let strings = unsafe { slice::from_raw_parts(d.text, rows) };
-        // Validate before writing the marker. Never emit a prefix on bad input.
-        for &ptr in strings {
-            if !ptr.is_null() && unsafe { CStr::from_ptr(ptr) }.to_str().is_err() {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-        }
         Ok(Values::Text(strings))
     }
 }
@@ -170,10 +180,14 @@ impl Serialize for Values<'_> {
                         seq.serialize_element(&())?;
                     } else {
                         // SAFETY: view.c holds the original string through this write.
-                        let value = unsafe { CStr::from_ptr(ptr) }
-                            .to_str()
-                            .map_err(serde::ser::Error::custom)?;
-                        seq.serialize_element(value)?;
+                        let value = unsafe { CStr::from_ptr(ptr) };
+                        match value.to_str() {
+                            Ok(text) => seq.serialize_element(text)?,
+                            Err(_) => seq.serialize_element(&format_args!(
+                                "{}",
+                                ByteText(value.to_bytes())
+                            ))?,
+                        }
                     }
                 }
             }

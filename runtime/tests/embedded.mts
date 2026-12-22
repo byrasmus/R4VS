@@ -268,9 +268,9 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     assert.match((await debugLine('c')).output, /\[1\] 41/);
     send('readline("private")', 'agent');
     assert.match((await read()).result.error, /No active Console/);
-    await t.test('Stop releases a waiting socket reader without losing the session', async t => {
+    await t.test('a caught Stop preserves the socket and a second Stop releases it', async t => {
       const server = createServer();
-      let peer;
+      let peer: Socket | undefined;
       try {
         server.listen(0, '127.0.0.1');
         await once(server, 'listening');
@@ -280,22 +280,34 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
           blocking = TRUE, open = "r+b", timeout = 60)`);
         assert.equal((await read()).result.error, null);
         [peer] = await connected;
+        assert.ok(peer);
+        t.signal.addEventListener('abort', () => peer?.destroy());
+        const markers = peer[Symbol.asyncIterator]();
         const execution = await run(`local({
           on.exit(close(s))
           writeBin(as.raw(1), s)
+          tryCatch(readLines(s, n = 1L), interrupt = function(e) writeBin(as.raw(2), s))
+          stopifnot(identical(readLines(s, n = 1L, encoding = "UTF-8"), "svar ø"))
+          writeBin(as.raw(3), s)
           readLines(s, n = 1L)
         })`);
-        assert.deepEqual((await once(peer, 'data', {signal: t.signal}))[0], Buffer.from([1]));
-        // Keep the peer silent and open until R unwinds the read.
-        const closed = once(peer, 'end', {signal: t.signal});
+        assert.deepEqual((await markers.next()).value, Buffer.from([1]));
         send({execution, owner, interrupt: true}, 'agent');
         assert.ok((await read()).rejected);
+        const first = performance.now();
+        send({execution, owner, interrupt: true});
+        assert.ok((await read()).accepted);
+        assert.deepEqual((await markers.next()).value, Buffer.from([2]));
+        t.diagnostic('Socket Stop to R handler ' + (performance.now() - first).toFixed(2) + ' ms');
+        peer.write('svar ø\n');
+        assert.deepEqual((await markers.next()).value, Buffer.from([3]));
+        assert.deepEqual(await read(), {v, session, id: execution, owner, running: true});
         const start = performance.now();
         send({execution, owner, interrupt: true});
         assert.ok((await read()).accepted);
         await interrupted(execution);
         t.diagnostic('Socket Stop through R result ' + (performance.now() - start).toFixed(2) + ' ms');
-        await closed;
+        assert.equal((await markers.next()).done, true);
         send('cat(Sys.getpid(), x)');
         assert.equal((await read()).output, ready.pid + ' 42');
       } finally {

@@ -1,5 +1,5 @@
 pub mod reference;
-use super::{Lexeme, byte_at_utf16, lex, options, paint_tokens, split_topic};
+use super::{Lexeme, byte_at_utf16, languages, lex, options, paint_tokens, split_topic};
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -1058,8 +1058,21 @@ impl Source {
                 if cursor < chunk.start {
                     self.paint_prose(cursor..chunk.start, &mut html);
                 }
-                let a = chunk.start.max(start);
                 let b = chunk.end.min(end);
+                let mut code = chunk.start;
+                if self.kind == Kind::Markdown {
+                    code += languages::options(&self.text[chunk.clone()]);
+                }
+                let options = cursor.max(chunk.start)..code.min(b);
+                if !options.is_empty() {
+                    cursor = options.end;
+                    languages::paint_options(&self.text[options], &mut html);
+                }
+                if code >= b {
+                    cursor = cursor.max(b);
+                    continue;
+                }
+                let a = code.max(start);
                 html.push_str(&paint_tokens(
                     &self.text[a..b],
                     cursor.saturating_sub(a)..b - a,
@@ -1086,7 +1099,18 @@ impl Source {
     // Whole lines outside the R chunks. Fences recede so the code between them stands out.
     fn paint_prose(&self, range: Range<usize>, html: &mut String) {
         let mut at = range.start;
-        for line in self.text[range].split_inclusive('\n') {
+        while at < range.end {
+            if self.kind == Kind::Markdown
+                && let Some((language, code)) = self.foreign(at)
+            {
+                let end = code.end.min(range.end);
+                let visible = at - code.start..end - code.start;
+                languages::paint(language, &self.text[code], visible, html);
+                at = end;
+                continue;
+            }
+            let rest = &self.text[at..range.end];
+            let line = rest.split_inclusive('\n').next().unwrap();
             let start = line.trim_start();
             let block = self.blocks.partition_point(|r| r.end <= at);
             if self.kind != Kind::Markdown {
@@ -1102,8 +1126,6 @@ impl Source {
                 span("fence", line, html);
             } else if at < self.front {
                 paint_yaml(line, html);
-            } else if self.blocks.get(block).is_some_and(|r| r.start <= at) {
-                html.push_str(&super::escape(line));
             } else if self.headings.binary_search(&at).is_ok() {
                 span("mark", line, html);
             } else if start.starts_with('>') {
@@ -1116,15 +1138,32 @@ impl Source {
             at += line.len();
         }
     }
+
+    // The language and code of the chunk around a byte, without its fences.
+    fn foreign(&self, byte: usize) -> Option<(&str, Range<usize>)> {
+        let block = self.block(byte)?;
+        let text = &self.text[block.clone()];
+        let start = block.start + text.find('\n')? + 1;
+        let last = text.trim_end_matches('\n').rfind('\n')? + 1;
+        let closed = text[last..].trim_start().starts_with(['`', '~']);
+        let end = if closed {
+            block.start + last
+        } else {
+            block.end
+        };
+        (start..end)
+            .contains(&byte)
+            .then(|| (options::language(text), start..end))
+    }
 }
 
-fn span(style: &str, text: &str, html: &mut String) {
+pub fn span(style: &str, text: &str, html: &mut String) {
     for part in ["<span class=", style, ">", &super::escape(text), "</span>"] {
         html.push_str(part);
     }
 }
 
-fn paint_yaml(line: &str, html: &mut String) {
+pub fn paint_yaml(line: &str, html: &mut String) {
     let start = line.trim_start();
     if start.starts_with('#') {
         return span("c", line, html);
@@ -1134,7 +1173,8 @@ fn paint_yaml(line: &str, html: &mut String) {
     }
     let value = match line.split_once(':') {
         Some((key, value))
-            if value.starts_with([' ', '\n', '\r']) && !key.contains(['"', '\'', '#']) =>
+            if (value.is_empty() || value.starts_with([' ', '\n', '\r']))
+                && !key.contains(['"', '\'', '#']) =>
         {
             span("mark", key, html);
             html.push(':');
@@ -2266,6 +2306,21 @@ mod tests {
         ] {
             assert!(html.contains(part), "{part} in {html}");
         }
+        let text = s.text.clone();
+        s.update(
+            "```{r}\n#| echo: false\n1 #| b: 2\n```\n```{python}\n#| a: 1\ndef x\n```\n# To\n"
+                .into(),
+        );
+        let colors = s.paint(0..9).0;
+        for part in [
+            "<span class=fence>#|</span><span class=mark> echo</span>: false\n<span",
+            "<span class=\"c\">#| b: 2</span>",
+            "</span><span class=fence>#|</span><span class=mark> a</span>: 1\n<span class=k>def</span> x\n",
+            "<span class=fence>```\n</span><span class=mark># To\n</span>",
+        ] {
+            assert!(colors.contains(part), "{part} in {colors}");
+        }
+        let (html, text) = (html + &colors, text + &s.text);
         let mut plain = String::new();
         let mut tag = false;
         for c in html.chars() {
@@ -2276,7 +2331,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(plain, super::super::escape(&s.text));
+        assert_eq!(plain, super::super::escape(&text));
     }
 
     #[test]

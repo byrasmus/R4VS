@@ -112,6 +112,10 @@ The gear on each Markdown chunk opens RStudio's Chunk Options: name, output, war
 
 Copilot: “skjul koden i den her chunk” resolves through `chunk.id` for R at the caret. Surface `source` holds the code without the header, so Copilot reads the header line in the file, edits it with VS Code's own reviewable file edit and reads the file again to verify it. The user sees the change in Source. A changed document gives a new identifier, so an earlier approval cannot run it.
 
+## Colors in other languages
+
+`languages.rs` colors Python, shell, SQL, Julia, Stan, C++ and JavaScript chunks from one table and one scanner. A library such as syntect or tree-sitter would add a regular expression engine or a C grammar per language for colors alone. It knows comments, text, numbers, keywords and calls, and nothing in R4VS decides anything from it. A chunk's code is scanned from its first line, because a string or comment can begin above the view, but above the view only the characters that can begin one are looked for. An unknown language stays plain. The `#|`, `//|` and `--|` lines a chunk begins with show as options in every language, R included. Shell here-documents, JavaScript regular expressions and nested template literals can get wrong colors. R keeps its own lexer. Copilot reads the text, so colors need no tool.
+
 ## Live Source diagnostics and call help
 
 Source checks the draft during the input event. In `data("iris"]` a red wave marks just `]`. Replacing it with `)` removes the wave. Deleting it leaves an open call with argument help. None of these actions waits for save, an idle timer, the extension host, a language server, R or Copilot.

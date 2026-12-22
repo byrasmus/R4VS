@@ -4,6 +4,7 @@
 mod commands;
 #[cfg(target_arch = "wasm32")]
 mod help;
+mod languages;
 mod options;
 mod shortcuts;
 mod source;

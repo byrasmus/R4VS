@@ -1,4 +1,5 @@
 use super::*;
+use crate::source::Kind;
 
 #[derive(Deserialize)]
 struct Written {
@@ -217,22 +218,30 @@ impl Preview {
     }
 }
 
-pub(super) fn open() {
+pub(super) fn open(kind: Kind) {
     el("desk").class_list().add_1("literate").unwrap();
-    el("report-controls").set_hidden(false);
     el("report-tools").set_hidden(false);
     // Each chunk carries its own Run button and Render handles the document.
     el("execute").set_hidden(true);
-    el("viewer-empty").set_hidden(true);
-    el("report-view").set_hidden(false);
     area("script")
         .set_attribute("aria-label", "Report source")
         .unwrap();
-    select("viewer");
+    el("chunk-tools").set_hidden(kind == Kind::Latex);
+    // Sweave and LaTeX have neither a preview nor chunks in other languages.
+    if kind == Kind::Markdown {
+        el("report-controls").set_hidden(false);
+        el("viewer-empty").set_hidden(true);
+        el("report-view").set_hidden(false);
+        select("viewer");
+    } else {
+        el("chunk-more").set_hidden(true);
+    }
 }
 
 pub(super) fn refresh() {
-    if !el("preview-refresh").has_attribute("disabled") {
+    if el("report-controls").hidden() {
+        el("state").set_inner_text("Compiling this kind of file is not available yet");
+    } else if !el("preview-refresh").has_attribute("disabled") {
         request("refresh");
     }
 }
@@ -292,7 +301,12 @@ pub(super) fn insert_chunk(language: &str) {
         let (from, to) = caret(ui);
         ui.source.new_chunk(from, to, language)
     }) else {
-        el("state").set_inner_text("Place the cursor in text or in an R chunk");
+        let latex = UI.with_borrow(|ui| ui.source.kind == Kind::Latex);
+        el("state").set_inner_text(if latex {
+            "A LaTeX file has no R chunks"
+        } else {
+            "Place the cursor in text or in an R chunk"
+        });
         return;
     };
     if type_text(&editor, &text, "insert a chunk") {

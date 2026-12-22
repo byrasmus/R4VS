@@ -724,7 +724,7 @@ impl Ui {
                 row + 1
             )
             .unwrap();
-            if !self.source.literate {
+            if !self.source.literate() {
                 html.push_str("<button id='find-calls'>Find calls</button>");
             }
         } else if card.retry.is_some() {

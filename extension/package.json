@@ -479,7 +479,7 @@
             "preview": {
               "type": "integer",
               "minimum": 1,
-              "description": "For my report, Viewer, a failing chunk or .qmd/.Rmd use surface source, session and preview.id from fresh status, also while R is busy. No revision is needed. Omit source and feedback."
+              "description": "For my report, Viewer, a failing chunk or .qmd/.Rmd use surface source, session and preview.id from fresh status, also while R is busy. .Rnw and .tex have no preview. No revision is needed. Omit source and feedback."
             },
             "previewAction": {
               "type": "string",
@@ -615,6 +615,12 @@
           },
           {
             "filenamePattern": "*.[qQrR][mM][dD]"
+          },
+          {
+            "filenamePattern": "*.[rRsS][nN][wW]"
+          },
+          {
+            "filenamePattern": "*.[tT][eE][xX]"
           }
         ],
         "priority": "default"

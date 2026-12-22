@@ -109,7 +109,7 @@ test('Run Chunk targets only the closed R body and keeps the caret and Console d
   const place = (start: number, end = start) =>
     script.evaluate((s: HTMLTextAreaElement, [start, end]) => s.setSelectionRange(start!, end!), [start, end]);
   await page.evaluate(
-    text => window.postMessage({type: 'document', text, crlf: false, literate: true, version: 3}, location.origin),
+    text => window.postMessage({type: 'document', text, crlf: false, kind: 'markdown', version: 3}, location.origin),
     text
   );
   await expect(script).toHaveValue(text);
@@ -191,7 +191,7 @@ test('report preview keeps the last page, blocks active markup and toggles in So
     data: false,
     kind: 'draft'
   };
-  await post({type: 'document', version: 1, crlf: false, literate: true, text: 'Dansk )\n'});
+  await post({type: 'document', version: 1, crlf: false, kind: 'markdown', text: 'Dansk )\n'});
   const source = page.locator('#script');
   await source.focus();
   await post({
@@ -287,7 +287,7 @@ test('report preview keeps the last page, blocks active markup and toggles in So
 test('Source goes back and forward between jumps and inserts chunks in other languages', async ({page}) => {
   const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
   const text = '# Æ\n\nTekst\n\n# To\n\n' + 'linje\n'.repeat(80) + '# Tre\n';
-  await post({type: 'document', text, crlf: false, literate: true, version: 1});
+  await post({type: 'document', text, crlf: false, kind: 'markdown', version: 1});
   const script = page.locator('#script');
   const row = () => script.evaluate((e: HTMLTextAreaElement) => e.value.slice(0, e.selectionStart).split('\n').length);
   const [back, forward] = [page.locator('#source-back'), page.locator('#source-forward')];
@@ -315,6 +315,36 @@ test('Source goes back and forward between jumps and inserts chunks in other lan
   await page.getByRole('menuitem', {name: 'Python'}).click();
   await expect(script).toHaveValue(/```\{python\}\n\n```/);
   await expect(script).toBeFocused();
+});
+
+test('Sweave and LaTeX show only the report tools they can use', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const script = page.locator('#script');
+  const text = '\\section{Æ}\n<<a>>=\nx <- 1\n@\n';
+  await post({type: 'document', text, crlf: false, kind: 'sweave', version: 1});
+  await expect(script).toHaveAttribute('aria-label', 'Report source');
+  for (const id of ['report-controls', 'chunk-more', 'report-view', 'execute'])
+    await expect(page.locator('#' + id)).toBeHidden();
+  await script.evaluate((e: HTMLTextAreaElement) => (e.focus(), e.setSelectionRange(0, 0)));
+  await page.locator('#insert-chunk').click();
+  await expect(script).toHaveValue('<<>>=\n\n@\n' + text);
+  await page.keyboard.type('y');
+  await expect(script).toHaveValue('<<>>=\ny\n@\n' + text);
+  await page.locator('#outline-toggle').click();
+  await page.locator('#outline').getByText('Æ').click();
+  await expect.poll(() => script.evaluate((e: HTMLTextAreaElement) => e.selectionStart)).toBe(10);
+});
+
+test('LaTeX has sections and no chunks', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  await post({type: 'document', text: '\\section{Æ}\n<<a>>=\n1\n@\n', crlf: false, kind: 'latex', version: 1});
+  await expect(page.locator('#outline-toggle')).toBeVisible();
+  await expect(page.locator('#section-next')).toBeVisible();
+  await page.locator('#script').press('Control+Shift+K');
+  await expect(page.locator('#state')).toContainText('not available yet');
+  await expect(page.locator('#viewer')).toBeHidden();
+  for (const id of ['insert-chunk', 'report-controls', 'execute']) await expect(page.locator('#' + id)).toBeHidden();
+  await expect(page.locator('#chunk-actions button')).toHaveCount(0);
 });
 
 test('Explorer shortcut preserves the output selection and Console draft', async ({page}) => {
@@ -1003,7 +1033,7 @@ test('A report has RStudio sections, chunk insertion and a run of the chunks abo
   const send = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
   const text =
     '---\ntitle: "Æ"\n---\n# En\n**fed** og *k*\n```{r}\na <- 1\n```\n```{r, eval=FALSE}\nno\n```\n## To\n```{r}\nb <- 2\n```\n```{r}\nc\n```\n';
-  await send({type: 'document', text, crlf: false, literate: true, version: 3});
+  await send({type: 'document', text, crlf: false, kind: 'markdown', version: 3});
   await expect(script).toHaveValue(text);
   // The colored text must cover the typed text exactly.
   expect(await page.locator('#paint').evaluate(p => p.textContent)).toBe(text);
@@ -1988,7 +2018,7 @@ test('Chunk results show under the chunk without changing the text or its undo h
     await post({type: 'state', phase: 'ready', session: 'fixture', label: 'R'});
     await expect(page.locator('#chunk-bands .running')).toHaveCount(0);
   };
-  await post({type: 'document', text, crlf: false, literate: true, version: 1});
+  await post({type: 'document', text, crlf: false, kind: 'markdown', version: 1});
   await expect(script).toHaveValue(text);
 
   // Every line arrives, in a box that scrolls.
@@ -2068,7 +2098,7 @@ test('Sections and chunks fold like RStudio and never lose text', async ({page})
     script.evaluate((e: HTMLTextAreaElement, at) => (e.focus(), e.setSelectionRange(at, at)), offset);
   const selection = () => script.evaluate((e: HTMLTextAreaElement) => [e.selectionStart, e.selectionEnd]);
   const numbers = async () => (await page.locator('#gutter').innerText()).split(/\s+/).filter(Boolean).join(' ');
-  await post({type: 'document', text, crlf: false, literate: true, version: 1});
+  await post({type: 'document', text, crlf: false, kind: 'markdown', version: 1});
   await expect(page.locator('#folds span')).toHaveCount(5);
 
   // The chunk leaves one line. The caret returns to it and nothing is typed or sent.
@@ -2193,7 +2223,7 @@ test('A folded report scrolls to both ends and results keep their place', async 
   const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
   const chunk = '```{r}\n' + 'x\n'.repeat(200) + '```\n\n';
   const text = '# A\n\n' + chunk + '# B\n\n```{r}\n2\n```\n' + 'Tekst\n'.repeat(80) + 'Slut';
-  await post({type: 'document', text, crlf: false, literate: true, version: 1});
+  await post({type: 'document', text, crlf: false, kind: 'markdown', version: 1});
   await post({type: 'chunkRun', id: 1, version: 1, start: text.indexOf('2\n')});
   await post({type: 'chunkResult', id: 1, output: 'to\n', plots: []});
   const script = page.locator('#script');
@@ -2264,7 +2294,7 @@ test('Chunk plots draw one at a time and wait for a busy R', async ({page}) => {
     );
   const request = () => page.evaluate(() => window.chunkPlot?.plot);
   const text = '```{r}\nplot(1)\n```\n\n```{r}\n2\n```\n';
-  await post({type: 'document', text, crlf: false, literate: true, version: 1});
+  await post({type: 'document', text, crlf: false, kind: 'markdown', version: 1});
   // Copilot or another view started this run.
   await post({type: 'chunkRun', id: 7, version: 1, start: text.indexOf('plot')});
   await post({type: 'chunkResult', id: 7, output: 'tekst\n', plots: ['p1', 'p2']});
@@ -2289,11 +2319,11 @@ test('Chunk plots draw one at a time and wait for a busy R', async ({page}) => {
   await post({type: 'chunkResult', id: 8, output: 'forkert\n', plots: []});
   await expect(page.locator('#chunk-outputs section:not([hidden])')).toHaveCount(1);
   // Results follow the report, not the order of the runs.
-  await post({type: 'document', text: 'Ny\n```{r}\n0\n```\n' + text, crlf: false, literate: true, version: 2});
+  await post({type: 'document', text: 'Ny\n```{r}\n0\n```\n' + text, crlf: false, kind: 'markdown', version: 2});
   await post({type: 'chunkRun', id: 10, version: 2, start: 10});
   await post({type: 'chunkResult', id: 10, output: 'øverst\n', plots: []});
   await expect(page.locator('.output-text')).toHaveText(['øverst', 'tekst']);
-  await post({type: 'document', text, crlf: false, literate: true, version: 1});
+  await post({type: 'document', text, crlf: false, kind: 'markdown', version: 1});
   await expect(page.locator('.output-text')).toHaveText(['tekst']);
   await post({type: 'chunkRun', id: 9, version: 1, start: text.indexOf('plot')});
   await expect(page.locator('.output-head [role=status]')).toHaveText('Running…');
@@ -2321,7 +2351,7 @@ test('Chunk plots draw one at a time and wait for a busy R', async ({page}) => {
 test('Chunk output keeps its place while plots arrive and R restarts', async ({page}) => {
   const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
   const text = '```{r}\nplot(1)\n```\n\n```{r}\n2\n```\n';
-  await post({type: 'document', text, crlf: false, literate: true, version: 1});
+  await post({type: 'document', text, crlf: false, kind: 'markdown', version: 1});
   const long = Array.from({length: 200}, (_, i) => `linje ${i} ${'æ'.repeat(200)}`).join('\n');
   await post({type: 'chunkRun', id: 7, version: 1, start: 7});
   await post({type: 'chunkResult', id: 7, output: long, error: 'fejl', plots: ['p1', 'p2']});

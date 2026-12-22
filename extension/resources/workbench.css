@@ -922,7 +922,7 @@ textarea {
 #outline .level-3 {
   padding-left: 26px;
 }
-#outline :is(.level-4, .level-5, .level-6) {
+#outline :is(.level-4, .level-5, .level-6, .level-7) {
   padding-left: 36px;
 }
 #outline p {

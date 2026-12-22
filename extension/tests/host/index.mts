@@ -167,7 +167,15 @@ export async function run() {
   chunks.panels.set(caret, reportDoc);
   chunks.selectSource(caret, wholeChunk);
   assert.equal(chunks.currentChunk(), undefined, 'only a report has chunks');
-  chunks.reports.set(caret, {});
+  // A view can claim a chunk in a file that has none. The host still refuses to run it.
+  chunks.panels.set(caret, {uri: vscode.Uri.file(path.join(fixture, 'a.tex')), version: 1});
+  chunks.selectSource(caret, {...wholeChunk, version: 1});
+  assert.equal(chunks.currentChunk(), undefined);
+  Object.defineProperty(chunks, 'sourceId', {value: 1, configurable: true});
+  assert.throws(() => chunks.sourceTarget(1, true), /inside a single R chunk/);
+  delete chunks.sourceId;
+  chunks.panels.set(caret, reportDoc);
+  chunks.chunked.add(caret);
   chunks.selectSource(caret, wholeChunk);
   const {id: chunkId, version: chunkVersion} = chunks.currentChunk();
   assert.equal(chunkVersion, reportDoc.version);

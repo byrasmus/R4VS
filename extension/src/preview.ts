@@ -27,6 +27,15 @@ export const isPreviewAction = (action: unknown): action is PreviewAction =>
 export const formatOf = (action: unknown): Format | undefined =>
   Object.hasOwn(formats, String(action)) ? (action as Format) : undefined;
 
+/** What the file name says about how the document is written. Rust holds the grammar of each kind. */
+export function documentKind(file: string) {
+  const extension = /\.(r|qmd|rmd|rnw|snw|tex)$/i.exec(file)?.[1]?.toLowerCase();
+  if (extension === 'r') return 'script';
+  if (extension === 'tex') return 'latex';
+  if (extension === 'rnw' || extension === 'snw') return 'sweave';
+  return extension && 'markdown';
+}
+
 export class DocumentPreview {
   private worker?: ChildProcessWithoutNullStreams;
   private running?: {id: number; version: number; data: boolean; format?: Format};

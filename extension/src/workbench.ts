@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import type {Reply} from './reply';
 import {EmbeddedTerminal} from './terminal';
 import {type Build, buildActions} from './build';
-import {DocumentPreview} from './preview';
+import {documentKind, DocumentPreview} from './preview';
 import {randomBytes} from 'node:crypto';
 import {execFile, spawn, type ChildProcess} from 'node:child_process';
 import * as path from 'node:path';
@@ -319,6 +319,8 @@ type Entry = Command | {type: 'output' | 'error'; text: string};
 
 export class Workbench implements vscode.CustomTextEditorProvider {
   private reports = new Map<vscode.WebviewPanel, DocumentPreview>();
+  // The views that edit a document with R chunks. The host decides it, never the view.
+  private chunked = new WeakSet<vscode.WebviewPanel>();
   get report() {
     const tab = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
     if (!(tab instanceof vscode.TabInputCustom) || tab.viewType !== 'r4vs.workbench') return;
@@ -437,8 +439,8 @@ export class Workbench implements vscode.CustomTextEditorProvider {
         version: range.version,
         start: range.start,
         end: range.end,
-        chunk: range.chunk === true,
-        whole: range.whole === true && range.chunk === true && this.reports.has(panel),
+        chunk: range.chunk === true && this.chunked.has(panel),
+        whole: range.whole === true && range.chunk === true && this.chunked.has(panel),
         output: Number.isSafeInteger(range.output) ? range.output : undefined,
         stale: range.stale === true
       };
@@ -509,7 +511,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   /** Tells every view of a report about a run of one of its chunks. */
   showChunk(doc: vscode.TextDocument, message: object, sender?: vscode.WebviewPanel) {
     for (const [panel, owner] of this.panels)
-      if (owner === doc && this.reports.has(panel))
+      if (owner === doc && this.chunked.has(panel))
         void panel.webview.postMessage(panel === sender ? {...message, submitted: true} : message);
   }
 
@@ -517,7 +519,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     const selected = this.selectedSource();
     if (!selected || id === undefined || id !== this.sourceId)
       throw new Error('Missing or changed Source selection. Select the code again and refresh status.');
-    if (/\.[qr]md$/i.test(selected.doc.uri.path) && !selected.range.chunk && execute)
+    if ((documentKind(selected.doc.uri.path) ?? 'script') !== 'script' && !selected.range.chunk && execute)
       throw new Error('Select code inside a single R chunk.');
     return {...this.sourceText(selected.doc, selected.range), whole: selected.range.whole};
   }
@@ -1456,10 +1458,10 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     const viewer = kind !== 'source';
     // The host assigns the identity. Never accept an owner supplied by the webview.
     const owner = ++this.nextOwner;
+    const name = viewer ? 'script' : (documentKind(doc.uri.path) ?? 'script');
+    if (name === 'markdown' || name === 'sweave') this.chunked.add(panel);
     const report =
-      !viewer && /\.[qr]md$/i.test(doc.uri.path)
-        ? new DocumentPreview(doc, this.root, panel, () => this.connected(panel, doc))
-        : undefined;
+      name === 'markdown' ? new DocumentPreview(doc, this.root, panel, () => this.connected(panel, doc)) : undefined;
     if (report) this.reports.set(panel, report);
     const releasePrompt = () => {
       if (this.active?.panel === panel) this.releaseCallback();
@@ -1503,7 +1505,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
         text: doc.getText(),
         version: doc.version,
         crlf: doc.eol === vscode.EndOfLine.CRLF,
-        literate: !!report
+        kind: name
       });
     const preferences = () => {
       const settings = vscode.workspace.getConfiguration('r4vs');
@@ -1682,7 +1684,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
           case 'chunkPlot': {
             const {id, plot} = message;
             try {
-              if (!report || typeof plot !== 'string') throw new Error('Invalid chunk plot.');
+              if (!this.chunked.has(panel) || typeof plot !== 'string') throw new Error('Invalid chunk plot.');
               const size = checkPlotSize(message);
               const {image, error} = await this.run({render: {plot, ...size, pane: false}}, doc, message.session);
               if (error || !image) throw new Error(error ?? 'R returned no plot image.');
@@ -1827,7 +1829,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
           case 'execute': {
             if (typeof message.code !== 'string' || typeof message.session !== 'string') return;
             if (
-              report &&
+              name !== 'script' &&
               message.version !== undefined &&
               (this.applying.has(panel) || message.version !== doc.version)
             )
@@ -1848,7 +1850,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
                 message.cancel
               )
                 throw new Error('Source changed. Review the selection and run it again.');
-              const chunk = report && Number.isSafeInteger(message.chunk) ? message.chunk : undefined;
+              const chunk = this.chunked.has(panel) && Number.isSafeInteger(message.chunk) ? message.chunk : undefined;
               await this.run(
                 {owner, console: code, sourceLine: message.sourceLine, chunk},
                 doc,

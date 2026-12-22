@@ -110,10 +110,99 @@ struct Line {
     restart: bool,
 }
 
+/// How a document is written. The host names it from the file.
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(
+    target_arch = "wasm32",
+    derive(serde::Deserialize),
+    serde(rename_all = "lowercase")
+)]
+pub enum Kind {
+    #[default]
+    Script,
+    Markdown,
+    Sweave,
+    Latex,
+}
+
+// LaTeX sections from the outermost, as levels 1 to 7.
+const SECTIONS: [&str; 7] = [
+    "part",
+    "chapter",
+    "section",
+    "subsection",
+    "subsubsection",
+    "paragraph",
+    "subparagraph",
+];
+
+impl Kind {
+    // The level and title of a line that starts a section.
+    fn heading(self, line: &str) -> Option<(usize, &str)> {
+        if self == Kind::Markdown {
+            let title = line.trim_start_matches('#');
+            let level = line.len() - title.len();
+            if !matches!(level, 1..=6) || !title.starts_with([' ', '\t']) {
+                return None;
+            }
+            let title = title.trim();
+            let title = match title.rfind('{') {
+                Some(i) if title.ends_with('}') => &title[..i],
+                _ => title,
+            };
+            return Some((level, title.trim_end_matches('#').trim()));
+        }
+        let rest = line.trim_start().strip_prefix('\\')?;
+        let name = rest.find(|c: char| !c.is_ascii_alphabetic())?;
+        let level = SECTIONS.iter().position(|s| *s == &rest[..name])? + 1;
+        let mut rest = rest[name..].trim_start_matches('*').trim_start();
+        // The short title for the table of contents.
+        if rest.starts_with('[') {
+            rest = rest[rest.find(']')? + 1..].trim_start();
+        }
+        let title = rest.strip_prefix('{')?;
+        let mut depth = 1;
+        let end = title.find(|c| {
+            depth += match c {
+                '{' => 1,
+                '}' => -1,
+                _ => 0,
+            };
+            depth == 0
+        });
+        Some((level, title[..end.unwrap_or(title.len())].trim()))
+    }
+
+    // The first line of a new chunk and the line that ends it.
+    fn fences(self, language: &str) -> Option<(String, &'static str)> {
+        match self {
+            Kind::Markdown => Some((format!("```{{{language}}}"), "```")),
+            Kind::Sweave => Some(("<<>>=".into(), "@")),
+            Kind::Script | Kind::Latex => None,
+        }
+    }
+}
+
+// The options of a Sweave chunk header, from knitr's pattern ^\s*<<(.*)>>=.*$.
+fn sweave_header(line: &str) -> Option<&str> {
+    let rest = line.trim_start().strip_prefix("<<")?;
+    Some(&rest[..rest.rfind(">>=")?])
+}
+
+// The end of a Sweave chunk: a line that starts with @, as R's Sweave reads it, or knitr's
+// pattern ^\s*@\s*(%+.*|)$. The earlier of the two ends it.
+fn sweave_end(line: &str) -> bool {
+    if line.starts_with('@') {
+        return true;
+    }
+    let rest = line.trim_start().strip_prefix('@').map(str::trim);
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('%'))
+}
+
 #[derive(Default)]
 pub struct Source {
     pub text: String,
-    pub literate: bool,
+    pub kind: Kind,
     chunks: Vec<Range<usize>>,
     // Whole chunks in every language, fences included.
     blocks: Vec<Range<usize>>,
@@ -199,7 +288,7 @@ impl Source {
         let mut uncertain = false;
         let mut calls = Vec::new();
         let mut replacement_target = false;
-        if self.literate {
+        if self.literate() {
             return Err("Find calls in an R script.");
         }
         if let Some(new) = replacement
@@ -301,7 +390,7 @@ impl Source {
         }
         // Most report edits only move the following chunks. Rescan when a
         // line break or a changed fence could alter the language boundary.
-        let prose = self.literate
+        let prose = self.literate()
             && !insert.contains('\n')
             && self.row(start) == self.row(stop)
             && self.code(start, start).is_none()
@@ -411,8 +500,12 @@ impl Source {
         })
     }
 
+    pub fn literate(&self) -> bool {
+        self.kind != Kind::Script
+    }
+
     pub fn code(&self, start: usize, end: usize) -> Option<Range<usize>> {
-        if !self.literate {
+        if !self.literate() {
             return Some(0..self.text.len());
         }
         self.chunks
@@ -422,7 +515,7 @@ impl Source {
     }
 
     pub fn current_chunk(&self, start: u32, end: u32) -> Option<Range<usize>> {
-        if !self.literate {
+        if !self.literate() {
             return None;
         }
         self.code(self.byte(start), self.byte(end))
@@ -466,8 +559,10 @@ impl Source {
     fn option(&self, body: &Range<usize>, name: &str, test: impl Fn(&str) -> bool) -> bool {
         let head = self.lines[self.row(body.start) - 1].byte;
         let head = self.text[head..body.start].trim();
-        let head = head.trim_start_matches(['`', '~', '{', ' ']);
-        let head = head[1.min(head.len())..].trim_end_matches('}');
+        let head = sweave_header(head).unwrap_or_else(|| {
+            let head = head.trim_start_matches(['`', '~', '{', ' ']);
+            head[1.min(head.len())..].trim_end_matches('}')
+        });
         let mut quote = None;
         let parts = head.split(|c| {
             match quote {
@@ -507,16 +602,20 @@ impl Source {
 
     // The row, level and title of each heading.
     pub fn outline(&self) -> impl Iterator<Item = (usize, usize, &str)> {
-        self.headings.iter().map(|at| {
-            let line = self.text[*at..].lines().next().unwrap_or_default();
-            let title = line.trim_start_matches('#');
-            let level = line.len() - title.len();
-            let title = title.trim();
-            let title = match title.rfind('{') {
-                Some(i) if title.ends_with('}') => &title[..i],
-                _ => title,
-            };
-            (self.row(*at), level, title.trim_end_matches('#').trim())
+        let heading = |at: usize| self.kind.heading(self.text[at..].lines().next()?);
+        // An article starts with \section, a book with \chapter. Neither leaves a gap above.
+        let top = match self.kind {
+            Kind::Markdown => 1,
+            _ => self
+                .headings
+                .iter()
+                .filter_map(|at| Some(heading(*at)?.0))
+                .min()
+                .unwrap_or(1),
+        };
+        self.headings.iter().filter_map(move |at| {
+            let (level, title) = heading(*at)?;
+            Some((self.row(*at), level + 1 - top, title))
         })
     }
 
@@ -529,6 +628,10 @@ impl Source {
             self.row(block.end - 1)
         } else {
             let i = self.headings.binary_search(&at).ok()?;
+            // RStudio folds only the chunks of a LaTeX document.
+            if self.kind != Kind::Markdown {
+                return None;
+            }
             let level = |at: usize| self.text[at..].bytes().take_while(|b| *b == b'#').count();
             let next = self.headings[i + 1..]
                 .iter()
@@ -597,15 +700,19 @@ impl Source {
 
     // What Insert Chunk types over a selection and where the caret lands in it.
     pub fn new_chunk(&self, from: usize, to: usize, language: &str) -> Option<(String, usize)> {
+        let (open, close) = self.kind.fences(language)?;
         let start = self.lines.get(self.row(from))?.byte;
         let before = if from == start { "" } else { "\n" };
         // Inside an R chunk it splits the chunk, like RStudio.
         if let Some(body) = self.chunks.iter().find(|r| r.start <= from && to <= r.end) {
-            let head = format!("{before}```\n\n```{{{language}}}\n");
+            let head = format!("{before}{close}\n\n{open}\n");
             let caret = head.len();
             let mut text = head + &self.text[from..to];
             // The rest of the chunk is still R.
-            if language != "r" && !self.text[to..body.end].trim().is_empty() {
+            if self.kind == Kind::Markdown
+                && language != "r"
+                && !self.text[to..body.end].trim().is_empty()
+            {
                 let line = if text.ends_with('\n') && from < to {
                     ""
                 } else {
@@ -629,11 +736,8 @@ impl Source {
             "\n"
         };
         let code = self.text[from..to].trim_end_matches('\n');
-        let caret = before.len() + 6 + language.len();
-        Some((
-            format!("{before}```{{{language}}}\n{code}\n```{after}"),
-            caret,
-        ))
+        let caret = before.len() + open.len() + 1;
+        Some((format!("{before}{open}\n{code}\n{close}{after}"), caret))
     }
 
     pub fn row_bytes(&self, rows: Range<usize>) -> Option<Range<usize>> {
@@ -662,9 +766,12 @@ impl Source {
     fn boundary(&self, at: usize) -> bool {
         let rest = &self.text[self.lines[self.row(at)].byte..];
         let line = rest.split('\n').next().unwrap_or_default().trim_start();
-        ["```", "~~~", "#", "---", "..."]
-            .iter()
-            .any(|mark| line.starts_with(mark))
+        let marks: &[&str] = match self.kind {
+            Kind::Markdown | Kind::Script => &["```", "~~~", "#", "---", "..."],
+            Kind::Sweave => &["<<", "@"],
+            Kind::Latex => &[],
+        };
+        marks.iter().any(|mark| line.starts_with(mark)) || self.kind.heading(line).is_some()
     }
 
     fn index_chunks(&mut self) {
@@ -672,6 +779,9 @@ impl Source {
         self.blocks.clear();
         self.headings.clear();
         self.front = 0;
+        if self.kind != Kind::Markdown {
+            return self.index_tex();
+        }
         if self.text.starts_with("---\n") {
             let mut end = 4;
             for line in self.text[4..].split_inclusive('\n') {
@@ -719,7 +829,7 @@ impl Source {
                     at + line.len(),
                     lang.is_some_and(|s| s.eq_ignore_ascii_case("r")),
                 ));
-            } else if heading(line) {
+            } else if self.kind.heading(line).is_some() {
                 self.headings.push(at);
             }
             at += line.len();
@@ -732,14 +842,44 @@ impl Source {
         }
     }
 
+    fn index_tex(&mut self) {
+        // The header of the open chunk and the start of its code.
+        let mut open: Option<(usize, usize)> = None;
+        let mut at = 0;
+        for line in self.text.split_inclusive('\n') {
+            let next = at + line.len();
+            let sweave = self.kind == Kind::Sweave;
+            let header = sweave && sweave_header(line).is_some();
+            if let Some((head, body)) = open {
+                // A new header also ends the chunk before it.
+                let end = sweave_end(line);
+                if end || header {
+                    self.chunks.push(body..at);
+                    self.blocks.push(head..if end { next } else { at });
+                    open = None;
+                }
+            } else if self.kind.heading(line).is_some() {
+                self.headings.push(at);
+            }
+            if header {
+                open = Some((at, next));
+            }
+            at = next;
+        }
+        if let Some((head, body)) = open {
+            self.chunks.push(body..at);
+            self.blocks.push(head..at);
+        }
+    }
+
     // Only resume at a newline outside all strings and delimiters. A quote edit
     // can change the meaning of every subsequent line, even with identical text.
     fn rescan(&mut self, old_len: usize, prefix: usize, suffix: usize) {
-        if self.literate {
+        if self.literate() {
             self.index_chunks();
         }
         let text = &self.text;
-        let start = if self.literate {
+        let start = if self.literate() {
             0
         } else {
             self.restart(self.row(prefix))
@@ -768,11 +908,11 @@ impl Source {
                     .map(move |(r, k)| (r.start + chunk.start..r.end + chunk.start, k)),
             )
         });
-        let tokens = (!self.literate)
+        let tokens = (!self.literate())
             .then(|| lex(&text[start..]))
             .into_iter()
             .flatten()
-            .chain(self.literate.then_some(report).into_iter().flatten());
+            .chain(self.literate().then_some(report).into_iter().flatten());
         for (r, kind) in tokens {
             let at = start + r.start;
             let token = &text[at..start + r.end];
@@ -825,7 +965,7 @@ impl Source {
                         });
                     }
                 }
-                if !self.literate && restart && line_start >= text.len() - suffix {
+                if !self.literate() && restart && line_start >= text.len() - suffix {
                     let before = old_len - (text.len() - line_start);
                     if let Ok(index) = self.lines.binary_search_by_key(&before, |l| l.byte)
                         && self.lines[index].restart
@@ -876,7 +1016,7 @@ impl Source {
         }
         let start = self.restart(rows.start);
         let end = self.lines.get(rows.end).map_or(self.text.len(), |l| l.byte);
-        let html = if self.literate {
+        let html = if self.literate() {
             let mut cursor = self.lines[rows.start].byte;
             let mut html = String::new();
             for chunk in &self.chunks {
@@ -920,7 +1060,13 @@ impl Source {
         for line in self.text[range].split_inclusive('\n') {
             let start = line.trim_start();
             let block = self.blocks.partition_point(|r| r.end <= at);
-            if ["```", "~~~", ":::"]
+            if self.kind != Kind::Markdown {
+                if self.blocks.get(block).is_some_and(|r| r.start <= at) {
+                    span("fence", line, html);
+                } else {
+                    paint_tex(line, html);
+                }
+            } else if ["```", "~~~", ":::"]
                 .iter()
                 .any(|mark| start.starts_with(mark))
             {
@@ -941,11 +1087,6 @@ impl Source {
             at += line.len();
         }
     }
-}
-
-fn heading(line: &str) -> bool {
-    let title = line.trim_start_matches('#');
-    matches!(line.len() - title.len(), 1..=6) && title.starts_with([' ', '\t'])
 }
 
 fn span(style: &str, text: &str, html: &mut String) {
@@ -977,6 +1118,32 @@ fn paint_yaml(line: &str, html: &mut String) {
     } else {
         html.push_str(&super::escape(value));
     }
+}
+
+// Commands, braces and comments, as RStudio colors LaTeX.
+fn paint_tex(line: &str, html: &mut String) {
+    let mut plain = 0;
+    let mut at = if line.len() > 8192 { line.len() } else { 0 };
+    while let Some(i) = line[at..].find(['\\', '{', '}', '%']) {
+        let start = at + i;
+        let (style, end) = match line.as_bytes()[start] {
+            b'%' => ("c", line.len()),
+            b'\\' => {
+                let rest = &line[start + 1..];
+                let name = rest
+                    .find(|c: char| !c.is_ascii_alphabetic())
+                    .unwrap_or(rest.len());
+                // An escaped sign such as \% is one character.
+                let sign = rest.chars().next().map_or(0, char::len_utf8);
+                ("mark", start + 1 + name.max(sign))
+            }
+            _ => ("fence", start + 1),
+        };
+        html.push_str(&super::escape(&line[plain..start]));
+        span(style, &line[start..end], html);
+        (plain, at) = (end, end);
+    }
+    html.push_str(&super::escape(&line[plain..]));
 }
 
 // Colors only. The text must keep the width of the textarea above it.
@@ -1810,7 +1977,7 @@ mod tests {
     #[test]
     fn report_prose_and_other_languages_stay_out_of_r() {
         let mut s = Source {
-            literate: true,
+            kind: Kind::Markdown,
             ..Default::default()
         };
         s.update("Dansk ø )\n```{r test}\nx <- 2)\n```\n```{python}\nwrong(]\n```".into());
@@ -1834,7 +2001,7 @@ mod tests {
     #[test]
     fn only_a_closed_nonempty_r_body_is_an_implicit_chunk_target() {
         let mut s = Source {
-            literate: true,
+            kind: Kind::Markdown,
             ..Default::default()
         };
         for (fence, close, valid) in [
@@ -1867,7 +2034,7 @@ mod tests {
         }
         // Every language is a chunk to look at. A plain fence is not, an open one is.
         let mut s = Source {
-            literate: true,
+            kind: Kind::Markdown,
             ..Source::default()
         };
         s.update("a\n```{python}\n1\n```\n```\nplain\n```\n```{r}\n2\n".into());
@@ -1885,9 +2052,96 @@ mod tests {
     }
 
     #[test]
+    fn sweave_has_the_same_chunks_as_knitr() {
+        let source = |kind, text: &str| {
+            let mut s = Source {
+                kind,
+                ..Source::default()
+            };
+            s.update(text.into());
+            s
+        };
+        let text = "\\section[Kort]{Æ {\\bf b}}\n% \\section{no}\nTal \\Sexpr{6*7}\n  <<setup, echo=FALSE>>= x\nx <- 1\n@ % slut\n\
+            <<label=b, eval=FALSE>>=\n2)\n<<>>=\n @foo\n<<b>>\n@ prose\n\\subsection*{To}\n<<c>>=\n4\n";
+        let mut s = source(Kind::Sweave, text);
+        let codes = |s: &Source| -> Vec<_> {
+            s.chunks
+                .iter()
+                .map(|r| s.text[r.clone()].to_owned())
+                .collect()
+        };
+        assert_eq!(codes(&s), ["x <- 1\n", "2)\n", " @foo\n<<b>>\n", "4\n"]);
+        assert_eq!(
+            s.outline().collect::<Vec<_>>(),
+            [(0, 1, "Æ {\\bf b}"), (12, 2, "To")]
+        );
+        let heads: Vec<_> = s
+            .chunk_heads(0..99)
+            .map(|(row, _, above)| (row, above))
+            .collect();
+        assert_eq!(heads, [(3, false), (6, true), (8, true)]);
+        assert_eq!(s.evaluated(0..s.text.len()).count(), 2);
+        // Rows RStudio folds: chunks, not sections.
+        assert_eq!(
+            s.folds(0..99)
+                .map(|row| (row, s.fold(row).unwrap()))
+                .collect::<Vec<_>>(),
+            [(3, 5), (6, 7), (8, 11), (13, 14)]
+        );
+        let html = s.paint(0..99).0;
+        for part in [
+            "<span class=mark>\\section</span>[Kort]",
+            "<span class=c>% \\section{no}\n</span>",
+            "<span class=fence>@ % slut\n</span>",
+        ] {
+            assert!(html.contains(part), "{part} in {html}");
+        }
+        // Every kind of edit leaves the same limits as a fresh scan.
+        for (find, delete, insert) in [
+            ("Tal", 0, "Flere "),
+            ("@ % slut", 1, ""),
+            (" % slut", 0, "@"),
+            ("<<>>=", 1, ""),
+            ("<>>=", 0, "<"),
+            ("subsection*", 3, ""),
+            ("\\section*{To", 1, ""),
+        ] {
+            let byte = s.text.find(find).unwrap();
+            let (from, total) = (s.offset(byte), s.text.encode_utf16().count());
+            let after = total + insert.len() - delete;
+            s.input((from + insert.len()) as u32, after as u32, insert)
+                .unwrap();
+            let fresh = source(Kind::Sweave, &s.text);
+            assert_eq!(
+                (&s.chunks, &s.blocks, &s.headings, &s.lines),
+                (&fresh.chunks, &fresh.blocks, &fresh.headings, &fresh.lines),
+                "{find}"
+            );
+        }
+        // Insert Chunk in text and inside a chunk.
+        let s = source(Kind::Sweave, "a\n<<>>=\n1\n2\n@\n");
+        assert_eq!(s.new_chunk(0, 0, "r"), Some(("<<>>=\n\n@\n".into(), 6)));
+        let two = s.text.find('2').unwrap();
+        assert_eq!(s.new_chunk(two, two, "r"), Some(("@\n\n<<>>=\n".into(), 9)));
+        // LaTeX has sections and nothing to run.
+        let s = source(Kind::Latex, "\\section{Æ}\n<<a>>=\n1\n@\n10\\% {x} % <<\n");
+        assert_eq!(
+            (s.chunks.len(), s.outline().count(), s.folds(0..9).count()),
+            (0, 1, 0)
+        );
+        assert_eq!(s.issues.len(), 0);
+        assert_eq!(s.new_chunk(0, 0, "r"), None);
+        assert!(
+            s.paint(4..5)
+                .0
+                .starts_with("10<span class=mark>\\%</span> <span class=fence>{")
+        );
+    }
+
+    #[test]
     fn a_report_exposes_its_sections_chunks_and_colors() {
         let mut s = Source {
-            literate: true,
+            kind: Kind::Markdown,
             ..Source::default()
         };
         let text = "---\ntitle: \"Æ\"\n# no\n---\n# En {#a}\nTekst\n```{r setup}\nx <- 1\n```\n\
@@ -1915,7 +2169,7 @@ mod tests {
         assert_eq!((s.section(0, false), s.section(20, true)), (None, None));
         // A quoted comma is text, and the label may follow a comma.
         let mut quoted = Source {
-            literate: true,
+            kind: Kind::Markdown,
             ..Source::default()
         };
         quoted.update(
@@ -1934,7 +2188,7 @@ mod tests {
             s.input((from + length) as u32, total as u32, insert)
                 .unwrap();
             let mut fresh = Source {
-                literate: true,
+                kind: Kind::Markdown,
                 ..Source::default()
             };
             fresh.update(s.text.clone());
@@ -1970,7 +2224,7 @@ mod tests {
     #[test]
     fn insert_chunk_wraps_splits_and_refuses_other_languages() {
         let mut s = Source {
-            literate: true,
+            kind: Kind::Markdown,
             ..Source::default()
         };
         s.update("ab\n\n```{r}\n1\n2\n```\n```{python}\n3\n```\n".into());
@@ -2129,7 +2383,7 @@ mod tests {
     #[test]
     fn results_bind_to_the_whole_chunk_and_its_rows() {
         let mut s = Source {
-            literate: true,
+            kind: Kind::Markdown,
             ..Source::default()
         };
         s.update("æ\n```{r}\nx\n```\nslut\n```{r}\ny".into());
@@ -2156,7 +2410,7 @@ mod tests {
     #[test]
     fn folds_cover_the_rows_rstudio_hides() {
         let mut s = Source {
-            literate: true,
+            kind: Kind::Markdown,
             ..Source::default()
         };
         s.update(
@@ -2185,7 +2439,7 @@ mod tests {
     #[test]
     fn a_cut_or_pasted_chunk_is_one_change_at_its_fence() {
         let mut s = Source {
-            literate: true,
+            kind: Kind::Markdown,
             ..Source::default()
         };
         let (a, b) = ("```{r}\næ(1)\n```\n\n", "```{r}\n2\n```\n");

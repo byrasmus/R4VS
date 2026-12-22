@@ -530,7 +530,7 @@ enum Message {
         version: u32,
         crlf: bool,
         #[serde(default)]
-        literate: bool,
+        kind: crate::source::Kind,
     },
     Preview(report::Preview),
     Ack {
@@ -983,7 +983,7 @@ impl Ui {
                 whole: whole.as_ref().map(|_| true),
                 output: output.map(|(command, _)| command),
                 stale: output.map(|(_, stale)| stale),
-                chunk: (selected && self.source.literate).then(|| {
+                chunk: (selected && self.source.literate()).then(|| {
                     self.source
                         .code(self.source.byte(start), self.source.byte(end))
                         .is_some()
@@ -1016,7 +1016,7 @@ impl Ui {
                 text: self.source.inserted(edit),
             });
             self.pending = true;
-            if self.source.literate {
+            if self.source.literate() {
                 disabled("preview-data", true);
                 disabled("preview-draft", true);
                 disabled("preview-reuse", true);
@@ -1162,7 +1162,7 @@ impl Ui {
             Submission::Cancel => ("", None),
         };
         let chunk = match &submission {
-            Submission::Source(range) if self.source.literate => Some(range.start),
+            Submission::Source(range) if self.source.literate() => Some(range.start),
             _ => None,
         };
         el("state").set_inner_text("Waiting for R…");
@@ -2524,11 +2524,11 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             text,
             version,
             crlf,
-            literate,
+            kind,
         } => {
-            if literate && !ui.source.literate {
-                ui.source.literate = true;
-                report::open();
+            if kind != ui.source.kind {
+                ui.source.kind = kind;
+                report::open(kind);
             }
             let text = if crlf || text.contains('\r') {
                 text.replace("\r\n", "\n").replace('\r', "\n")
@@ -3016,7 +3016,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             ..
         } => {
             ui.plot(id, png, page, total, shared);
-            if !ui.source.literate || el("viewer").hidden() {
+            if el("report-view").hidden() || el("viewer").hidden() {
                 show("plots");
             }
         }
@@ -3179,7 +3179,7 @@ fn insert_operator(id: &str, pipe: bool) {
             byte(end)
         };
         let operator = if pipe {
-            let prefix = if console.is_none() && !ui.source.literate {
+            let prefix = if console.is_none() && !ui.source.literate() {
                 ui.source.pipe_prefix(from)
             } else {
                 &text[..from]
@@ -3303,7 +3303,7 @@ fn keyboard(event: KeyboardEvent) {
     if let Some(command) = command {
         if command.report() {
             let moves = matches!(command, Operation::Section { .. });
-            if (event.repeat() && !moves) || !UI.with_borrow(|ui| ui.source.literate) {
+            if (event.repeat() && !moves) || !UI.with_borrow(|ui| ui.source.literate()) {
                 return;
             }
         }
@@ -3366,7 +3366,7 @@ fn keyboard(event: KeyboardEvent) {
         ("script", "K" | "k")
             if profile
                 && modifiers == (SHIFT | if mac_client() { META } else { CTRL })
-                && UI.with_borrow(|ui| ui.source.literate) =>
+                && UI.with_borrow(|ui| ui.source.literate()) =>
         {
             report::refresh()
         }

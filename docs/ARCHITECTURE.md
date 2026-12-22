@@ -63,6 +63,23 @@ The Render menu writes HTML, PDF or Word beside the document and opens it, like 
 
 Copilot: “knit min rapport til Word” resolves through `preview.id` and `previewAction: word`, the same `act`. The epoch rejects a changed report while approval waits. Fresh status carries `format` while running and `file` with name, format and version afterwards, which is what Copilot checks instead of a return code. Viewer shows the same file to the user.
 
+## Document kinds in the report editor
+
+The owner asked on 2026-12-22 for Sweave and LaTeX beside Quarto and R Markdown. Neither is in PRODUCT_SPEC. RStudio Desktop 2026.11.0 with the same `.Rnw` and `.tex` is the reference.
+
+| | `markdown` (.qmd, .Rmd) | `sweave` (.Rnw, .Snw) | `latex` (.tex) |
+| --- | --- | --- | --- |
+| Chunk | fence with `{r}` | `<<options>>=` to `@` | none |
+| Section | `#` to `######` | `\part` to `\subparagraph` | as Sweave |
+| Folds | front matter, chunks, sections | chunks | nothing |
+| Tools | all | Chunk in R, arrows, Outline | arrows, Outline |
+
+- **Owner.** The host names the kind from the file name, once, in `documentKind`. Rust holds it as `Kind` and reads chunks, sections, options, colours and Insert Chunk from it. Running, results, folding, Outline and approvals use the same code for every kind. Adding a kind means adding its grammar there.
+- **Safety.** A line that can open or close a chunk or a section always triggers a new scan, so a run or an approval never uses old chunk limits. A new header ends the chunk before it, as in knitr. A line that starts with `@` ends it too, as in R's Sweave, even where knitr would go on. The host decides which files have chunks and refuses a claim from the view.
+- **LaTeX files.** `.tex` opens in R4VS like the other kinds. Clean, unpinned text tabs move there at startup, and the first workbench starts R as always. A user with a LaTeX extension can choose it with VS Code's `workbench.editorAssociations`.
+
+Copilot: “kør denne chunk” in a `.Rnw` resolves through the same `chunk.id`, approval and stale checks as in R Markdown. A `.tex` has no chunk and refuses execution. Selected text is shared as `source`. The preview actions are absent from status until these kinds can be compiled.
+
 ## Folding in the report editor
 
 RStudio folds the front matter, chunks and sections. Its own fold ranges for a test report, read from RStudio Desktop on 2026-12-22, are the expected values in the Rust test.

@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import {Shiny} from './shiny';
 import {Build, buildActions} from './build';
-import {formatOf, isPreviewAction} from './preview';
+import {documentKind, formatOf, isPreviewAction} from './preview';
 import {readReplies, protocolVersion, Reply} from './reply';
 import {spawn} from 'node:child_process';
 import {existsSync, realpathSync} from 'node:fs';
@@ -37,10 +37,10 @@ function activeFile() {
 
 async function setupLayout() {
   let uri = activeFile();
-  if (!uri || !/\.(r|[qr]md)$/i.test(uri.path)) {
+  if (!uri || !documentKind(uri.path)) {
     const files = await vscode.window.showOpenDialog({
       canSelectMany: false,
-      filters: {'R script or report': ['r', 'R', 'qmd', 'Rmd', 'rmd']}
+      filters: {'R script or report': ['r', 'R', 'qmd', 'Rmd', 'rmd', 'Rnw', 'rnw', 'Snw', 'snw', 'tex']}
     });
     uri = files?.[0];
   }
@@ -83,7 +83,7 @@ export async function reopenStartupFiles() {
   for (const tab of tabs) {
     if (!(tab.input instanceof vscode.TabInputText) || tab.isDirty || tab.isPinned) continue;
     const uri = tab.input.uri;
-    if (!/\.(r|[qr]md)$/i.test(uri.path) || uri.scheme !== 'file') continue;
+    if (!documentKind(uri.path) || uri.scheme !== 'file') continue;
     if (vscode.workspace.workspaceFolders && !vscode.workspace.getWorkspaceFolder(uri)) continue;
     // VS Code loads only the visible tab of each group. Load the others too, so every file given at
     // startup moves. Match associations the way VS Code does: a pattern without a slash applies to

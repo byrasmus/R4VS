@@ -78,11 +78,12 @@ const SPACE: &str = "<i class='space'></i>";
 
 // The end of the selection that the keyboard moves.
 pub(super) fn head() -> u32 {
-    let (start, end) = selection();
-    match area("script").selection_direction() {
-        Ok(Some(direction)) if direction == "backward" => start,
-        _ => end,
-    }
+    let script = area("script");
+    let offset = match script.selection_direction() {
+        Ok(Some(direction)) if direction == "backward" => script.selection_start(),
+        _ => script.selection_end(),
+    };
+    offset.ok().flatten().unwrap_or_default()
 }
 
 pub(super) fn line_height() -> i32 {
@@ -563,7 +564,7 @@ impl Ui {
             // The end of a shorter line can lie left of what is shown.
             sheet.set_scroll_left(0);
         }
-        self.follow_caret();
+        self.follow_caret(next);
     }
 
     /// Scrolls just enough to show from a row down to a height, the row first.
@@ -578,8 +579,8 @@ impl Ui {
     }
 
     // The browser scrolls to the native caret, which moves when it passes results.
-    fn follow_caret(&mut self) {
-        let row = self.source.row(self.source.byte(head()));
+    fn follow_caret(&mut self, caret: u32) {
+        let row = self.source.row(self.source.byte(caret));
         self.align(row);
         let line = line_height();
         let bottom = self.hints.gaps.top(row, line) + line;
@@ -1062,13 +1063,14 @@ pub(super) fn mount() {
         let _ = UI.try_with(|ui| {
             if let Ok(mut ui) = ui.try_borrow_mut() {
                 ui.hints.keyed = true;
+                let caret = head();
                 if !ui.hints.gaps.is_empty() {
-                    let row = ui.source.row(ui.source.byte(head()));
+                    let row = ui.source.row(ui.source.byte(caret));
                     ui.align(row);
                 }
                 let key = event.key();
                 // Selection events can arrive together, so the key press tells where it began.
-                ui.hints.head = Some(head());
+                ui.hints.head = Some(caret);
                 ui.hints.along = matches!(key.as_str(), "ArrowLeft" | "ArrowRight");
                 let page = matches!(key.as_str(), "PageUp" | "PageDown");
                 if !page && key != "Shift" {
@@ -1086,11 +1088,16 @@ pub(super) fn mount() {
     });
     listen(&script, "selectionchange", |_: web_sys::Event| {
         UI.with_borrow_mut(|ui| {
-            let from = ui.hints.head.replace(head());
-            ui.leave_fold(Some(from.unwrap_or_default()));
+            // Each native offset read can scan the textarea. A fold can move the selection.
+            let mut caret = head();
+            let from = ui.hints.head.replace(caret);
+            if !ui.hints.gaps.hidden.is_empty() {
+                ui.leave_fold(Some(from.unwrap_or_default()));
+                caret = head();
+            }
             let (start, end) = selection();
             if ui.hints.keyed {
-                ui.follow_caret();
+                ui.follow_caret(caret);
             }
             ui.draw_selection();
             ui.publish_selection((start, end));
@@ -1146,7 +1153,7 @@ pub(super) fn mount() {
                 // The sheet grows with the lines, after the browser tried to reach the caret.
                 if !ui.hints.gaps.is_empty() || ui.source.rows() != rows {
                     ui.fit();
-                    ui.follow_caret();
+                    ui.follow_caret(head());
                 }
             }
             ui.draw_source();

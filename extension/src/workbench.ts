@@ -950,14 +950,18 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             if (shown?.plot === plot && sameSize(shown.size, size)) continue;
             const attempt = JSON.stringify([plot.id, view, size]);
             if (attempt === this.failedRender) continue;
-            const {image, render, error} = await this.run(
+            const current = () => plot === this.plots[this.plotIndex] && sameSize(this.plotSizes.get(view), size);
+            const reply = await this.run(
               {render: {plot: plot.id, ...size, pane: view === 'pane'}},
               doc,
               this.state.session
             ).catch(error => {
+              if (!current()) return;
               if (!/busy/i.test(String(error))) this.failedRender = attempt;
               throw error;
             });
+            if (!reply || !current()) continue;
+            const {image, render, error} = reply;
             if (error || !image || render?.width !== size.width || render.height !== size.height) {
               this.failedRender = attempt;
               throw new Error(error ?? 'R returned no plot image.');
@@ -966,8 +970,8 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             if (view === 'pane') {
               plot.png = image;
               plot.size = size;
-              if (plot === this.plots[this.plotIndex]) this.broadcast(this.plotMessage());
-            } else if (this.plotSizes.has(view)) {
+              this.broadcast(this.plotMessage());
+            } else {
               this.plotViews.set(view, {plot, png: image, size});
               this.showViews();
             }
@@ -1253,6 +1257,9 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     if (action === 'zoom') return this.openZoom();
     if (action === 'clear') {
       this.plots.splice(this.plotIndex, 1);
+      for (const [view, shown] of this.plotViews) {
+        if (shown.plot === current) this.plotViews.delete(view);
+      }
       this.selectPlot(this.plotIndex);
       // Free the recording. A failure leaves only memory behind.
       void this.run({forget: {plot: current.id}}, doc, this.state.session).catch(() => undefined);
@@ -2222,6 +2229,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     this.plots = [];
     this.plotIndex = -1;
     this.plotViews.clear();
+    this.failedRender = '';
     this.broadcast(this.plotMessage());
     this.showViews();
     if (keep === 'restart') this.log({type: 'output', text: 'Restarting R session…'});

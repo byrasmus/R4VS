@@ -666,6 +666,7 @@ export async function run() {
       () => true,
       undefined,
       (command: Json) => {
+        if (command.forget) return Promise.resolve({count: 0});
         renders.push(command.render);
         return draw.promise;
       }
@@ -722,6 +723,39 @@ export async function run() {
       const themed = await pages.inspectPlot(undefined, false, allowed);
       assert.match(JSON.parse(themed.content[0].value).note, /editor theme.*Saved files keep the plot's colours/);
       assert.equal(JSON.parse(drawn.content[0].value).note, undefined);
+      // Remove while Zoom redraws. Neither its cached PNG nor the late reply may return.
+      const size = {width: 7, height: 5, scale: 1};
+      draw = Promise.withResolvers<Json>();
+      pages.resizePlot('zoom', size);
+      draw.resolve({image: Buffer.from('cached'), render: size});
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(pages.viewMessage('zoom').png.toString(), 'cached');
+      draw = Promise.withResolvers<Json>();
+      pages.resizePlot('zoom', {...size, width: 8});
+      const late = draw;
+      draw = Promise.withResolvers<Json>();
+      const removal = {action: 'clear', id: pages.plotMessage().id};
+      await pages.plotAction(removal, pages.panels.get(pagePanel));
+      assert.equal(pages.viewMessage('zoom').png, undefined);
+      late.resolve({image: Buffer.from('removed'), render: {...size, width: 8}});
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(pages.viewMessage('zoom').png, undefined);
+      assert.deepEqual(renders.at(-1), {plot: 'p7', ...size, width: 8, pane: false});
+      draw.resolve({image: Buffer.from('replacement'), render: {...size, width: 8}});
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(pages.viewMessage('zoom').png.toString(), 'replacement');
+      // An obsolete error must not strand the next render.
+      draw = Promise.withResolvers<Json>();
+      pages.resizePlot('zoom', size);
+      const obsolete = draw;
+      draw = Promise.withResolvers<Json>();
+      pages.resizePlot('zoom', {...size, colors});
+      obsolete.reject(new Error('Previous theme failed'));
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(renders.at(-1), {plot: 'p7', ...size, colors, pane: false});
+      draw.resolve({image: Buffer.from('new theme'), render: size});
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(pages.viewMessage('zoom').png.toString(), 'new theme');
     } finally {
       pagePanel.dispose();
       // Status requires the workbench. VS Code may have shown an edited draft in front of it.

@@ -2383,6 +2383,186 @@ test('Sections and chunks fold like RStudio and never lose text', async ({page})
   await expect(page.locator('#folds code')).toHaveCount(0);
 });
 
+test('Long lines wrap where the field breaks them and every layer follows', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const [script, sheet] = [page.locator('#script'), page.locator('#source-sheet')];
+  const settings = {
+    type: 'typography',
+    lineHeight: 0,
+    letterSpacing: 0,
+    tabSize: 4,
+    lineNumbers: 'on',
+    wordWrap: 'on',
+    wordWrapColumn: 40,
+    cursorStyle: 'line',
+    cursorBlinking: 'blink',
+    cursorWidth: 0,
+    terminal: {}
+  };
+  const words = (name: string, n: number) => Array.from({length: n}, (_, i) => name + i).join(' ');
+  const text = [
+    '# En',
+    words('ærø', 60),
+    'kort',
+    '\t' + words('🌊漢字', 30) + ' ' + 'x'.repeat(200) + ' slut',
+    '```{r}',
+    'x <- c(' + words('1, ', 60) + ')',
+    '```',
+    '## To',
+    words('sidste', 40),
+    'ende'
+  ].join('\n');
+  const at = (part: string) => text.indexOf(part);
+  const selection = () => script.evaluate((e: HTMLTextAreaElement) => [e.selectionStart, e.selectionEnd]);
+  // The middle of a painted character.
+  const place = (part: string) =>
+    page.locator('#paint').evaluate((e, part) => {
+      let all = '';
+      const nodes: [Text, number][] = [];
+      const walk = document.createTreeWalker(e, NodeFilter.SHOW_TEXT);
+      while (walk.nextNode()) {
+        nodes.push([walk.currentNode as Text, all.length]);
+        all += (walk.currentNode as Text).data;
+      }
+      const i = all.indexOf(part);
+      if (i < 0) throw new Error(part + ' is not painted');
+      const [node, start] = nodes.findLast(([, start]) => start <= i)!;
+      const range = document.createRange();
+      range.setStart(node, i - start);
+      range.setEnd(node, i - start + 1);
+      const box = range.getBoundingClientRect();
+      return [box.left + 1, (box.top + box.bottom) / 2] as const;
+    }, part);
+  const clicks = async (...parts: string[]) => {
+    for (const part of parts) {
+      await page.mouse.click(...(await place(part)));
+      await expect.poll(selection, part).toEqual([at(part), at(part)]);
+    }
+  };
+  // Each number stands beside the first line of its row.
+  const beside = async (number: string, part: string) => {
+    const lines = (await page.locator('#gutter').evaluate(e => (e as HTMLElement).textContent!)).split('\n');
+    const box = (await page.locator('#gutter').boundingBox())!;
+    const line = await script.evaluate(e => parseFloat(getComputedStyle(e).lineHeight));
+    const y = box.y + 6 + (lines.indexOf(number) + 0.5) * line;
+    expect(Math.abs(y - (await place(part))[1])).toBeLessThan(4);
+  };
+  await page.setViewportSize({width: 1024, height: 1400});
+  await post({type: 'document', text, crlf: false, kind: 'markdown', version: 1});
+  await post(settings);
+  await expect(page.locator('#editor')).toHaveClass(/wrapped/);
+  await expect(page.locator('#paint')).toContainText('ende');
+  await expect.poll(async () => (await place('kort'))[1] - (await place('ærø0'))[1]).toBeGreaterThan(30);
+  await clicks('ærø59', 'kort', '漢字29', 'slut', '1, 59', 'sidste39', 'ende');
+  await beside('3', 'kort');
+  await beside('10', 'ende');
+  expect(await sheet.evaluate(e => e.scrollWidth - e.clientWidth)).toBe(0);
+  // The gear and the band belong to a chunk with a wrapped line.
+  const band = (await page.locator('#chunk-bands div').boundingBox())!;
+  expect(band.height).toBeGreaterThan(4 * 19);
+
+  // With a fold the layers draw the caret. It must not change where a line breaks.
+  await page.getByRole('button', {name: 'Collapse line 5'}).click();
+  await clicks('ærø59', '漢字29', 'slut', 'sidste39', 'ende');
+  await expect(page.locator('#selection .caret')).toHaveCount(1);
+  const caret = page.locator('#selection .caret');
+  const [x, y] = await place('ende');
+  await expect.poll(() => caret.evaluate((e, x) => Math.abs(e.getBoundingClientRect().x - x), x)).toBeLessThan(4);
+  const drawn = await caret.evaluate(e => e.getBoundingClientRect().toJSON());
+  expect([drawn.top < y, drawn.bottom > y]).toEqual([true, true]);
+  await page.getByRole('button', {name: 'Expand line 5'}).click();
+
+  // Typing makes a line wrap, undo takes the row back.
+  const kort = (await place('sidste0'))[1];
+  await script.evaluate((e: HTMLTextAreaElement, n) => (e.focus(), e.setSelectionRange(n, n)), at('kort') + 4);
+  await page.keyboard.insertText(' ' + words('ny', 40));
+  await expect.poll(async () => (await place('sidste0'))[1]).toBeGreaterThan(kort + 19);
+  await beside('4', '🌊漢字0');
+  await page.keyboard.press('Control+z');
+  await expect.poll(async () => (await place('sidste0'))[1]).toBe(kort);
+
+  // The caret keys follow the visible lines and the view follows the caret in a tall row.
+  await page.setViewportSize({width: 700, height: 420});
+  await script.evaluate((e: HTMLTextAreaElement) => (e.focus(), e.setSelectionRange(0, 0)));
+  for (const key of ['PageDown', 'PageDown', 'PageDown', 'PageDown', 'PageDown', 'PageDown', 'PageDown', 'PageDown']) {
+    const before = (await selection())[0]!;
+    await page.keyboard.press(key);
+    if (before < at('ende')) await expect.poll(async () => (await selection())[0]).toBeGreaterThan(before);
+  }
+  await expect.poll(async () => (await selection())[0]).toBeGreaterThanOrEqual(at('ende'));
+  await clicks('ende', 'sidste39');
+
+  await post({...settings, wordWrap: 'bounded', wordWrapColumn: 20, lineNumbers: 'relative'});
+  await page.setViewportSize({width: 1024, height: 1400});
+  await expect(async () => {
+    await sheet.evaluate(e => (e.scrollTop = 0));
+    expect((await place('ærø59'))[1] - (await place('ærø0'))[1]).toBeGreaterThan(15 * 19);
+  }).toPass();
+  await clicks('ærø59', 'kort');
+  // Letters taller than a tight line still tell which line the caret is on.
+  await page.setViewportSize({width: 1024, height: 420});
+  await post({...settings, lineHeight: 15});
+  await script.evaluate((e: HTMLTextAreaElement, n) => (e.focus(), e.setSelectionRange(n, n)), at('slut'));
+  await page.keyboard.press('ArrowRight');
+  await expect(async () => {
+    const box = (await sheet.boundingBox())!;
+    const y = (await place('lut'))[1];
+    expect([y - 7 >= box.y, y + 7 <= box.y + box.height]).toEqual([true, true]);
+  }).toPass();
+  // A fixed column can be wider than the pane, which then scrolls sideways.
+  await post({...settings, wordWrap: 'wordWrapColumn', wordWrapColumn: 200, lineNumbers: 'relative'});
+  await expect.poll(() => sheet.evaluate(e => e.scrollWidth > e.clientWidth)).toBe(true);
+  await sheet.evaluate(e => (e.scrollTop = 0));
+  await clicks('kort');
+  const numbers = async () => (await page.locator('#gutter').innerText()).split(/\s+/).filter(Boolean);
+  await expect.poll(async () => (await numbers()).slice(0, 4)).toEqual(['2', '1', '3', '1']);
+  await post({...settings, wordWrap: 'off'});
+  await expect(async () => {
+    expect((await place('kort'))[1] - (await place('ærø0'))[1]).toBeCloseTo(19, 0);
+  }).toPass();
+  await clicks('kort', 'ende');
+});
+
+test('Rust wraps plain text exactly where the browser does', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  await page.addStyleTag({content: ':root { --vscode-editor-font-family: Consolas, "Courier New", monospace; }'});
+  const parts = [
+    'og',
+    'ærø,',
+    'mean(x)',
+    '"citat"',
+    'enogtyvebogstaverlang',
+    'a_b.c',
+    '`kode`',
+    'x'.repeat(130),
+    'É:',
+    '50%'
+  ];
+  const lines = Array.from({length: 300}, (_, i) =>
+    Array.from({length: 5 + (i % 23)}, (_, k) => parts[(i * 7 + k * k * 3) % parts.length]).join(i % 5 ? ' ' : '  ')
+  );
+  await post({type: 'document', text: lines.join('\n'), crlf: false, version: 1});
+  for (const width of [1024, 900, 777]) {
+    await page.setViewportSize({width, height: 640});
+    await post({
+      ...{type: 'typography', lineHeight: 0, letterSpacing: 0, tabSize: 4, lineNumbers: 'on', wordWrapColumn: 80},
+      ...{wordWrap: 'on', cursorStyle: 'line', cursorBlinking: 'blink', cursorWidth: 0, terminal: {}}
+    });
+    await expect(async () => {
+      const [rust, browser] = await page.evaluate(lines => {
+        const ruler = document.getElementById('ruler')!;
+        ruler.innerHTML = '<div></div>';
+        const line = parseFloat(getComputedStyle(ruler).lineHeight);
+        const div = ruler.firstElementChild as HTMLElement;
+        const rows = lines.map(text => ((div.textContent = text), div.offsetHeight / line));
+        ruler.innerHTML = '';
+        return [document.getElementById('source-page')!.offsetHeight, rows.reduce((a, b) => a + b, 0) * line + 18];
+      }, lines);
+      expect(rust).toBe(browser);
+    }).toPass();
+  }
+});
+
 test('Source follows its pane, page keys keep the column and long lines scroll', async ({page}) => {
   const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
   // Without field-sizing the field gets its width from Rust.
@@ -2471,6 +2651,8 @@ test('A folded report scrolls to both ends and results keep their place', async 
     await post({type: 'chunkRun', id, version: 1, start: id === 2 ? 14 : text.indexOf('2\n')});
     await post({type: 'chunkResult', id, output: long, plots: []});
   }
+  // A result that arrives after the keys below pushes the caret out of view.
+  await expect(result.filter({hasText: 'linje 59'})).toHaveCount(2);
   await page.keyboard.press('Shift+Alt+O');
   await page.keyboard.press('Control+End');
   await expect(page.locator('#selection .caret')).toBeInViewport();

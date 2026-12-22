@@ -17,6 +17,10 @@ pub(super) struct Hints {
     // How far the native text lies from its own place, and the sizes the field was given.
     shift: i32,
     size: (i32, i32),
+    wrap: Wrap,
+    numbers: super::super::Numbers,
+    // The row whose number the others count from.
+    numbered: usize,
     // Where the caret was, to leave a fold in the direction it moves.
     pub(super) head: Option<u32>,
     // The keyboard, not the mouse, was used last. Its selection changes scroll to the caret.
@@ -42,6 +46,19 @@ struct Chunks {
     arrows: Vec<fold::Arrow>,
     // The fence rows of the chunks whose options the panel can write.
     gears: Vec<usize>,
+}
+
+// Word wrap as the browser does it. Only lines that may be too long are measured.
+#[derive(Default)]
+struct Wrap {
+    on: bool,
+    // What the rows below were measured for.
+    width: f64,
+    columns: usize,
+    // Every letter is as wide as a column, so Rust can wrap plain text itself.
+    even: bool,
+    rows: usize,
+    tall: std::rc::Rc<super::super::Tall>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -214,6 +231,9 @@ impl Ui {
             left: script.scroll_left(),
             origin: script.offset_left() + 2,
         };
+        if self.hints.wrap.on && self.wrap_all() {
+            self.place_rows();
+        }
         self.draw_source();
     }
 
@@ -242,17 +262,26 @@ impl Ui {
         let y = f64::from(self.hints.gaps.top(rows.start, h)) - exact;
         let (mut html, mut numbers) = (String::new(), String::new());
         for (part, spaced) in self.parts(rows.clone()) {
-            if !spaced && !numbers.is_empty() {
+            if spaced {
+                html.push_str(SPACE);
+                numbers.push_str(SPACE);
+            } else if !numbers.is_empty() {
                 numbers.push('\n');
             }
-            for (text, more) in [&mut html, &mut numbers].into_iter().zip({
-                let (html, numbers) = self.source.paint(part.clone());
-                [html, numbers]
-            }) {
-                if spaced {
-                    text.push_str(SPACE);
+            html.push_str(&self.source.paint(part.clone()));
+            let last = self.source.rows();
+            for row in part.start..part.end.min(last) {
+                let gaps = &self.hints.gaps;
+                if row > part.start {
+                    numbers.push('\n');
                 }
-                text.push_str(&more);
+                numbers.push_str(
+                    &self
+                        .hints
+                        .numbers
+                        .label(row, self.hints.numbered, last, gaps),
+                );
+                numbers.extend((1..gaps.height(row)).map(|_| '\n'));
             }
         }
         let paint = el("paint");
@@ -361,20 +390,17 @@ impl Ui {
         }
         gears.set_inner_html(&html);
         folds.set_inner_html(&fold::arrows_html(&chunks.arrows));
-        let place = |layer: &HtmlElement, i: usize, row: usize, rows: usize| {
+        let place = |layer: &HtmlElement, i: usize, row: usize, lines: i32| {
             let item: HtmlElement = layer.children().item(i as u32).unwrap().unchecked_into();
-            let shown = rows - (chunks.gaps.skipped(row + rows) - chunks.gaps.skipped(row));
-            for (name, size) in [
-                ("top", chunks.gaps.top(row, h)),
-                ("height", shown as i32 * h),
-            ] {
+            for (name, size) in [("top", chunks.gaps.top(row, h)), ("height", lines * h)] {
                 item.style()
                     .set_property(name, &format!("{size}px"))
                     .unwrap();
             }
         };
         for (i, block) in chunks.blocks.iter().enumerate() {
-            place(&bands, i, block.start, block.len());
+            let lines = chunks.gaps.lines(block.end) - chunks.gaps.lines(block.start);
+            place(&bands, i, block.start, lines);
         }
         for (i, row) in chunks.gears.iter().enumerate() {
             place(&gears, i, *row, 1);
@@ -523,7 +549,17 @@ impl Ui {
     pub(super) fn restyle(&mut self) {
         let Viewport { line, top, .. } = self.hints.viewport;
         let row = self.hints.gaps.row_at(top, line.max(1));
-        self.hints.drawn = el("editor").class_list().contains("drawn");
+        let editor = el("editor");
+        self.hints.drawn = editor.class_list().contains("drawn");
+        let numbers = editor.get_attribute("data-numbers").unwrap_or_default();
+        self.hints.numbers = super::super::Numbers::named(&numbers);
+        self.hints.wrap = Wrap {
+            on: editor.class_list().contains("wrapped"),
+            ..Default::default()
+        };
+        if !self.hints.wrap.on {
+            self.place_rows();
+        }
         self.widen();
         self.resize_outputs();
         self.source_viewport();
@@ -538,7 +574,8 @@ impl Ui {
     // Moves the native text so this row lies exactly under its painted line.
     fn align(&mut self, row: usize) {
         let line = line_height();
-        let shift = self.hints.gaps.top(row, line) - row as i32 * line;
+        let gaps = &self.hints.gaps;
+        let shift = gaps.top(row, line) - gaps.field_lines(row) * line;
         if self.hints.shift != shift {
             self.hints.shift = shift;
             el("script")
@@ -555,7 +592,7 @@ impl Ui {
         let rows = self.source.rows();
         let size = (
             self.hints.gaps.top(rows, line) + 18,
-            rows as i32 * line + 18 + height,
+            self.hints.gaps.field_lines(rows) * line + 18 + height,
         );
         if self.hints.size == size {
             return;
@@ -569,8 +606,137 @@ impl Ui {
         }
     }
 
+    pub(super) fn wrapped(&self) -> std::rc::Rc<super::super::Tall> {
+        self.hints.wrap.tall.clone()
+    }
+
+    // Measures every row again for a new width or font. A hidden editor has no width yet.
+    fn wrap_all(&mut self) -> bool {
+        const PADDING: f64 = 10.0;
+        let width = el("script").get_bounding_client_rect().width() - PADDING;
+        if width <= 0.0 || width == self.hints.wrap.width {
+            return false;
+        }
+        el("editor")
+            .style()
+            .set_property("--wrap-width", &format!("{width}px"))
+            .unwrap();
+        // Without equal letters only a line of nothing wider than these is known to fit.
+        let ruler = el("ruler");
+        let measure = |letter: char| {
+            ruler.set_inner_html(&format!("<span>{}</span>", letter.to_string().repeat(100)));
+            let span = ruler.first_element_child().unwrap();
+            span.get_bounding_client_rect().width() / 100.0
+        };
+        let widths = ['W', '@', '%', 'i', '.', 'ø', 'Ð', 'ÿ'].map(measure);
+        let letter = widths.iter().fold(1.0_f64, |a, b| a.max(*b));
+        let columns = width / letter;
+        self.hints.wrap.width = width;
+        self.hints.wrap.columns = columns.max(1.0) as usize;
+        // The browser rounds every letter a little, so a width that ends at a column is left to it.
+        let near = (columns - columns.round()).abs() * letter < 0.05 + columns * 0.0002;
+        self.hints.wrap.even = !near && widths.iter().all(|w| (letter - w).abs() < 0.001);
+        let rows = self.source.rows();
+        self.hints.wrap.rows = rows;
+        let measured = self.extra_lines(0..rows);
+        self.hints.wrap.tall = super::super::Tall::default()
+            .replace(0..0, 0, &measured)
+            .into();
+        true
+    }
+
+    /// Measures the rows an edit changed. Says whether any row moved.
+    pub(super) fn wrap_edit(&mut self, edit: crate::source::Edit) -> bool {
+        if self.hints.wrap.width == 0.0 {
+            return false;
+        }
+        let row = |at: usize| self.source.row(self.source.byte(at as u32));
+        let rows = row(edit.from)..row(edit.end) + 1;
+        let after = self.source.rows() - rows.end;
+        let old = rows.start..self.hints.wrap.rows - after;
+        self.hints.wrap.rows = self.source.rows();
+        let measured = self.extra_lines(rows.clone());
+        let tall = self.hints.wrap.tall.replace(old, rows.len(), &measured);
+        if tall == *self.hints.wrap.tall {
+            return false;
+        }
+        self.hints.wrap.tall = tall.into();
+        true
+    }
+
+    fn extra_lines(&self, rows: Range<usize>) -> Vec<(usize, i32)> {
+        let short = |line: &str| {
+            line.len() <= self.hints.wrap.columns && line.is_ascii() && !line.contains('\t')
+        };
+        let mut html = String::new();
+        // The rows with more than one line. The browser fills in the zeros.
+        let mut extra = Vec::new();
+        let mut unknown = false;
+        for row in rows {
+            let line = self.source.line(row);
+            if short(line) {
+                continue;
+            }
+            let wrap = &self.hints.wrap;
+            let lines = wrap
+                .even
+                .then(|| super::super::wrapped_lines(line, wrap.columns))
+                .flatten();
+            if lines == Some(1) {
+                continue;
+            }
+            if lines.is_none() {
+                write!(html, "<div>{}</div>", escape(line)).unwrap();
+                unknown = true;
+            }
+            extra.push((row, lines.map_or(0, |lines| lines - 1)));
+        }
+        if !unknown {
+            return extra;
+        }
+        let (ruler, height) = (el("ruler"), line_height());
+        ruler.set_inner_html(&html);
+        let mut next = ruler.first_element_child();
+        for (_, lines) in extra.iter_mut().filter(|(_, lines)| *lines == 0) {
+            let Some(line) = next else { break };
+            next = line.next_element_sibling();
+            *lines = line.unchecked_into::<HtmlElement>().offset_height() / height - 1;
+        }
+        ruler.set_inner_html("");
+        extra.retain(|(_, lines)| *lines > 0);
+        extra
+    }
+
+    // The line within a wrapped row that shows this byte, and how far into it.
+    fn wrapped_at(&self, byte: usize) -> Option<(i32, i32)> {
+        let row = self.source.row(byte);
+        if self.hints.gaps.height(row) == 1 {
+            return None;
+        }
+        let start = self.source.row_bytes(row..row + 1)?.start;
+        let (before, after) = self.source.line(row).split_at(byte - start);
+        let letter = after.chars().next().map_or(0, char::len_utf8);
+        let ruler = el("ruler");
+        ruler.set_inner_html(&format!(
+            "<div>{}<i>{}</i>{}</div>",
+            escape(before),
+            escape(&after[..letter]),
+            escape(&after[letter..])
+        ));
+        let mark: HtmlElement = ruler.query_selector("i").ok()??.unchecked_into();
+        // A letter can be taller than its line, so its middle tells which line it is on.
+        let middle = mark.offset_top() + mark.offset_height() / 2;
+        let place = (middle / line_height(), mark.offset_left());
+        ruler.set_inner_html("");
+        Some(place)
+    }
+
     /// Gives the field the width of its longest line where the browser cannot do it.
     pub(super) fn widen(&self) {
+        if self.hints.wrap.on {
+            el("script").style().remove_property("width").unwrap();
+            return;
+        }
         if web_sys::css::supports_with_value("field-sizing", "content").unwrap_or(false) {
             return;
         }
@@ -594,12 +760,22 @@ impl Ui {
         let from = head();
         let row = self.source.row(self.source.byte(from));
         let column = from - self.source.line_offset(row).unwrap_or_default();
-        let column = *self.hints.goal.get_or_insert(column);
+        let columns = match self.hints.wrap.columns {
+            0 => u32::MAX,
+            columns => columns as u32,
+        };
+        let column = *self.hints.goal.get_or_insert(column % columns);
         let page = (height - line).max(line);
-        let top = self.hints.gaps.top(row, line) + if down { page } else { -page };
+        let within = self.wrapped_at(self.source.byte(from));
+        let within = within.map_or(0, |(lines, _)| lines * line);
+        let top = self.hints.gaps.top(row, line) + within + if down { page } else { -page };
         let last = self.source.rows() - 1;
         let to = self.hints.gaps.row_at(top, line).min(last);
         let to = self.hints.gaps.hides(to).map_or(to, |run| run.start - 1);
+        // A wrapped row is taller than one line, and each line holds about as many columns.
+        let gaps = &self.hints.gaps;
+        let lines = ((top - gaps.top(to, line)) / line).clamp(0, gaps.height(to) - 1);
+        let column = column.saturating_add((lines as u32).saturating_mul(columns));
         let next = self.source.place(to, column);
         let (start, end) = selection();
         let anchor = match (extend, from == start) {
@@ -617,11 +793,10 @@ impl Ui {
         self.follow_caret(next);
     }
 
-    /// Scrolls just enough to show from a row down to a height, the row first.
-    pub(super) fn reveal(&mut self, row: usize, bottom: i32) {
+    /// Scrolls just enough to show from one height down to another, the first one first.
+    pub(super) fn reveal(&self, start: i32, bottom: i32) {
         let sheet = el("source-sheet");
         let (top, height) = (sheet.scroll_top(), sheet.client_height());
-        let start = self.hints.gaps.top(row, line_height());
         let next = top.max(bottom + 12 - height).min(start);
         if next != top {
             sheet.set_scroll_top(next);
@@ -633,8 +808,9 @@ impl Ui {
         let row = self.source.row(self.source.byte(caret));
         self.align(row);
         let line = line_height();
-        let bottom = self.hints.gaps.top(row, line) + line;
-        self.reveal(row, bottom);
+        let within = self.wrapped_at(self.source.byte(caret));
+        let top = self.hints.gaps.top(row, line) + within.map_or(0, |(lines, _)| lines * line);
+        self.reveal(top, top + line);
     }
 
     fn align_pointer(&mut self, event: &MouseEvent) {
@@ -749,14 +925,16 @@ impl Ui {
         let view = self.hints.viewport;
         let h = view.line;
         let row = self.source.row(byte);
-        let top = 6 + self.hints.gaps.top(row, h) - view.top;
+        let within = self.wrapped_at(byte);
+        let lines = within.map_or(0, |(lines, _)| lines);
+        let top = 6 + self.hints.gaps.top(row, h) + lines * h - view.top;
         if top + h < 0 || top > view.height {
             // An input can scroll the caret into view after the input event.
             self.hints.card = Some(card);
             return;
         }
         let panel = el("hints");
-        let x = view.origin - view.left;
+        let x = view.origin - view.left + within.map_or(0, |(_, left)| left);
         let mut html = String::from("<div><div class='hint-head'>");
         let style = if card.warning { "warning" } else { "" };
         write!(
@@ -857,7 +1035,7 @@ impl Ui {
             .next()
             .unwrap_or_default();
         let measure = el("measure");
-        measure.set_text_content(Some(prefix));
+        measure.set_text_content(within.is_none().then_some(prefix));
         measure
             .style()
             .set_property("left", &format!("{x}px"))
@@ -1149,7 +1327,13 @@ pub(super) fn mount() {
             if ui.hints.keyed {
                 ui.follow_caret(caret);
             }
-            ui.draw_selection();
+            let row = ui.source.row(ui.source.byte(caret));
+            let moved = std::mem::replace(&mut ui.hints.numbered, row) != row;
+            if moved && ui.hints.numbers != super::super::Numbers::On {
+                ui.draw_source();
+            } else {
+                ui.draw_selection();
+            }
             ui.draw_place();
             ui.publish_selection((start, end));
             if ui.hints.cursor == Some((start, end)) {
@@ -1202,7 +1386,7 @@ pub(super) fn mount() {
                     ui.show_row(ui.source.row(ui.source.byte(head())));
                 }
                 // The sheet grows with the lines, after the browser tried to reach the caret.
-                if !ui.hints.gaps.is_empty() || ui.source.rows() != rows {
+                if !ui.hints.gaps.is_empty() || ui.hints.wrap.on || ui.source.rows() != rows {
                     ui.fit();
                     ui.follow_caret(head());
                 }

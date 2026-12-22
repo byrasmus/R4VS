@@ -321,7 +321,8 @@ button[aria-disabled='true'] {
 }
 pre,
 textarea,
-#log {
+#log,
+#folds code {
   font: var(--code);
   tab-size: var(--tab-size, 2);
   font-feature-settings: var(--vscode-editor-font-feature-settings, 'liga' 0, 'calt' 0);
@@ -1323,6 +1324,61 @@ section > .output-text:nth-child(2) {
 }
 #chunk-outputs .stale > :not(.output-head) {
   opacity: 0.6;
+}
+/* Word wrap. The field, what is painted and the ruler must break lines at the same places. */
+#ruler {
+  position: absolute;
+  visibility: hidden;
+  contain: layout style;
+  width: var(--wrap-width);
+}
+#ruler i {
+  font-style: normal;
+}
+#ruler span {
+  white-space: pre;
+}
+#editor.wrapped {
+  & #source-sheet {
+    scrollbar-gutter: stable;
+  }
+  & #source-page {
+    width: 100%;
+  }
+  & :is(#script, #paint, #selection, #ruler, #folds code) {
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+  }
+  & #script {
+    field-sizing: fixed;
+    width: 100%;
+    min-width: 0;
+  }
+  & :is(#paint, #selection) {
+    box-sizing: content-box;
+    width: var(--wrap-width);
+  }
+  & #folds code {
+    inset: 0 auto auto 17px;
+    width: var(--wrap-width);
+    overflow: visible;
+  }
+  /* A caret in the text would let the line break there. */
+  & .caret {
+    position: absolute;
+    margin-top: calc((1lh - 1em) / 2);
+  }
+}
+#editor[data-wrap='bounded'] #script {
+  max-width: calc(var(--wrap-column) * (1ch + var(--letter-spacing, 0px)) + 10px);
+}
+#editor[data-wrap='wordWrapColumn'] {
+  & #source-page {
+    width: max-content;
+  }
+  & #script {
+    width: calc(var(--wrap-column) * (1ch + var(--letter-spacing, 0px)) + 10px);
+  }
 }
 #measure {
   position: absolute;
@@ -2838,6 +2894,7 @@ main.literate {
   background: none;
 }
 #paper pre {
+  scrollbar-color: #8fa3aa #f3f6f7;
   font-feature-settings: normal;
   letter-spacing: normal;
   background: #f3f6f7;

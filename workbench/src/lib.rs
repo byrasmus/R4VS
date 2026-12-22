@@ -945,16 +945,116 @@ impl Trail {
     }
 }
 
-/// Where Source rows are drawn. Chunk results make space below a row and folds hide rows.
+/// VS Code's editor.lineNumbers.
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+enum Numbers {
+    #[default]
+    On,
+    Relative,
+    Interval,
+}
+
+impl Numbers {
+    fn named(name: &str) -> Self {
+        match name {
+            "relative" => Self::Relative,
+            "interval" => Self::Interval,
+            _ => Self::On,
+        }
+    }
+
+    /// What stands beside a row. Folded rows do not count as distance.
+    fn label(self, row: usize, caret: usize, rows: usize, gaps: &Gaps) -> String {
+        let shown = |row: usize| row - gaps.skipped(row);
+        match self {
+            Self::Relative if row != caret => shown(row).abs_diff(shown(caret)).to_string(),
+            Self::Interval if row != caret && !(row + 1).is_multiple_of(10) && row + 1 != rows => {
+                String::new()
+            }
+            _ => (row + 1).to_string(),
+        }
+    }
+}
+
+/// Where Source rows are drawn. Chunk results make space below a row, folds hide rows and
+/// word wrap gives a row more than one line.
 #[derive(Default, Clone, PartialEq, Debug)]
 struct Gaps {
     /// The visible row above each space and its height in pixels.
     spaces: Vec<(usize, i32)>,
     /// Separate runs of hidden rows in order.
     hidden: Vec<std::ops::Range<usize>>,
+    tall: std::rc::Rc<Tall>,
+}
+
+/// The lines a text takes when it wraps at a number of equally wide columns, like the browser
+/// breaks it. None when the text holds something this does not know how to break or how wide
+/// it is, such as a hyphen, a tab or an emoji.
+fn wrapped_lines(text: &str, columns: usize) -> Option<i32> {
+    let letter =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, 'À'..='Ö' | 'Ø'..='ö' | 'ø'..='ÿ');
+    let plain = |c: char| ",.:;'\"".contains(c);
+    let (mut lines, mut column, mut word) = (1, 0, 0);
+    // The browser never breaks at these signs when they stand alone among letters.
+    let (mut before, mut sign) = (' ', false);
+    for c in text.chars().chain([' ']) {
+        let known = c == ' ' || letter(c);
+        if !known && !plain(c) && !"()`*_=#<>+$%&@^~\\[]{".contains(c) {
+            return None;
+        }
+        let alone = known || plain(c);
+        if sign && !alone || !alone && before != ' ' && !letter(before) {
+            return None;
+        }
+        (before, sign) = (c, !alone);
+        if c != ' ' {
+            word += 1;
+            continue;
+        }
+        if word > 0 && column + word > columns {
+            lines += usize::from(column > 0) + (word - 1) / columns;
+            column = (word - 1) % columns + 1;
+        } else {
+            column += word;
+        }
+        // Spaces hang at the end of a line and never start the next one.
+        column += 1;
+        word = 0;
+    }
+    lines.try_into().ok()
+}
+
+/// The wrapped rows in order, each with the extra lines down to and including it.
+#[derive(Default, PartialEq, Eq, Debug)]
+struct Tall(Vec<(usize, i32)>);
+
+impl Tall {
+    /// The extra lines above a row.
+    fn above(&self, row: usize) -> i32 {
+        let next = self.0.partition_point(|(tall, _)| *tall < row);
+        next.checked_sub(1).map_or(0, |i| self.0[i].1)
+    }
+
+    /// Replaces the extra lines of the rows in `old`, which became `new` rows.
+    fn replace(&self, old: std::ops::Range<usize>, new: usize, measured: &[(usize, i32)]) -> Self {
+        let mut tall = self.0[..self.0.partition_point(|(row, _)| *row < old.start)].to_vec();
+        let mut lines = tall.last().map_or(0, |(_, lines)| *lines);
+        for (row, extra) in measured {
+            lines += extra;
+            tall.push((*row, lines));
+        }
+        let moved = lines - self.above(old.end);
+        let rest = &self.0[self.0.partition_point(|(row, _)| *row < old.end)..];
+        tall.extend(
+            rest.iter()
+                .map(|(row, lines)| (row - old.len() + new, lines + moved)),
+        );
+        Self(tall)
+    }
 }
 
 impl Gaps {
+    /// Whether every row is drawn where the field has it.
     fn is_empty(&self) -> bool {
         self.spaces.is_empty() && self.hidden.is_empty()
     }
@@ -976,37 +1076,47 @@ impl Gaps {
         self.hidden.iter().find(|run| run.contains(&row))
     }
 
+    /// The lines above a row in the field, which knows nothing of folds.
+    fn field_lines(&self, row: usize) -> i32 {
+        row as i32 + self.tall.above(row)
+    }
+
+    /// The visible lines above a row.
+    fn lines(&self, row: usize) -> i32 {
+        let above = self.hidden.iter().take_while(|run| run.start < row);
+        let hidden =
+            above.map(|run| self.field_lines(run.end.min(row)) - self.field_lines(run.start));
+        self.field_lines(row) - hidden.sum::<i32>()
+    }
+
+    /// The lines a row takes when it is visible.
+    fn height(&self, row: usize) -> i32 {
+        self.field_lines(row + 1) - self.field_lines(row)
+    }
+
     fn top(&self, row: usize, line: i32) -> i32 {
-        (row - self.skipped(row)) as i32 * line + self.before(row)
+        self.lines(row) * line + self.before(row)
     }
 
     /// The visible row at a height. A point in a space belongs to the nearer row.
     fn row_at(&self, y: i32, line: i32) -> usize {
-        let mut row = self.unfolded_at(y, line);
-        for run in &self.hidden {
-            if run.start > row {
-                break;
+        let y = y.max(0);
+        let hidden: usize = self.hidden.iter().map(|run| run.len()).sum();
+        // No row at the end can start higher than this.
+        let (mut row, mut end) = (0, (y / line) as usize + hidden + 1);
+        while end - row > 1 {
+            let middle = row + (end - row) / 2;
+            if self.top(middle, line) <= y {
+                row = middle;
+            } else {
+                end = middle;
             }
-            row += run.len();
         }
-        row
-    }
-
-    // Counts visible rows only.
-    fn unfolded_at(&self, y: i32, line: i32) -> usize {
-        let mut space = 0;
-        for (row, height) in &self.spaces {
-            let row = row - self.skipped(*row);
-            let top = (row as i32 + 1) * line + space;
-            if y < top {
-                break;
-            }
-            if y < top + height {
-                return row + usize::from(y >= top + height / 2);
-            }
-            space += height;
+        let bottom = self.top(row, line) + self.height(row) * line;
+        if y < bottom + (self.top(row + 1, line) - bottom) / 2 || y < bottom {
+            return row;
         }
-        ((y - space).max(0) / line) as usize
+        self.hides(row + 1).map_or(row + 1, |run| run.end)
     }
 }
 
@@ -1034,10 +1144,70 @@ mod tests {
     }
 
     #[test]
+    fn line_numbers_count_from_the_caret_or_show_every_tenth() {
+        let gaps = Gaps {
+            hidden: Vec::from([2..5; 1]),
+            ..Default::default()
+        };
+        let label = |numbers: Numbers, row| numbers.label(row, 6, 13, &gaps);
+        assert_eq!(
+            [0, 1, 5, 6, 7].map(|r| label(Numbers::Relative, r)),
+            ["3", "2", "1", "7", "1"]
+        );
+        assert_eq!(
+            [0, 6, 9, 12].map(|r| label(Numbers::Interval, r)),
+            ["", "7", "10", "13"]
+        );
+        assert_eq!(label(Numbers::named("on"), 3), "4");
+    }
+
+    #[test]
+    fn plain_text_wraps_like_the_browser() {
+        let lines = |text| wrapped_lines(text, 10);
+        assert_eq!(lines(""), Some(1));
+        assert_eq!(lines("ærø: x, (y)"), Some(2));
+        assert_eq!(lines("tibogstave   nu"), Some(2));
+        // A long word starts on its own line and fills the lines after it.
+        assert_eq!(lines("og enogtyvebogstaverlang"), Some(4));
+        assert_eq!(lines("tyvebogstaverialt.kk"), Some(2));
+        for text in ["a-b", "\tx", "🌊", "((x))", "x%>%y", "漢"] {
+            assert_eq!(lines(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn wrapped_rows_keep_rows_and_heights_consistent() {
+        // Row 1 has 3 lines, row 4 has 2 and row 6, which is folded, has 5.
+        let tall = Tall(vec![(1, 2), (4, 3), (6, 7)]);
+        let gaps = Gaps {
+            spaces: vec![(4, 100)],
+            hidden: Vec::from([6..8; 1]),
+            tall: tall.into(),
+        };
+        let visible = [0, 1, 2, 3, 4, 5, 8, 9];
+        assert_eq!(
+            visible.map(|row| gaps.top(row, 20)),
+            [0, 20, 80, 100, 120, 260, 280, 300]
+        );
+        assert_eq!([1, 2, 4].map(|row| gaps.height(row)), [3, 1, 2]);
+        assert_eq!((gaps.field_lines(8), gaps.lines(8)), (15, 9));
+        for row in visible {
+            let top = gaps.top(row, 20);
+            let bottom = top + gaps.height(row) * 20 - 1;
+            assert_eq!([top, bottom].map(|y| gaps.row_at(y, 20)), [row, row]);
+        }
+        assert_eq!([170, 230].map(|y| gaps.row_at(y, 20)), [4, 5]);
+        // Rows 1 and 2 become one wrapped row, then two rows without any.
+        let one = gaps.tall.replace(1..3, 1, &[(1, 4)]);
+        assert_eq!(one, Tall(vec![(1, 4), (3, 5), (5, 9)]));
+        assert_eq!(one.replace(1..2, 2, &[]), Tall(vec![(4, 1), (6, 5)]));
+    }
+
+    #[test]
     fn gaps_keep_rows_and_heights_consistent() {
         let gaps = Gaps {
             spaces: vec![(2, 100), (4, 30)],
-            hidden: vec![],
+            ..Default::default()
         };
         assert_eq!(
             [0, 2, 3, 4, 5].map(|row| gaps.before(row)),
@@ -1058,6 +1228,7 @@ mod tests {
         let folded = Gaps {
             spaces: vec![(2, 100), (9, 30)],
             hidden: vec![1..2, 5..8],
+            ..Default::default()
         };
         let visible = [0, 2, 3, 4, 8, 9, 10, 11];
         assert_eq!(

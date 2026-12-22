@@ -120,11 +120,17 @@ Copilot runs one approved chunk at a time and reads `chunk` from status. “Kør
 
 ## VS Code owns the typography
 
-Code in Source and Console uses `editor.fontFamily`, `fontSize`, `fontWeight` and `fontLigatures` through the variables VS Code gives every webview. It gives none for `lineHeight`, `letterSpacing`, `tabSize`, `lineNumbers` and the cursor, so the host sends those settings, scoped to the document, and again when they change. `host.mts` applies VS Code's own rule for the line height and Rust then fits folds, chunk output and the scroll position to the new rows. The browser draws a blinking line itself. Other carets are drawn with the selection. `Terminal` takes the `terminal.integrated` settings and the theme's terminal colors. xterm writes text colors as style attributes, so the workbench page's policy allows those. Rust's allowlist strips them from every report before it reaches Viewer.
+Code in Source and Console uses `editor.fontFamily`, `fontSize`, `fontWeight` and `fontLigatures` through the variables VS Code gives every webview. It gives none for `lineHeight`, `letterSpacing`, `tabSize`, `lineNumbers`, `wordWrap` and the cursor, so the host sends those settings, scoped to the document, and again when they change. `host.mts` applies VS Code's own rule for the line height and Rust then fits folds, chunk output and the scroll position to the new rows. The browser draws a blinking line itself. Other carets are drawn with the selection. `Terminal` takes the `terminal.integrated` settings and the theme's terminal colors. xterm writes text colors as style attributes, so the workbench page's policy allows those. Rust's allowlist strips them from every report before it reaches Viewer.
 
 Tabs and small headings keep the sizes in design.md, and Viewer keeps the look of a printed page in every theme. The theme decides every other color. Only error text changes: its lightness moves when a theme makes it too weak to read, its hue stays.
 
 These are the user's settings, so Copilot changes them with VS Code's own settings tools and needs nothing from R4VS.
+
+## Word wrap and line numbers
+
+Source follows `editor.wordWrap`, `wordWrapColumn` and `lineNumbers`. Reports wrap like in RStudio until the user sets `wordWrap`. The field wraps its own text and the painted layers have the same width, so both break lines at the same places. In a font with equal letters Rust breaks plain text itself. The browser measures lines with anything else, such as a hyphen, a tab or an emoji, in `#ruler`, a hidden element with the same font and width. An edit measures only its own lines. A new width or font measures all of them again. `Gaps` then holds the extra lines beside folds and chunk output, and finds rows and heights by binary search. Relative numbers skip folded rows.
+
+These are the user's settings, so Copilot changes them with VS Code's own settings tools.
 
 ## Colors in other languages
 

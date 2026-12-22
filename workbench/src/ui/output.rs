@@ -342,7 +342,11 @@ impl Ui {
 
     pub(super) fn move_rows(&mut self, edit: crate::source::Edit) {
         self.hints.trail.edited(edit);
+        let wrapped = self.wrap_edit(edit);
         if self.outputs.list.is_empty() && self.folds.is_empty() {
+            if wrapped {
+                self.place_rows();
+            }
             return;
         }
         self.move_folds(edit);
@@ -363,6 +367,7 @@ impl Ui {
         let line = assistance::line_height();
         let mut gaps = super::super::Gaps {
             hidden: self.hidden_rows(),
+            tall: self.wrapped(),
             ..Default::default()
         };
         for output in &mut self.outputs.list {
@@ -387,7 +392,7 @@ impl Ui {
                 output.view.set_hidden(true);
                 continue;
             }
-            let top = gaps.top(row, line) + line;
+            let top = gaps.top(row, line) + gaps.height(row) * line;
             output
                 .view
                 .style()
@@ -422,7 +427,7 @@ impl Ui {
         }
         let bottom = output.view.offset_top() + output.height;
         let row = self.source.row(self.source.byte(at as u32));
-        self.reveal(row, bottom);
+        self.reveal(self.gaps().top(row, assistance::line_height()), bottom);
     }
 
     pub(super) fn recolor_outputs(&mut self, colors: Option<[u32; 2]>) {

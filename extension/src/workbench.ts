@@ -1582,6 +1582,15 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     const typography = () => {
       const editor = vscode.workspace.getConfiguration('editor', doc);
       const shell = vscode.workspace.getConfiguration('terminal.integrated');
+      // Reports wrap like in RStudio until the user chooses otherwise.
+      const {
+        key: _,
+        defaultValue: __,
+        defaultLanguageValue: ___,
+        languageIds: ____,
+        ...set
+      } = editor.inspect('wordWrap') ?? {key: ''};
+      const chosen = Object.values(set).some(value => value !== undefined);
       send({
         type: 'typography',
         ...pick(editor, [
@@ -1591,8 +1600,10 @@ export class Workbench implements vscode.CustomTextEditorProvider {
           'lineNumbers',
           'cursorStyle',
           'cursorBlinking',
-          'cursorWidth'
+          'cursorWidth',
+          'wordWrapColumn'
         ]),
+        wordWrap: chosen || !report ? editor.get('wordWrap') : 'on',
         terminal: pick(shell, [
           'fontFamily',
           'fontSize',
@@ -1631,7 +1642,9 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     const config = vscode.workspace.onDidChangeConfiguration(event => {
       if (event.affectsConfiguration('r4vs.rstudioBindings')) shortcuts();
       if (event.affectsConfiguration('r4vs')) preferences();
-      if (event.affectsConfiguration('editor', doc) || event.affectsConfiguration('terminal.integrated')) typography();
+      // Choosing the default word wrap changes no value, but it is a choice.
+      if (['editor.wordWrap', 'terminal.integrated'].some(key => event.affectsConfiguration(key))) typography();
+      else if (event.affectsConfiguration('editor', doc)) typography();
     });
     const restore = () => {
       send(this.panelState(panel));

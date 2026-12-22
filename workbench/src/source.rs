@@ -1087,13 +1087,13 @@ impl Source {
         }
     }
 
-    pub fn paint(&self, rows: Range<usize>) -> (String, String) {
+    pub fn paint(&self, rows: Range<usize>) -> String {
         if rows.start >= self.lines.len() {
             return Default::default();
         }
         let start = self.restart(rows.start);
         let end = self.lines.get(rows.end).map_or(self.text.len(), |l| l.byte);
-        let html = if self.literate() {
+        if self.literate() {
             let mut cursor = self.lines[rows.start].byte;
             let mut html = String::new();
             for chunk in &self.chunks {
@@ -1136,12 +1136,7 @@ impl Source {
                 self.lines[rows.start].byte - start..end - start,
                 Some((self, start)),
             )
-        };
-        let numbers = (rows.start + 1..=rows.end.min(self.lines.len()))
-            .map(|i| i.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        (html, numbers)
+        }
     }
 
     // Whole lines outside the R chunks. Fences recede so the code between them stands out.
@@ -2160,7 +2155,7 @@ mod tests {
         let at = s.text.find("x <-").unwrap();
         assert_eq!(&s.text[s.code(at, at).unwrap()], "x <- 2)\n");
         assert!(s.code(at, s.text.len()).is_none());
-        assert!(s.paint(0..7).0.contains("Dansk ø )"));
+        assert!(s.paint(0..7).contains("Dansk ø )"));
         let len = s.text.encode_utf16().count() as u32;
         s.input(2, len + 2, "🌊").unwrap();
         assert_eq!(&s.text[s.code(at + 4, at + 4).unwrap()], "x <- 2)\n");
@@ -2217,7 +2212,6 @@ mod tests {
         assert_eq!(blocks(4..7), []);
         assert!(
             s.paint(0..2)
-                .0
                 .contains("<span class=fence>```{python}\n</span>")
         );
         s.update("no chunks".into());
@@ -2261,7 +2255,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(3, 5), (6, 7), (8, 11), (13, 14)]
         );
-        let html = s.paint(0..99).0;
+        let html = s.paint(0..99);
         for part in [
             "<span class=mark>\\section</span>[Kort]",
             "<span class=c>% \\section{no}\n</span>",
@@ -2306,7 +2300,6 @@ mod tests {
         assert_eq!(s.new_chunk(0, 0, "r"), None);
         assert!(
             s.paint(4..5)
-                .0
                 .starts_with("10<span class=mark>\\%</span> <span class=fence>{")
         );
     }
@@ -2352,7 +2345,7 @@ mod tests {
         let heads: Vec<_> = quoted.chunk_heads(0..99).map(|head| head.2).collect();
         assert_eq!(heads, [false, false]);
         assert_eq!(quoted.evaluated(0..quoted.text.len()).count(), 2);
-        assert!(!quoted.paint(0..10).0.contains("class=mark"));
+        assert!(!quoted.paint(0..10).contains("class=mark"));
         // Typing in prose and in another language moves everything below it.
         for (find, insert) in [("Tekst", "længere "), ("no\n```", "🧪")] {
             let byte = s.text.rfind(find).unwrap();
@@ -2370,7 +2363,7 @@ mod tests {
         }
         // Colored text must stay the same text.
         s.update("---\na: 'b'\n---\n**fed** *k* `c<d` [l](u) 2*3*4 \\*x* **\n> q\n".into());
-        let html = s.paint(0..9).0;
+        let html = s.paint(0..9);
         for part in [
             "<span class=mark>a</span>:<span class=s>",
             "<span class=mark>**fed**</span>",
@@ -2386,7 +2379,7 @@ mod tests {
             "```{r}\n#| echo: false\n1 #| b: 2\n```\n```{python}\n#| a: 1\ndef x\n```\n# To\n"
                 .into(),
         );
-        let colors = s.paint(0..9).0;
+        let colors = s.paint(0..9);
         for part in [
             "<span class=fence>#|</span><span class=mark> echo</span>: false\n<span",
             "<span class=\"c\">#| b: 2</span>",
@@ -2478,7 +2471,7 @@ mod tests {
             assert_eq!(width, bad.encode_utf16().count());
             assert!(replacement.is_none());
             assert!(s.inspect(issue.byte, true).unwrap().fix_offset.is_none());
-            assert!(s.paint(0..2).0.contains("class='wave'"));
+            assert!(s.paint(0..2).contains("class='wave'"));
         }
     }
 
@@ -2683,7 +2676,7 @@ mod tests {
             }
         }
         assert_eq!(s.issues.len(), 1);
-        assert!(s.paint(0..10).0.contains("class='wave'"));
+        assert!(s.paint(0..10).contains("class='wave'"));
     }
 
     #[test]

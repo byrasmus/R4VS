@@ -10,6 +10,8 @@ type Typography = {
   letterSpacing: number;
   tabSize: number;
   lineNumbers: string;
+  wordWrap: string;
+  wordWrapColumn: number;
   cursorStyle: string;
   cursorBlinking: string;
   cursorWidth: number;
@@ -87,6 +89,7 @@ let typography: Typography | undefined;
 function typeset() {
   if (!typography || document.body.dataset.view === 'zoom') return;
   const {lineHeight, letterSpacing, tabSize, lineNumbers, cursorStyle, cursorBlinking, cursorWidth} = typography;
+  const {wordWrap, wordWrapColumn} = typography;
   const style = document.documentElement.style;
   const set = (name: string, value: string) => {
     if (style.getPropertyValue(name) !== value) style.setProperty(name, value);
@@ -99,6 +102,9 @@ function typeset() {
   set('--caret-width', (cursorWidth || (cursorStyle === 'line-thin' ? 1 : 2)) + 'px');
   const editor = el('editor');
   editor.dataset.numbers = lineNumbers;
+  editor.dataset.wrap = wordWrap;
+  editor.classList.toggle('wrapped', wordWrap !== 'off');
+  set('--wrap-column', String(wordWrapColumn));
   editor.dataset.caret = cursorStyle;
   editor.dataset.blink = cursorBlinking;
   const native = cursorStyle.startsWith('line') && cursorBlinking !== 'solid' && !cursorWidth;

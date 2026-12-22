@@ -1,29 +1,33 @@
 // Link the registered R routine with the same Rust build as the supervisor.
-const {execFileSync} = require('node:child_process');
-const fs = require('node:fs');
-const path = require('node:path');
+import {execFileSync, type ExecFileSyncOptions, type ExecFileSyncOptionsWithStringEncoding} from 'node:child_process';
+import fs from 'node:fs';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import cargoBuild from './cargo.mts';
 const win = process.platform === 'win32';
-const root = path.dirname(__dirname);
-const out = process.argv[2] === '--out' ? process.argv[3] : path.join(root, 'extension', 'out');
-const run = (bin, args, options) => execFileSync(bin, args, {cwd: root, stdio: 'inherit', ...options});
-const read = (bin, args) => execFileSync(bin, args, {encoding: 'utf8'}).trim();
+const root = path.dirname(import.meta.dirname);
+const out = process.argv[2] === '--out' && process.argv[3] ? process.argv[3] : path.join(root, 'extension', 'out');
+const run = (bin: string, args: string[], options?: ExecFileSyncOptions) =>
+  execFileSync(bin, args, {cwd: root, stdio: 'inherit', ...options});
+const read = (bin: string, args: string[]) => execFileSync(bin, args, {encoding: 'utf8'}).trim();
 
-const artifact = require('./cargo.cjs')('runtime');
+const artifact = cargoBuild('runtime');
 const binary = artifact('bin').executable;
 const [archive] = artifact('staticlib').filenames;
+if (!binary || !archive) throw new Error('Cargo did not produce the runtime and its library.');
 const release = path.dirname(binary);
-const tmp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'r4vs-view-'));
+const tmp = fs.mkdtempSync(path.join(tmpdir(), 'r4vs-view-'));
 const library = win ? 'r4vsview.dll' : 'r4vsview.so';
 const trial = process.argv[2] === '--callback-test';
 const probe = path.join(tmp, win ? 'embedded.exe' : 'embedded');
-const source = path.join(__dirname, 'tests', 'embedded.c');
+const source = path.join(import.meta.dirname, 'tests', 'embedded.c');
 try {
   const cwd = tmp;
   if (win) {
     const env = {...process.env};
     const machine = process.arch === 'arm64' ? 'arm64' : 'x64';
     if (!env.VCToolsInstallDir) {
-      const vswhere = path.join(env['ProgramFiles(x86)'], 'Microsoft Visual Studio/Installer/vswhere.exe');
+      const vswhere = path.join(env['ProgramFiles(x86)']!, 'Microsoft Visual Studio/Installer/vswhere.exe');
       const tools = machine === 'arm64' ? 'ARM64' : 'x86.x64';
       const vs = read(vswhere, [
         '-latest',
@@ -39,7 +43,7 @@ try {
       const settings = execFileSync('cmd.exe', ['/d', '/c', `call "${setup}" ${machine} >nul && set`], {
         encoding: 'utf8',
         windowsVerbatimArguments: true
-      });
+      } as ExecFileSyncOptionsWithStringEncoding);
       for (const line of settings.split(/\r?\n/)) {
         const pos = line.indexOf('=');
         if (pos > 0) env[line.slice(0, pos)] = line.slice(pos + 1);
@@ -135,7 +139,7 @@ ${trial ? callbacks.replace(/^UserBreak DATA\n/m, '') : ''}
         '/std:c11',
         '/DR_LEGACY_RCOMPLEX',
         '/I' + path.join(home, 'include'),
-        path.join(__dirname, 'view.c')
+        path.join(import.meta.dirname, 'view.c')
       ],
       {cwd, env}
     );
@@ -192,7 +196,7 @@ ${trial ? callbacks.replace(/^UserBreak DATA\n/m, '') : ''}
       );
     }
   } else {
-    fs.copyFileSync(path.join(__dirname, 'view.c'), path.join(tmp, 'view.c'));
+    fs.copyFileSync(path.join(import.meta.dirname, 'view.c'), path.join(tmp, 'view.c'));
     fs.copyFileSync(archive, path.join(tmp, 'runtime.a'));
     const r = process.env.R_HOME ? path.join(process.env.R_HOME, 'bin', 'R') : 'R';
     run(r, ['CMD', 'SHLIB', '-o', library, 'view.c'], {cwd, env: {...process.env, PKG_LIBS: 'runtime.a'}});
@@ -216,7 +220,7 @@ ${trial ? callbacks.replace(/^UserBreak DATA\n/m, '') : ''}
   }
   fs.copyFileSync(path.join(tmp, library), path.join(release, library));
   if (trial) {
-    run(process.execPath, ['--test', 'runtime/tests/embedded.cjs'], {
+    run(process.execPath, ['--test', 'runtime/tests/embedded.mts'], {
       env: {...process.env, R4VS_PROBE: probe, R4VS_RUNTIME: binary}
     });
     // Stage only for an explicitly selected disposable development host.

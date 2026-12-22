@@ -11,6 +11,11 @@ pub(super) struct Hints {
     // A command is typing text that can span lines.
     pub(super) typing: bool,
     chunks: Chunks,
+    gaps: super::super::Gaps,
+    // The space above the native text and the whole space the field makes for results.
+    shift: (i32, i32),
+    // The next selection change comes from the keyboard.
+    keyed: bool,
     viewport: Viewport,
     pending: Option<(String, String)>,
 }
@@ -19,6 +24,8 @@ pub(super) struct Hints {
 #[derive(Default, PartialEq)]
 struct Chunks {
     line: i32,
+    gaps: super::super::Gaps,
+    running: Option<usize>,
     blocks: Vec<std::ops::Range<usize>>,
     // The fence row and body offset of each toolbar, and whether it can run the chunks above.
     heads: Vec<(usize, usize, bool)>,
@@ -29,6 +36,8 @@ struct Viewport {
     height: i32,
     line: i32,
     top: i32,
+    // The browser scrolls by whole device pixels, a fraction of a CSS pixel on scaled screens.
+    exact: f64,
     left: i32,
     origin: i32,
 }
@@ -42,6 +51,17 @@ impl Hints {
         el("script")
             .remove_attribute("aria-activedescendant")
             .unwrap();
+    }
+}
+
+const SPACE: &str = "<i class='space'></i>";
+
+// The end of the selection that the keyboard moves.
+fn head() -> u32 {
+    let (start, end) = selection();
+    match area("script").selection_direction() {
+        Ok(Some(direction)) if direction == "backward" => start,
+        _ => end,
     }
 }
 
@@ -153,6 +173,11 @@ impl Ui {
             height: script.client_height(),
             line: line_height(),
             top: script.scroll_top().max(0),
+            exact: web_sys::js_sys::Reflect::get(&script, &"scrollTop".into())
+                .ok()
+                .and_then(|top| top.as_f64())
+                .unwrap_or_default()
+                .max(0.0),
             left: script.scroll_left(),
             origin: script.offset_left() + 2,
         };
@@ -172,17 +197,27 @@ impl Ui {
         let Viewport {
             height,
             line: h,
-            top,
+            exact,
             left,
             ..
         } = self.hints.viewport;
         if height == 0 {
             return;
         }
-        let first = (top / h).saturating_sub(1).max(0);
-        let last = (top + height) / h + 2;
-        let (html, numbers) = self.source.paint(first as usize..last as usize);
-        let y = first * h - top;
+        let rows = self.visible_rows();
+        let y = f64::from(rows.start as i32 * h + self.hints.gaps.before(rows.start)) - exact;
+        let (mut html, mut numbers) = (String::new(), String::new());
+        for part in self.parts(rows.clone()) {
+            for (text, more) in [&mut html, &mut numbers].into_iter().zip({
+                let (html, numbers) = self.source.paint(part.clone());
+                [html, numbers]
+            }) {
+                if part.start > rows.start {
+                    text.push_str(SPACE);
+                }
+                text.push_str(&more);
+            }
+        }
         let paint = el("paint");
         // The text moves horizontally, the adjacent line numbers stay fixed.
         paint
@@ -199,17 +234,21 @@ impl Ui {
             .style()
             .set_property("transform", &format!("translateY({y}px)"))
             .unwrap();
-        gutter.set_text_content(Some(&numbers));
+        gutter.set_inner_html(&numbers);
+        self.space(&paint, &rows);
+        self.space(&gutter, &rows);
+        self.draw_selection();
         let (bands, actions) = (el("chunk-bands"), el("chunk-actions"));
-        for layer in [&bands, &actions] {
+        for layer in [&bands, &actions, &el("chunk-outputs")] {
             layer
                 .style()
-                .set_property("transform", &format!("translateY({}px)", -top))
+                .set_property("transform", &format!("translateY({}px)", -exact))
                 .unwrap();
         }
-        let rows = first as usize..last as usize;
         let chunks = Chunks {
             line: h,
+            gaps: self.hints.gaps.clone(),
+            running: self.running_chunk(),
             blocks: self.source.chunk_blocks(rows.clone()).collect(),
             heads: self.source.chunk_heads(rows).collect(),
         };
@@ -217,7 +256,11 @@ impl Ui {
         if self.hints.chunks == chunks {
             return;
         }
-        bands.set_inner_html(&"<div></div>".repeat(chunks.blocks.len()));
+        let band = |block: &Range<usize>| match chunks.running == Some(block.start) {
+            true => "<div class='running'></div>",
+            false => "<div></div>",
+        };
+        bands.set_inner_html(&chunks.blocks.iter().map(band).collect::<String>());
         let mut html = String::new();
         for (row, start, above) in &chunks.heads {
             let line = row + 1;
@@ -241,9 +284,10 @@ impl Ui {
         // The webview's content policy refuses style attributes in markup.
         let place = |layer: &HtmlElement, i: usize, row: usize, rows: usize| {
             let item: HtmlElement = layer.children().item(i as u32).unwrap().unchecked_into();
-            for (name, rows) in [("top", row), ("height", rows)] {
+            let top = row as i32 * h + chunks.gaps.before(row);
+            for (name, size) in [("top", top), ("height", rows as i32 * h)] {
                 item.style()
-                    .set_property(name, &format!("{}px", rows as i32 * h))
+                    .set_property(name, &format!("{size}px"))
                     .unwrap();
             }
         };
@@ -254,6 +298,173 @@ impl Ui {
             place(&actions, i, *row, 1);
         }
         self.hints.chunks = chunks;
+    }
+
+    fn visible_rows(&self) -> Range<usize> {
+        let Viewport {
+            height, line, top, ..
+        } = self.hints.viewport;
+        let gaps = &self.hints.gaps;
+        gaps.row_at(top, line).saturating_sub(1)..gaps.row_at(top + height, line) + 2
+    }
+
+    // Runs of rows without results between them.
+    fn parts(&self, rows: Range<usize>) -> Vec<Range<usize>> {
+        let mut parts = Vec::new();
+        let mut start = rows.start;
+        for (above, _) in &self.hints.gaps.0 {
+            if rows.contains(above) && above + 1 < rows.end {
+                parts.push(start..above + 1);
+                start = above + 1;
+            }
+        }
+        parts.push(start..rows.end);
+        parts
+    }
+
+    fn space(&self, layer: &HtmlElement, rows: &Range<usize>) {
+        if self.hints.gaps.0.is_empty() {
+            return;
+        }
+        let spaces = layer.query_selector_all(".space").unwrap();
+        let shown = self
+            .hints
+            .gaps
+            .0
+            .iter()
+            .filter(|(row, _)| rows.contains(row));
+        for (i, (_, height)) in shown.enumerate() {
+            if let Some(space) = spaces.item(i as u32) {
+                space
+                    .unchecked_into::<HtmlElement>()
+                    .style()
+                    .set_property("height", &format!("{height}px"))
+                    .unwrap();
+            }
+        }
+    }
+
+    // The native field cannot leave space between lines. With results in the report it still
+    // owns text, undo, selection and input methods, while this layer shows caret and selection.
+    fn draw_selection(&self) {
+        let layer = el("selection");
+        if self.hints.gaps.0.is_empty() {
+            if layer.has_child_nodes() {
+                layer.set_inner_html("");
+            }
+            return;
+        }
+        let (start, end) = selection();
+        let (start, end) = (self.source.byte(start), self.source.byte(end));
+        let rows = self.visible_rows();
+        let mut html = String::new();
+        for part in self.parts(rows.clone()) {
+            if part.start > rows.start {
+                html.push_str(SPACE);
+            }
+            let Some(bytes) = self.source.row_bytes(part) else {
+                continue;
+            };
+            let text = &self.source.text;
+            let (a, b) = (
+                start.clamp(bytes.start, bytes.end),
+                end.clamp(bytes.start, bytes.end),
+            );
+            html.push_str(&escape(&text[bytes.start..a]));
+            if start < end {
+                write!(html, "<mark>{}</mark>", escape(&text[a..b])).unwrap();
+            } else if a == start && (start < bytes.end || start == text.len()) {
+                html.push_str("<i class='caret'></i>");
+            }
+            html.push_str(&escape(&text[b..bytes.end]));
+        }
+        layer.set_inner_html(&html);
+        for name in ["transform", "clip-path"] {
+            let value = el("paint").style().get_property_value(name).unwrap();
+            layer.style().set_property(name, &value).unwrap();
+        }
+        self.space(&layer, &rows);
+    }
+
+    pub(super) fn set_gaps(&mut self, gaps: super::super::Gaps) {
+        if self.hints.gaps == gaps {
+            return;
+        }
+        // Results above the first visible line must not move the text being read.
+        let Viewport { line, top, .. } = self.hints.viewport;
+        let row = self.hints.gaps.row_at(top, line.max(1));
+        let moved = gaps.before(row) - self.hints.gaps.before(row);
+        el("editor")
+            .class_list()
+            .toggle_with_force("spaced", !gaps.0.is_empty())
+            .unwrap();
+        self.hints.gaps = gaps;
+        self.align(self.source.row(self.source.byte(head())));
+        if moved != 0 {
+            el("script").set_scroll_top(top + moved);
+        }
+        self.source_viewport();
+    }
+
+    // Moves the native text so this row lies exactly under its painted line.
+    fn align(&mut self, row: usize) {
+        let shift = (
+            self.hints.gaps.before(row),
+            self.hints.gaps.before(usize::MAX),
+        );
+        if self.hints.shift == shift {
+            return;
+        }
+        self.hints.shift = shift;
+        let script = el("script");
+        let top = script.scroll_top();
+        for (name, size) in [
+            ("padding-top", 6 + shift.0),
+            ("padding-bottom", 12 + shift.1 - shift.0),
+        ] {
+            script
+                .style()
+                .set_property(name, &format!("{size}px"))
+                .unwrap();
+        }
+        if script.scroll_top() != top {
+            script.set_scroll_top(top);
+        }
+    }
+
+    /// Scrolls just enough to show from a row down to a height, the row first.
+    pub(super) fn reveal(&mut self, row: usize, bottom: i32) {
+        let script = el("script");
+        let (top, height) = (script.scroll_top(), script.client_height());
+        let start = row as i32 * line_height() + self.hints.gaps.before(row);
+        let next = top.max(bottom + 12 - height).min(start);
+        if next != top {
+            script.set_scroll_top(next);
+        }
+    }
+
+    // The browser scrolls to the native caret, which moves when it passes results.
+    fn follow_caret(&mut self) {
+        if self.hints.gaps.0.is_empty() {
+            return;
+        }
+        let row = self.source.row(self.source.byte(head()));
+        self.align(row);
+        let bottom = (row as i32 + 1) * line_height() + self.hints.gaps.before(row);
+        self.reveal(row, bottom);
+    }
+
+    fn align_pointer(&mut self, event: &MouseEvent) {
+        if self.hints.gaps.0.is_empty() {
+            return;
+        }
+        let script = el("script");
+        let y = event.client_y() - script.get_bounding_client_rect().top() as i32 - 6;
+        let row = self
+            .hints
+            .gaps
+            .row_at(y + script.scroll_top(), line_height());
+        self.align(row);
     }
 
     fn suggestion(&self, byte: usize, hover: bool) -> Option<Card> {
@@ -355,7 +566,7 @@ impl Ui {
         let view = self.hints.viewport;
         let h = view.line;
         let row = self.source.row(byte);
-        let top = 6 + row as i32 * h - view.top;
+        let top = 6 + row as i32 * h + self.hints.gaps.before(row) - view.top;
         if top + h < 0 || top > view.height {
             // An input can scroll the caret into view after the input event.
             self.hints.card = Some(card);
@@ -512,15 +723,17 @@ fn choices(card: &Card, start: usize) -> String {
 pub(super) fn jump(row: usize, column: u32) {
     let offset = UI.with_borrow_mut(|ui| {
         ui.hints.dismiss();
-        ui.source.line_offset(row)?.checked_add(column)
+        let at = ui.source.line_offset(row)?.checked_add(column)?;
+        Some((at, ui.hints.gaps.before(row)))
     });
-    if let Some(at) = offset {
+    if let Some((at, space)) = offset {
         let editor = area("script");
         focus("script");
         editor.set_selection_range(at, at).unwrap();
         editor.set_scroll_top(
             (row as i32)
                 .saturating_mul(line_height())
+                .saturating_add(space)
                 .saturating_sub(editor.client_height() / 3),
         );
     }
@@ -679,9 +892,34 @@ pub(super) fn key(key: &str, profile: bool) -> bool {
 
 pub(super) fn mount() {
     let script = el("script");
+    let editor = el("editor");
+    for name in ["pointerdown", "pointermove"] {
+        listen(&editor, name, move |event: MouseEvent| {
+            UI.with_borrow_mut(|ui| {
+                ui.hints.keyed &= name == "pointermove";
+                ui.align_pointer(&event);
+            });
+        });
+    }
+    listen(&script, "keydown", |_: web_sys::Event| {
+        // A key can also run a command that needs the workbench state.
+        let _ = UI.try_with(|ui| {
+            if let Ok(mut ui) = ui.try_borrow_mut() {
+                ui.hints.keyed = true;
+                if !ui.hints.gaps.0.is_empty() {
+                    let row = ui.source.row(ui.source.byte(head()));
+                    ui.align(row);
+                }
+            }
+        });
+    });
     listen(&script, "selectionchange", |_: web_sys::Event| {
         UI.with_borrow_mut(|ui| {
             let (start, end) = selection();
+            if std::mem::take(&mut ui.hints.keyed) {
+                ui.follow_caret();
+            }
+            ui.draw_selection();
             ui.publish_selection((start, end));
             if ui.hints.cursor == Some((start, end)) {
                 return;
@@ -725,6 +963,8 @@ pub(super) fn mount() {
                 .or_else(|| ui.source.update(script.value()));
             if let Some(edit) = edit {
                 ui.dirty = Some(ui.dirty.map_or(edit, |prior| prior.then(edit)));
+                ui.move_outputs(edit);
+                ui.follow_caret();
             }
             ui.draw_source();
             ui.draw_outline();

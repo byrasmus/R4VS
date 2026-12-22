@@ -13,7 +13,7 @@ Thank you for your interest in R4VS. The project is an early engineering preview
 
 ## Build from source
 
-You need stable Rust with Cargo, the platform linker and the `wasm32-unknown-unknown` target, wasm-bindgen CLI 0.2.130, Node.js 24 with npm, Microsoft VS Code 1.142 or later, and R with the `jsonlite` package. The wasm-bindgen CLI must match the version pinned in [the workbench manifest](workbench/Cargo.toml).
+You need stable Rust with Cargo, the platform linker and the `wasm32-unknown-unknown` target, wasm-bindgen CLI 0.2.130, Node.js 24.2 or later with npm, Microsoft VS Code 1.142 or later, and R with the `jsonlite` package. The wasm-bindgen CLI must match the version pinned in [the workbench manifest](workbench/Cargo.toml).
 
 1. Install R. The runtime searches PATH, then the location registered by the R installer on Windows. To use another version, set an absolute executable path in the machine setting `r4vs.rPath`.
 2. Check that `Rscript --vanilla -e "library(jsonlite)"` succeeds. Install missing packages yourself in the intended R library. The extension never changes it.
@@ -61,7 +61,7 @@ try {
     $installed = @(Get-ChildItem "$preview/extensions" -Directory -Filter 'r4vs-local.r4vs-*')
     if ($installed.Count -ne 1) { throw 'Expected one installed R4VS preview' }
     $env:R4VS_INSTALLED = $installed[0].FullName
-    node --test --test-name-pattern "installed preview" extension/tests/session.test.cjs
+    node --test --test-name-pattern "installed preview" extension/tests/session.test.mts
     if ($LASTEXITCODE) { throw 'Installed preview check failed' }
 } finally {
     $env:R4VS_INSTALLED = $previous

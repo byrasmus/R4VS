@@ -59,6 +59,11 @@ enum Action<'a> {
         chunk: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         whole: Option<bool>,
+        // The command whose results show under the chunk, and whether the chunk changed since.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stale: Option<bool>,
     },
     Clear {
         session: &'a str,
@@ -161,11 +166,26 @@ enum Action<'a> {
         topic: &'a str,
         package: Option<&'a str>,
     },
+    // Draws one plot of a chunk's results at the report's width.
+    #[serde(rename = "chunkPlot")]
+    ChunkPlot {
+        id: u32,
+        plot: &'a str,
+        session: &'a str,
+        width: u32,
+        height: u32,
+        scale: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        colors: Option<[u32; 2]>,
+    },
     Execute {
         code: &'a str,
         session: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         version: Option<u32>,
+        // Where the code starts in a report, so other views can place the results.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        chunk: Option<usize>,
         #[serde(rename = "sourceLine", skip_serializing_if = "Option::is_none")]
         source_line: Option<usize>,
         prompt: bool,
@@ -577,6 +597,23 @@ enum Message {
         #[serde(default)]
         total: usize,
     },
+    #[serde(rename = "chunkRun")]
+    ChunkRun {
+        id: u32,
+        version: u32,
+        start: u32,
+        #[serde(default)]
+        submitted: bool,
+    },
+    #[serde(rename = "chunkResult")]
+    ChunkResult {
+        id: u32,
+        output: String,
+        error: Option<String>,
+        plots: Vec<String>,
+    },
+    #[serde(rename = "chunkPlot")]
+    ChunkPlot(output::Drawn),
     #[serde(rename = "plotStatus")]
     PlotStatus {
         text: String,
@@ -659,6 +696,8 @@ struct Ui {
     version: u32,
     dirty: Option<crate::source::Edit>,
     selection: Option<(u32, u32, u32, bool)>,
+    // The run shown under the selected chunk, and whether the chunk changed since.
+    selected_output: Option<(u32, bool)>,
     pending: bool,
     save: Option<Action<'static>>,
     // A build waits like Save, so it never runs files older than Source shows.
@@ -681,6 +720,7 @@ struct Ui {
     submitted: Option<String>,
     // The chunks left in a run of several and the command now running.
     queue: Option<Queue>,
+    outputs: output::Outputs,
     outline: String,
     history: Vec<Command>,
     cursor: usize,
@@ -770,7 +810,10 @@ fn click(id: &str, f: impl Fn() + 'static) {
 
 #[wasm_bindgen]
 pub fn source_resized() {
-    UI.with_borrow_mut(Ui::reposition_source);
+    UI.with_borrow_mut(|ui| {
+        ui.resize_outputs();
+        ui.reposition_source();
+    });
 }
 
 fn row_index(event: &MouseEvent, attribute: &str) -> Option<usize> {
@@ -791,6 +834,18 @@ fn select(name: &str) {
         tab.set_tab_index(if on { 0 } else { -1 });
         el(&tab.get_attribute("aria-controls").unwrap()).set_hidden(!on);
     }
+    desk_class("viewing", !el("viewer").hidden());
+}
+
+fn desk_class(name: &str, on: bool) {
+    el("desk").class_list().toggle_with_force(name, on).unwrap();
+}
+
+fn expand_data(on: bool) {
+    el("expand-data")
+        .set_attribute("aria-pressed", if on { "true" } else { "false" })
+        .unwrap();
+    desk_class("expanded", on);
 }
 
 fn show(name: &str) {
@@ -826,6 +881,7 @@ fn show_grid() {
     el("editor").set_hidden(true);
     el("source-header").set_hidden(true);
     el("data").set_hidden(false);
+    desk_class("grid", true);
     focus("grid");
 }
 
@@ -881,6 +937,7 @@ mod assistance;
 mod build;
 mod export;
 mod file;
+mod output;
 mod report;
 mod viewer;
 use viewer::{column_tools, mode, step, viewer_events};
@@ -906,14 +963,20 @@ impl Ui {
         });
         let selected = current && from < to;
         // Selecting exactly the body and leaving a caret inside it have different scopes.
+        let output = whole
+            .as_ref()
+            .and_then(|body| self.chunk_output(body.start));
         let next = selected.then_some((self.version, from, to, whole.is_some()));
-        if self.selection != next {
+        if self.selection != next || self.selected_output != output {
             self.selection = next;
+            self.selected_output = output;
             send(Action::Selection {
                 version: self.version,
                 start: from,
                 end: if selected { to } else { from },
                 whole: whole.as_ref().map(|_| true),
+                output: output.map(|(command, _)| command),
+                stale: output.map(|(_, stale)| stale),
                 chunk: (selected && self.source.literate).then(|| {
                     self.source
                         .code(self.source.byte(start), self.source.byte(end))
@@ -1091,11 +1154,16 @@ impl Ui {
             Submission::Command(code) => (*code, None),
             Submission::Cancel => ("", None),
         };
+        let chunk = match &submission {
+            Submission::Source(range) if self.source.literate => Some(range.start),
+            _ => None,
+        };
         el("state").set_inner_text("Waiting for R…");
         send(Action::Execute {
             code,
             session: &self.session,
             version: source_line.map(|_| self.version),
+            chunk: chunk.map(|byte| self.source.offset(byte)),
             source_line,
             prompt: matches!(submission, Submission::Console(_)),
             continuation: self.continuation,
@@ -1106,6 +1174,9 @@ impl Ui {
             Submission::Cancel => area("input").value(),
             _ => String::new(),
         });
+        if let Some(byte) = chunk {
+            self.chunk_started(byte, None);
+        }
     }
 
     fn cancel_input(&mut self) {
@@ -2295,10 +2366,6 @@ pub fn plot_resized(view: &str) {
     });
     let window = web_sys::window().unwrap();
     let ratio = window.device_pixel_ratio();
-    let (width, height) = (canvas.client_width(), canvas.client_height());
-    if width < 1 || height < 1 {
-        return; // Hidden. Keep the last image.
-    }
     // The image sits on the editor background in the editor foreground. R draws in them.
     let colors = window
         .get_computed_style(&el("image"))
@@ -2313,6 +2380,13 @@ pub fn plot_resized(view: &str) {
             };
             Some([color("background-color")?, color("color")?])
         });
+    if view == "pane" {
+        UI.with_borrow_mut(|ui| ui.recolor_outputs(colors));
+    }
+    let (width, height) = (canvas.client_width(), canvas.client_height());
+    if width < 1 || height < 1 {
+        return; // Hidden. Keep the last image.
+    }
     send(Action::PlotSize {
         view,
         width: (f64::from(width) * ratio).round() as u32,
@@ -2452,7 +2526,9 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             script.set_value(&text);
             script.set_selection_range(pos, pos).unwrap();
             let cursor = assistance::selection();
-            ui.source.update(text);
+            if let Some(edit) = ui.source.update(text) {
+                ui.move_outputs(edit);
+            }
             ui.publish_selection(cursor);
             ui.hints.dismiss();
             ui.source_viewport();
@@ -2706,8 +2782,25 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 ui.history();
                 ui.environment();
             }
+            if off || phase == "restarting" {
+                ui.chunks_offline();
+            }
             ui.next_chunk();
+            ui.draw_next_plot();
         }
+        Message::ChunkRun {
+            id,
+            version,
+            start,
+            submitted,
+        } => ui.chunk_run(id, version, start, submitted),
+        Message::ChunkResult {
+            id,
+            output,
+            error,
+            plots,
+        } => ui.chunk_result(id, output, error, plots),
+        Message::ChunkPlot(reply) => ui.chunk_plot(reply),
         Message::History { mut commands } => {
             // After Clear Console the host can restore more than one local window.
             commands.drain(..commands.len().saturating_sub(HISTORY_LIMIT));
@@ -2725,6 +2818,10 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             plot_pages,
         } => {
             let completed = status == "completed";
+            // Only these two report results.
+            if !completed && status != "error" {
+                ui.chunk_ended(Some(Some(id)));
+            }
             if let Some(command) = ui.history.last_mut().filter(|command| command.id == id) {
                 command.status = status;
                 command.duration_ms = duration_ms;
@@ -2746,6 +2843,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             if ui.session == session {
                 ui.submitted = None;
                 ui.queue = None;
+                ui.chunk_ended(Some(None));
             }
         }
         Message::Command(command) => {
@@ -3086,9 +3184,7 @@ fn dispatch(operation: Operation, id: &str) {
             | Operation::RefreshPackages
             | Operation::Button(..)
     ) {
-        el("expand-data")
-            .set_attribute("aria-pressed", "false")
-            .unwrap();
+        expand_data(false);
     }
     match operation {
         Operation::Run { advance } => {
@@ -3211,9 +3307,7 @@ fn keyboard(event: KeyboardEvent) {
         (_, "Escape")
             if el("expand-data").get_attribute("aria-pressed").as_deref() == Some("true") =>
         {
-            el("expand-data")
-                .set_attribute("aria-pressed", "false")
-                .unwrap();
+            expand_data(false);
             focus("expand-data");
         }
         (_, "Escape") if !el("clear-confirm").hidden() => close_clear(true),
@@ -3618,11 +3712,8 @@ pub fn mount() {
         UI.with_borrow_mut(Ui::reload_table_from_top)
     });
     click("expand-data", || {
-        let button = el("expand-data");
-        let expanded = button.get_attribute("aria-pressed").as_deref() == Some("true");
-        button
-            .set_attribute("aria-pressed", if expanded { "false" } else { "true" })
-            .unwrap();
+        let expanded = el("expand-data").get_attribute("aria-pressed");
+        expand_data(expanded.as_deref() != Some("true"));
     });
     click("reset-data", || {
         field("data-filter").set_value("");
@@ -3705,6 +3796,7 @@ pub fn mount() {
         UI.with_borrow(Ui::environment)
     });
     assistance::mount();
+    output::mount();
     report::mount();
     build::mount();
     export::mount();

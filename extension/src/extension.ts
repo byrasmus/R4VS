@@ -432,7 +432,8 @@ export function activate(context: vscode.ExtensionContext) {
     const target = session;
     const selection = typeof input === 'object' && 'console' in input && input.sourceLine !== undefined;
     const fromSource = origin === 'agent' ? !!source : !!selection;
-    const command = selection && !ui.embedded ? input.console : input;
+    const {chunk: submittedChunk, ...sent} = selection ? input : {chunk: undefined};
+    const command = selection ? (ui.embedded ? (sent as ConsoleInput) : input.console) : input;
     const cancel = typeof command === 'object' && 'cancel' in command;
     const consoleInput = typeof command === 'object' && 'console' in command;
     if (pending.size) {
@@ -487,8 +488,13 @@ export function activate(context: vscode.ExtensionContext) {
     }
     const start = performance.now();
     const text = typeof command === 'string' ? command : command.console;
+    // Results of a report's code also show under its chunk, in every view of that document.
+    let chunk: number | undefined;
     const accepted = () => {
       ui.log(entry, sender);
+      chunk = approvedSource === undefined ? submittedChunk : ui.sourceStart;
+      if (source && chunk !== undefined)
+        ui.showChunk(source, {type: 'chunkRun', id: entry.id, version: source.version, start: chunk}, sender);
       ui.setRunning(entry.id);
       ui.status('busy', label, session);
     };
@@ -532,6 +538,14 @@ export function activate(context: vscode.ExtensionContext) {
     }
     if (reply.output) ui.log({type: 'output', text: reply.output});
     if (reply.result.error) ui.log({type: 'error', text: reply.result.error});
+    if (source && chunk !== undefined)
+      ui.showChunk(source, {
+        type: 'chunkResult',
+        id: entry.id,
+        output: reply.output ?? '',
+        error: reply.result.error ?? undefined,
+        plots: [...(reply.result.pages ?? []), ...(reply.result.plot ? [reply.result.plot] : [])]
+      });
     try {
       ui.update(reply.result, reply.image, entry, source);
     } finally {
@@ -815,7 +829,9 @@ export function activate(context: vscode.ExtensionContext) {
           });
         const plot = sharedSurfaces?.includes('plot') ? ui.plotId : undefined;
         const selected = plot ? ui.plotTarget() : undefined;
-        const chunk = sharedSurfaces?.includes('source') ? ui.currentChunk : undefined;
+        const chunk = sharedSurfaces?.includes('source')
+          ? ui.currentChunk(sharedSurfaces.includes('console'))
+          : undefined;
         return toolResult({
           session,
           revision: ui.executionRevision,

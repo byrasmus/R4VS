@@ -1,13 +1,22 @@
-const vscode = require('vscode');
-const assert = require('node:assert/strict');
-const path = require('node:path');
-const {Workbench} = require('../../out/workbench');
-const {reopenStartupFiles} = require('../../out/extension');
+import * as vscode from 'vscode';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import {tmpdir} from 'node:os';
+import {createRequire} from 'node:module';
 
-exports.run = async () => {
+// Replies and messages are parsed JSON. The assertions check their shape.
+type Json = any;
+// The tests reach into private state of the same modules the extension runs, so they stay untyped.
+// VS Code loads this file with require, which rules out a top-level await.
+const require = createRequire(import.meta.url);
+const {Workbench}: Json = require('../../out/workbench.js');
+const {reopenStartupFiles}: Json = require('../../out/extension.js');
+const invoke = async (...args: Parameters<typeof vscode.lm.invokeTool>): Promise<Json> => vscode.lm.invokeTool(...args);
+
+export async function run() {
   // R4VS hides the breadcrumbs bar by default, and a user's explicit choice still wins.
   const crumbs = vscode.workspace.getConfiguration('breadcrumbs');
-  assert.equal(crumbs.inspect('enabled').defaultValue, false);
+  assert.equal(crumbs.inspect('enabled')!.defaultValue, false);
   await crumbs.update('enabled', true, vscode.ConfigurationTarget.Global);
   try {
     assert.equal(vscode.workspace.getConfiguration('breadcrumbs').get('enabled'), true);
@@ -15,16 +24,19 @@ exports.run = async () => {
     await crumbs.update('enabled', undefined, vscode.ConfigurationTarget.Global);
   }
   assert.equal(vscode.workspace.getConfiguration('breadcrumbs').get('enabled'), false);
-  const fixture = path.resolve(__dirname, '../../../fixtures/muscle.R');
+  const fixture = path.resolve(import.meta.dirname, '../../../fixtures/muscle.R');
   const settings = vscode.workspace.getConfiguration('r4vs');
   await settings.update('rPath', fixture + '.missing', vscode.ConfigurationTarget.Global);
   await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(fixture));
-  const {input} = vscode.window.tabGroups.activeTabGroup.activeTab;
+  const {input} = vscode.window.tabGroups.activeTabGroup.activeTab!;
   assert.ok(input instanceof vscode.TabInputCustom, 'R scripts must open in the workbench');
   assert.equal(input.viewType, 'r4vs.workbench');
   // The workbench starts R by itself. This joins that attempt instead of competing with it.
   try {
-    await assert.rejects(vscode.commands.executeCommand('r4vs.start'), /R did not start[^]*\(os error 2\)/);
+    await assert.rejects(
+      Promise.resolve(vscode.commands.executeCommand('r4vs.start')),
+      /R did not start[^]*\(os error 2\)/
+    );
   } finally {
     await settings.update('rPath', undefined, vscode.ConfigurationTarget.Global);
   }
@@ -49,7 +61,7 @@ exports.run = async () => {
     'Check test profile, R and jsonlite. Discovered tools: ' + JSON.stringify(names)
   );
   const status = async () => {
-    const result = await vscode.lm.invokeTool('r4vs_session_status', {input: {}, toolInvocationToken: undefined});
+    const result = await invoke('r4vs_session_status', {input: {}, toolInvocationToken: undefined});
     return JSON.parse(result.content[0].value);
   };
   const {session, busy, workingDirectory, directoryChoices} = await status();
@@ -63,9 +75,9 @@ exports.run = async () => {
   // Hold a real status lookup across revocation. No installation path from the
   // old permission may leave the extension, even if discovery already finished.
   const installs = Workbench.prototype.rInstalls;
-  const discovery = Promise.withResolvers();
-  const release = Promise.withResolvers();
-  const shared = settings.inspect('sharedSurfaces').globalValue;
+  const discovery = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const shared = settings.inspect('sharedSurfaces')!.globalValue;
   try {
     Workbench.prototype.rInstalls = async function () {
       const versions = await installs.call(this);
@@ -91,21 +103,21 @@ exports.run = async () => {
   const {revision} = await status();
   // VS Code enumerates contributed tools even when their Chat condition is false.
   await assert.rejects(
-    vscode.lm.invokeTool('r4vs_debug', {
+    invoke('r4vs_debug', {
       input: {session, stop: '1/1/1/1', action: 'next'},
       toolInvocationToken: undefined
     }),
     /original paused Console/
   );
   await assert.rejects(
-    vscode.lm.invokeTool('r4vs_execute', {
+    invoke('r4vs_execute', {
       input: {session, revision: revision + 1, code: 'stop("wrong target")'},
       toolInvocationToken: undefined
     }),
     /changed R session/
   );
   assert.ok((await vscode.commands.getCommands(true)).includes('workbench.view.explorer'));
-  assert.equal(settings.inspect('rstudioKeys').defaultValue, true);
+  assert.equal(settings.inspect('rstudioKeys')!.defaultValue, true);
   assert.deepEqual(settings.get('rstudioBindings'), {});
   await vscode.commands.executeCommand('r4vs.openShortcuts');
   const editor = vscode.window.activeTextEditor;
@@ -113,10 +125,9 @@ exports.run = async () => {
   assert.equal(path.basename(editor.document.uri.path), 'settings.json');
   if (editor.document.isDirty) await editor.document.save();
   await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
-  const inspect = input =>
-    vscode.lm.invokeTool('r4vs_inspect', {input: {session, ...input}, toolInvocationToken: undefined});
-  const control = (action, revision) =>
-    vscode.lm.invokeTool('r4vs_shiny', {
+  const inspect = (input: Json) => invoke('r4vs_inspect', {input: {session, ...input}, toolInvocationToken: undefined});
+  const control = (action: string, revision: Json) =>
+    invoke('r4vs_shiny', {
       input: {session, action, revision},
       toolInvocationToken: undefined
     });
@@ -126,15 +137,15 @@ exports.run = async () => {
   // The fixture folder is not a package, so Build offers nothing and refuses a stale target.
   const {build} = await status();
   assert.equal(build.package, undefined);
-  const runBuild = (action, revision) =>
-    vscode.lm.invokeTool('r4vs_build', {input: {session, action, revision}, toolInvocationToken: undefined});
+  const runBuild = (action: string, revision: Json) =>
+    invoke('r4vs_build', {input: {session, action, revision}, toolInvocationToken: undefined});
   await assert.rejects(runBuild('test', build.revision), /Refresh session status/);
   await assert.rejects(runBuild('log', build.revision + 1), /Refresh session status/);
   await assert.rejects(inspect({surface: 'source', source: 1, revision}), /changed Source selection/);
   await assert.rejects(inspect({surface: 'source', feedback: 99999, fixDelimiter: true, revision}), /feedback changed/);
   const report = vscode.Uri.file(path.join(path.dirname(fixture), 'report.qmd'));
   await vscode.commands.executeCommand('vscode.open', report, {preview: false});
-  assert.equal(vscode.window.tabGroups.activeTabGroup.activeTab.input.viewType, 'r4vs.workbench');
+  assert.equal((vscode.window.tabGroups.activeTabGroup.activeTab!.input as Json).viewType, 'r4vs.workbench');
   const deadline = Date.now() + 15000;
   let preview;
   do {
@@ -150,24 +161,40 @@ exports.run = async () => {
   const reportText = reportDoc.getText().replaceAll('\r\n', '\n');
   const bodyStart = reportText.indexOf('\n', reportText.indexOf('```{r')) + 1;
   const bodyEnd = reportText.indexOf('```', bodyStart);
-  const chunks = new Workbench(vscode.Uri.file(path.resolve(__dirname, '../..')), () => true);
-  const caret = {active: true, visible: true};
+  const chunks = new Workbench(vscode.Uri.file(path.resolve(import.meta.dirname, '../..')), () => true);
+  const caret: Json = {active: true, visible: true};
   const wholeChunk = {version: reportDoc.version, start: bodyStart, end: bodyEnd, chunk: true, whole: true};
   chunks.panels.set(caret, reportDoc);
   chunks.selectSource(caret, wholeChunk);
-  assert.equal(chunks.currentChunk, undefined, 'only a report has chunks');
+  assert.equal(chunks.currentChunk(), undefined, 'only a report has chunks');
   chunks.reports.set(caret, {});
   chunks.selectSource(caret, wholeChunk);
-  const {id: chunkId, version: chunkVersion} = chunks.currentChunk;
+  const {id: chunkId, version: chunkVersion} = chunks.currentChunk();
   assert.equal(chunkVersion, reportDoc.version);
   const approvedChunk = chunks.sourceTarget(chunkId, true);
   assert.equal(approvedChunk.code, reportText.slice(bodyStart, bodyEnd));
   assert.equal(approvedChunk.whole, true);
+  // Results under the chunk reach every view of the report, and never expire an approval for it.
+  const posted: Json[] = [];
+  caret.webview = {postMessage: (message: object) => posted.push(message)};
+  chunks.showChunk(reportDoc, {type: 'chunkRun', id: 4}, caret);
+  chunks.showChunk({}, {type: 'chunkRun', id: 5});
+  assert.deepEqual(posted, [{type: 'chunkRun', id: 4, submitted: true}]);
+  chunks.history.push({id: 4, status: 'error', plotPages: 2});
+  chunks.selectSource(caret, {...wholeChunk, output: 4, stale: true});
+  assert.equal(chunks.currentChunk().output, undefined, 'results follow Console sharing');
+  assert.equal(chunks.currentChunk(true).output, undefined, 'Clear Console leaves nothing to share');
+  chunks.entries = [{type: 'command', id: 4}];
+  assert.deepEqual(chunks.currentChunk(true), {
+    id: chunkId,
+    version: chunkVersion,
+    output: {command: 4, status: 'error', plots: 2, stale: true}
+  });
   chunks.selectSource(caret, {...wholeChunk, end: bodyStart + 1, whole: undefined});
-  assert.equal(chunks.currentChunk, undefined, 'a smaller selection never widens to the chunk');
+  assert.equal(chunks.currentChunk(), undefined, 'a smaller selection never widens to the chunk');
   assert.throws(() => chunks.sourceTarget(chunkId, true), /changed Source selection/);
   chunks.selectSource(caret, {...wholeChunk, version: reportDoc.version - 1});
-  assert.equal(chunks.currentChunk, undefined, 'an edited report needs a fresh target');
+  assert.equal(chunks.currentChunk(), undefined, 'an edited report needs a fresh target');
   try {
     await settings.update('rPath', fixture + '.missing', vscode.ConfigurationTarget.Global);
     const reset = (await status()).preview;
@@ -182,8 +209,8 @@ exports.run = async () => {
     await settings.update('rPath', undefined, vscode.ConfigurationTarget.Global);
     await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
   }
-  const runSelection = input =>
-    vscode.lm.invokeTool('r4vs_execute', {
+  const runSelection = (input: Json) =>
+    invoke('r4vs_execute', {
       input: {session, revision, ...input},
       toolInvocationToken: undefined
     });
@@ -191,7 +218,7 @@ exports.run = async () => {
   await assert.rejects(runSelection({source: 1, code: 'stop("wrong code")'}), /either a Source selection or code/);
   // The target can change after the tool checked it. Nothing may then reach R.
   const {sourceTarget} = Workbench.prototype;
-  const sourceId = Object.getOwnPropertyDescriptor(Workbench.prototype, 'sourceId');
+  const sourceId = Object.getOwnPropertyDescriptor(Workbench.prototype, 'sourceId')!;
   try {
     Workbench.prototype.sourceTarget = () => ({code: 'stop("stale chunk ran")', whole: true});
     Object.defineProperty(Workbench.prototype, 'sourceId', {configurable: true, get: () => 8});
@@ -202,8 +229,8 @@ exports.run = async () => {
   }
   assert.equal((await status()).revision, revision, 'a stale chunk is never dispatched');
   // Exercise history and the native image part locally, without a model or a consent prompt.
-  const ui = new Workbench(vscode.Uri.file(path.resolve(__dirname, '../..')));
-  let pending = Promise.withResolvers();
+  const ui = new Workbench(vscode.Uri.file(path.resolve(import.meta.dirname, '../..')));
+  let pending = Promise.withResolvers<Json>();
   const viewer = new Workbench(
     ui.root,
     () => true,
@@ -220,7 +247,7 @@ exports.run = async () => {
     assert.equal(source.eol, vscode.EndOfLine.CRLF);
     viewer.panels.set(panel, source);
     // Hold an interrupt acknowledgement until the next real prompt could have crossed it.
-    const receipt = Promise.withResolvers();
+    const receipt = Promise.withResolvers<Json>();
     const trial = new Workbench(
       ui.root,
       () => true,
@@ -282,10 +309,10 @@ exports.run = async () => {
       trial.callback(owner, {id: 6, prompt: 1, kind: 'debug', question: 'Browse[1]>', segment: 'værdi', scope})
     );
     // A stop is shared only from the focused, visible pane, and VS Code moves focus asynchronously.
-    const focused = pane =>
+    const focused = (pane: Json) =>
       pane.active && pane.visible
         ? Promise.resolve()
-        : new Promise((resolve, reject) => {
+        : new Promise<void>((resolve, reject) => {
             const timer = setTimeout(() => {
               watch.dispose();
               reject(new Error('The debugger pane did not gain focus within 10 seconds.'));
@@ -302,7 +329,7 @@ exports.run = async () => {
     trial.invalidateApprovals();
     assert.notEqual(trial.debugStop.stop, paused.stop);
     assert.throws(() => paused.send('n'), /moved/);
-    trial.control = async (command, origin) => {
+    trial.control = async (command: unknown, origin: string) => {
       assert.equal(origin, 'agent');
       assert.deepEqual(command, {owner: 3, execution: 6, prompt: 1, frame: 2});
     };
@@ -343,7 +370,7 @@ exports.run = async () => {
     assert.equal(selectedStop.sourceVersion, beforeEdit.sourceVersion);
     assert.notEqual(beforeEdit.stop, selectedStop.stop);
     assert.equal(selectedStop.output, '42');
-    const surfaces = settings.inspect('sharedSurfaces').globalValue;
+    const surfaces = settings.inspect('sharedSurfaces')!.globalValue;
     try {
       await settings.update('sharedSurfaces', ['console', 'environment'], vscode.ConfigurationTarget.Global);
       assert.equal(trial.debugStop, undefined);
@@ -391,7 +418,7 @@ exports.run = async () => {
     assert.equal(folders.workingDirectory, undefined, 'a reply without a folder changes nothing');
     folders.update({count: 0, wd: 'D:/data'}, undefined, listed);
     assert.equal(folders.workingDirectory, 'D:/data');
-    const named = vscode.Uri.file(path.join(require('node:os').tmpdir(), `r4vs-host-${process.pid} it's æøå.R`));
+    const named = vscode.Uri.file(path.join(tmpdir(), `r4vs-host-${process.pid} it's æøå.R`));
     await vscode.workspace.fs.writeFile(named, Buffer.from('1\n'));
     try {
       const saved = await vscode.workspace.openTextDocument(named);
@@ -417,7 +444,7 @@ exports.run = async () => {
     const shower = new Workbench(ui.root, () => true);
     const script = vscode.window.createWebviewPanel('r4vs.data', 'script', vscode.ViewColumn.One);
     shower.panels.set(script, source);
-    const saved = vscode.Uri.file(path.join(require('node:os').tmpdir(), `r4vs-host-${process.pid}.png`));
+    const saved = vscode.Uri.file(path.join(tmpdir(), `r4vs-host-${process.pid}.png`));
     await vscode.workspace.fs.writeFile(saved, Buffer.from('89504e470d0a1a0a', 'hex'));
     try {
       const fileTabs = () =>
@@ -425,15 +452,15 @@ exports.run = async () => {
           .flatMap(group => group.tabs)
           .filter(tab => tab.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith('r4vs.file'));
       // Tab groups update after the panel opens or closes.
-      const tabs = count =>
-        new Promise(resolve => {
+      const tabs = (count: number) =>
+        new Promise<vscode.Tab[]>(resolve => {
           const check = () => fileTabs().length === count && (watch.dispose(), resolve(fileTabs()));
           const watch = vscode.window.tabGroups.onDidChangeTabs(check);
           check();
         });
       shower.showFile(saved, source);
       assert.deepEqual(
-        (await tabs(1)).map(tab => [tab.label, tab.group.viewColumn]),
+        (await tabs(1)).map((tab: Json) => [tab.label, tab.group.viewColumn]),
         [[path.basename(saved.fsPath), script.viewColumn]]
       );
       shower.showFile(saved, source);
@@ -479,7 +506,7 @@ exports.run = async () => {
     assert.throws(() => viewer.fullTableRequest(), /Refresh/);
     assert.equal(previous.search, 'old');
     assert.deepEqual(previous.columns[0].cells, ['old']);
-    pending = Promise.withResolvers();
+    pending = Promise.withResolvers<Json>();
     pending.resolve({table: {...table, names: ['2'], columns: [{name: 'x', kind: 'character', cells: ['new']}]}});
     await viewer.refreshTable(panel, doc, request);
     const skipped = viewer.generation;
@@ -496,7 +523,7 @@ exports.run = async () => {
     assert.equal(viewer.fullTableRequest().search, 'new');
     assert.equal(current.search, 'new');
     assert.deepEqual(current.columns[0].cells, ['new']);
-    pending = Promise.withResolvers();
+    pending = Promise.withResolvers<Json>();
     const obsolete = viewer.refreshTable(panel, doc, request);
     viewer.applySelection(table, selection);
     pending.reject(new Error('late failure'));
@@ -542,7 +569,7 @@ exports.run = async () => {
   assert.equal(ui.binding('x').sample, '42');
   assert.ok(!('sample' in ui.inspect('environment').objects[1]));
   assert.equal(ui.binding('model').kind, 'lm');
-  const deferred = Promise.withResolvers();
+  const deferred = Promise.withResolvers<Json>();
   const old = ui.expand('model', () => deferred.promise, 'agent');
   assert.equal(ui.inspect('environment').expanded, 'model');
   assert.throws(() => ui.checkObject('unlisted'), /unavailable/);
@@ -573,7 +600,7 @@ exports.run = async () => {
     {type: 'error', text: 'ø'}
   ]);
   assert.deepEqual(
-    ui.inspect('history').commands.map(c => c.origin),
+    ui.inspect('history').commands.map((c: Json) => c.origin),
     ['agent', 'user']
   );
   for (let id = 3; id <= 105; id++) ui.log({...command, id, text: 'x <- ' + id});
@@ -624,13 +651,13 @@ exports.run = async () => {
     );
     assert.equal(ui.plotId, largePlot);
     // An earlier page of a run has no image until it is drawn. Sharing draws it first.
-    const renders = [];
-    let draw = Promise.withResolvers();
+    const renders: Json[] = [];
+    let draw = Promise.withResolvers<Json>();
     const pages = new Workbench(
       ui.root,
       () => true,
       undefined,
-      command => {
+      (command: Json) => {
         renders.push(command.render);
         return draw.promise;
       }
@@ -651,7 +678,7 @@ exports.run = async () => {
       assert.equal(Buffer.from(drawn.content[1].data).toString(), 'p1');
       assert.deepEqual(renders, [{plot: 'p1', width: 7, height: 5, scale: 1, pane: false}]);
       assert.equal(JSON.parse(drawn.content[0].value).page, 1, 'the shared page is now selected');
-      draw = Promise.withResolvers();
+      draw = Promise.withResolvers<Json>();
       pages.update(
         {count: 0, pages: ['p3'], plot: 'p4', render: {width: 7, height: 5, scale: 1, colors: null}},
         Buffer.from('p4'),
@@ -666,7 +693,7 @@ exports.run = async () => {
       draw.resolve({count: 0, image: Buffer.from('p3'), render: {width: 7, height: 5}});
       await assert.rejects(stale, /plot has changed. Nothing was shared/);
       // Sharing, approval or the session can change while drawing. Nothing is shared or selected then.
-      draw = Promise.withResolvers();
+      draw = Promise.withResolvers<Json>();
       pages.update(
         {count: 0, pages: ['p6'], plot: 'p7', render: {width: 7, height: 5, scale: 1, colors: null}},
         Buffer.from('p7'),
@@ -689,11 +716,12 @@ exports.run = async () => {
       assert.equal(JSON.parse(drawn.content[0].value).note, undefined);
     } finally {
       pagePanel.dispose();
-      // Closing the side panel can leave focus outside the workbench, which status requires.
+      // Status requires the workbench. VS Code may have shown an edited draft in front of it.
       await vscode.commands.executeCommand('workbench.action.focusFirstEditorGroup');
+      await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(fixture));
       // The active tab is reported after the panel closes.
       const settled = Date.now() + 5000;
-      while (vscode.window.tabGroups.activeTabGroup.activeTab?.input?.viewType !== 'r4vs.workbench') {
+      while ((vscode.window.tabGroups.activeTabGroup.activeTab?.input as Json)?.viewType !== 'r4vs.workbench') {
         assert.ok(Date.now() < settled, 'The workbench tab did not become active');
         await new Promise(resolve => setImmediate(resolve));
       }
@@ -705,7 +733,7 @@ exports.run = async () => {
     assert.equal(current.rVersions, undefined, 'and the paths of installed R');
     assert.notEqual(current.revision, revision);
     await assert.rejects(
-      vscode.lm.invokeTool('r4vs_execute', {
+      invoke('r4vs_execute', {
         input: {session, revision: current.revision, create: 'new_model', code: 'new_model <- 42'},
         toolInvocationToken: undefined
       }),
@@ -721,7 +749,7 @@ exports.run = async () => {
     await assert.rejects(runSelection({source: 1, revision: current.revision}), /Sharing disabled/);
     await assert.rejects(inspect({surface: 'plot', plot: 1}), /Sharing disabled/);
     await assert.rejects(
-      vscode.lm.invokeTool('r4vs_export_plot', {
+      invoke('r4vs_export_plot', {
         input: {session, plot: 1, format: 'png', width: 800, height: 600, path: 'figures/plot.png'},
         toolInvocationToken: undefined
       }),
@@ -731,7 +759,7 @@ exports.run = async () => {
   } finally {
     await settings.update('sharedSurfaces', undefined, vscode.ConfigurationTarget.Global);
   }
-  await assert.rejects(vscode.commands.executeCommand('r4vs.start'), /already running/);
+  await assert.rejects(Promise.resolve(vscode.commands.executeCommand('r4vs.start')), /already running/);
   const app = vscode.Uri.file(path.join(path.dirname(fixture), 'app.R'));
   await vscode.commands.executeCommand('vscode.open', app, {preview: false});
   const idle = (await status()).shiny;
@@ -752,15 +780,15 @@ exports.run = async () => {
   const launch = async () => {
     await vscode.commands.executeCommand('r4vs.runApp');
     assert.equal(placement(), beforeLaunch);
-    assert.ok(source.tabs.some(tab => tab.input?.uri?.toString() === app.toString()));
+    assert.ok(source.tabs.some(tab => (tab.input as Json)?.uri?.toString() === app.toString()));
     const browser = vscode.window.tabGroups.all.find(
-      g => !groups.has(g) && g.tabs.length === 1 && g.tabs[0].input == null
+      g => !groups.has(g) && g.tabs.length === 1 && g.tabs[0]!.input == null
     );
     assert.ok(browser, 'expected a separate browser group');
     return browser;
   };
-  const expectWindowClosed = async close => {
-    const closed = Promise.withResolvers();
+  const expectWindowClosed = async (close: () => Thenable<unknown>) => {
+    const closed = Promise.withResolvers<void>();
     const listener = vscode.window.tabGroups.onDidChangeTabGroups(() => {
       if (vscode.window.tabGroups.all.length === groups.size) closed.resolve();
     });
@@ -777,10 +805,10 @@ exports.run = async () => {
     const browser = await launch();
     await expectWindowClosed(() => vscode.window.tabGroups.close(browser));
     await vscode.commands.executeCommand('workbench.action.focusSecondEditorGroup');
-    assert.equal(vscode.window.tabGroups.activeTabGroup.activeTab?.input?.uri?.fsPath, fixture);
+    assert.equal((vscode.window.tabGroups.activeTabGroup.activeTab?.input as Json)?.uri?.fsPath, fixture);
     assert.equal((await status()).shiny.action, undefined, 'unrelated scripts cannot control a running app');
     await vscode.commands.executeCommand('workbench.action.focusFirstEditorGroup');
-    assert.equal(vscode.window.tabGroups.activeTabGroup.activeTab?.input?.uri?.toString(), app.toString());
+    assert.equal((vscode.window.tabGroups.activeTabGroup.activeTab?.input as Json)?.uri?.toString(), app.toString());
     const live = await status();
     assert.equal(live.session, session);
     assert.equal(live.busy, false);
@@ -788,7 +816,7 @@ exports.run = async () => {
     assert.equal(live.shiny.action, 'stop');
     assert.ok(!JSON.stringify(live).includes('127.0.0.1'));
     await assert.rejects(control('stop', idle.revision), /refresh Shiny status/);
-    await assert.rejects(vscode.commands.executeCommand('r4vs.runApp'), /Stop the current Shiny/);
+    await assert.rejects(Promise.resolve(vscode.commands.executeCommand('r4vs.runApp')), /Stop the current Shiny/);
   } finally {
     await vscode.commands.executeCommand('r4vs.stopApp');
   }
@@ -796,8 +824,8 @@ exports.run = async () => {
   try {
     await launch();
     await expectWindowClosed(() => vscode.commands.executeCommand('r4vs.stopApp'));
-    assert.ok(source.tabs.some(tab => tab.input?.uri?.toString() === app.toString()));
-    assert.ok(other.tabs.some(tab => tab.input?.uri?.fsPath === fixture));
+    assert.ok(source.tabs.some(tab => (tab.input as Json)?.uri?.toString() === app.toString()));
+    assert.ok(other.tabs.some(tab => (tab.input as Json)?.uri?.fsPath === fixture));
   } finally {
     await vscode.commands.executeCommand('r4vs.stopApp');
   }
@@ -809,7 +837,7 @@ exports.run = async () => {
     viewed = (await status()).preview;
     assert.ok(Date.now() < reopened, 'Missing reopened preview');
   } while (!viewed?.job || viewed.running);
-  const sleeping = vscode.lm.invokeTool('r4vs_execute', {
+  const sleeping = invoke('r4vs_execute', {
     input: {session, revision: (await status()).revision, code: 'Sys.sleep(3)'},
     toolInvocationToken: undefined
   });
@@ -824,19 +852,17 @@ exports.run = async () => {
   }
   // Stop in Chat cancels Copilot's tool call, which interrupts that call's own R request.
   const stop = new vscode.CancellationTokenSource();
-  const interrupted = vscode.lm
-    .invokeTool(
-      'r4vs_execute',
-      {
-        input: {session, revision: (await status()).revision, code: '#' + 'x'.repeat(1_000_000) + '\nSys.sleep(60)'},
-        toolInvocationToken: undefined
-      },
-      stop.token
-    )
-    .then(
-      result => result.content.map(part => part.value).join('\n'),
-      error => String(error)
-    );
+  const interrupted = invoke(
+    'r4vs_execute',
+    {
+      input: {session, revision: (await status()).revision, code: '#' + 'x'.repeat(1_000_000) + '\nSys.sleep(60)'},
+      toolInvocationToken: undefined
+    },
+    stop.token
+  ).then(
+    result => result.content.map((part: Json) => part.value).join('\n'),
+    error => String(error)
+  );
   try {
     const started = Date.now() + 5000;
     while (!(await status()).busy) assert.ok(Date.now() < started, 'R never became busy');
@@ -854,11 +880,11 @@ exports.run = async () => {
         'R did not return to idle after Stop: ' + JSON.stringify(after.operations)
       );
     } while (after.busy);
-    const next = await vscode.lm.invokeTool('r4vs_execute', {
+    const next = await invoke('r4vs_execute', {
       input: {session, revision: after.revision, code: 'cat("after interrupt")'},
       toolInvocationToken: undefined
     });
-    assert.match(next.content.map(part => part.value).join('\n'), /after interrupt/);
+    assert.match(next.content.map((part: Json) => part.value).join('\n'), /after interrupt/);
     await assert.rejects(inspect({surface: 'history', revision: after.revision}), /stale R revision/);
     const history = await inspect({surface: 'history', revision: (await status()).revision});
     const [latest] = JSON.parse(history.content[0].value).commands;
@@ -875,7 +901,7 @@ exports.run = async () => {
   await vscode.workspace.fs.writeFile(slow, Buffer.from('# Slow\n\n```{r}\nSys.sleep(60)\n```\n'));
   try {
     await vscode.commands.executeCommand('vscode.open', slow, {preview: false});
-    const waitFor = async (check, message) => {
+    const waitFor = async (check: (preview: Json) => boolean, message: string) => {
       const deadline = Date.now() + 15000;
       for (;;) {
         const current = (await status()).preview;
@@ -925,25 +951,23 @@ exports.run = async () => {
   await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(fixture), {preview: false});
   const running = await status();
   assert.ok(
-    Array.isArray(running.rVersions) && running.rVersions.filter(r => r.current).length === 1,
+    Array.isArray(running.rVersions) && running.rVersions.filter((r: Json) => r.current).length === 1,
     JSON.stringify(running.rVersions)
   );
-  await vscode.lm.invokeTool('r4vs_execute', {
+  await invoke('r4vs_execute', {
     input: {session: running.session, revision: running.revision, code: 'restart_marker <- 1'},
     toolInvocationToken: undefined
   });
-  const long = vscode.lm
-    .invokeTool('r4vs_execute', {
-      input: {session: running.session, revision: (await status()).revision, code: 'Sys.sleep(60)'},
-      toolInvocationToken: undefined
-    })
-    .then(
-      () => 'returned',
-      error => error.message
-    );
+  const long = invoke('r4vs_execute', {
+    input: {session: running.session, revision: (await status()).revision, code: 'Sys.sleep(60)'},
+    toolInvocationToken: undefined
+  }).then(
+    () => 'returned',
+    error => error.message
+  );
   const busyUntil = Date.now() + 5000;
   while (!(await status()).busy) assert.ok(Date.now() < busyUntil, 'R never became busy');
-  const restartTool = input => vscode.lm.invokeTool('r4vs_restart_session', {input, toolInvocationToken: undefined});
+  const restartTool = (input: Json) => invoke('r4vs_restart_session', {input, toolInvocationToken: undefined});
   await assert.rejects(restartTool({session: 'other'}), /session changed/);
   await assert.rejects(restartTool({session: running.session, path: fixture}), /no longer listed/);
   const restarted = JSON.parse((await restartTool({session: running.session})).content[0].value);
@@ -951,15 +975,18 @@ exports.run = async () => {
   const fresh = await status();
   assert.equal(fresh.session, restarted.session);
   assert.notEqual(fresh.session, running.session);
-  assert.deepEqual(fresh.rVersions.find(r => r.current)?.path, running.rVersions.find(r => r.current)?.path);
+  assert.deepEqual(
+    fresh.rVersions.find((r: Json) => r.current)?.path,
+    running.rVersions.find((r: Json) => r.current)?.path
+  );
   await assert.rejects(restartTool({session: running.session}), /session changed/);
-  const environment = await vscode.lm.invokeTool('r4vs_inspect', {
+  const environment = await invoke('r4vs_inspect', {
     input: {session: fresh.session, revision: fresh.revision, surface: 'environment'},
     toolInvocationToken: undefined
   });
   assert.doesNotMatch(environment.content[0].value, /restart_marker/);
   // History keeps the command that the restart stopped, marked as such.
-  const kept = await vscode.lm.invokeTool('r4vs_inspect', {
+  const kept = await invoke('r4vs_inspect', {
     input: {session: fresh.session, revision: fresh.revision, surface: 'history'},
     toolInvocationToken: undefined
   });
@@ -978,12 +1005,12 @@ exports.run = async () => {
   // its type with another editor or pinned the tab.
   const analysis = vscode.Uri.file(path.join(path.dirname(fixture), 'analysis.R'));
   const shinyApp = vscode.Uri.file(path.join(path.dirname(fixture), 'app.R'));
-  const tabsOf = (uri, kind) =>
+  const tabsOf = (uri: Json, kind: Json) =>
     vscode.window.tabGroups.all
       .flatMap(group => group.tabs)
-      .filter(tab => tab.input instanceof kind && tab.input.uri.toString() === uri.toString());
+      .filter(tab => tab.input instanceof kind && (tab.input as Json).uri.toString() === uri.toString());
   const workbenchConfig = vscode.workspace.getConfiguration('workbench');
-  const associations = workbenchConfig.inspect('editorAssociations').globalValue;
+  const associations = workbenchConfig.inspect('editorAssociations')!.globalValue;
   try {
     await vscode.window.showTextDocument(analysis, {preview: false});
     await workbenchConfig.update('editorAssociations', {'*.[rR]': 'default'}, vscode.ConfigurationTarget.Global);
@@ -1026,12 +1053,9 @@ exports.run = async () => {
       for (const kind of [vscode.TabInputText, vscode.TabInputCustom])
         await vscode.window.tabGroups.close(tabsOf(uri, kind), true);
   }
-  const foreign = vscode.Uri.file(path.resolve(__dirname, '../../../runtime/src/session.R'));
+  const foreign = vscode.Uri.file(path.resolve(import.meta.dirname, '../../../runtime/src/session.R'));
   await vscode.commands.executeCommand('vscode.open', foreign);
-  await assert.rejects(
-    vscode.lm.invokeTool('r4vs_session_status', {input: {}, toolInvocationToken: undefined}),
-    /original project/
-  );
+  await assert.rejects(invoke('r4vs_session_status', {input: {}, toolInvocationToken: undefined}), /original project/);
   const broken = await vscode.workspace.openTextDocument({content: '# før 🌊\r\nsum(2]] + 1'});
   const offset = '# før 🌊\nsum(2'.length;
   const finding = {version: broken.version, fix: {offset, found: ']', replacement: ')'}};
@@ -1044,4 +1068,4 @@ exports.run = async () => {
   });
   assert.equal(broken.getText(), '# før 🌊\r\nsum(2) + 1');
   console.log('R4VS host passed: workbench editor, failed start, live session, native tools, isolated Shiny');
-};
+}

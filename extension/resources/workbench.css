@@ -37,6 +37,8 @@ body {
   background: var(--bg);
   overflow: hidden;
 }
+/* Never anchor :has() on main or #editor. Every painted source line would restyle the whole
+   text field, one element per line. */
 main {
   display: grid;
   height: 100vh;
@@ -45,7 +47,7 @@ main {
   background: var(--bg);
   grid-template-rows: repeat(100, minmax(0, 1fr));
 }
-main:has(> #source > #data:not([hidden])) {
+main.grid {
   --default-left: 71;
 }
 #source {
@@ -93,11 +95,11 @@ main:has(> #source > #data:not([hidden])) {
 .split:is(:hover, :active, :focus-visible)::after {
   background: var(--vscode-focusBorder);
 }
-main:has(> #source > #data > .dataset > #expand-data[aria-pressed='true']) #source {
+main.expanded #source {
   grid-area: 1 / 1 / -1 / -1;
   z-index: 2;
 }
-main:has(> #source > #data > .dataset > #expand-data[aria-pressed='true']) > :not(#source) {
+main.expanded > :not(#source) {
   visibility: hidden;
 }
 section {
@@ -828,6 +830,7 @@ textarea {
 }
 #paint,
 #script,
+#selection,
 #gutter {
   position: absolute;
   inset: 0 0 0 38px;
@@ -853,6 +856,7 @@ textarea {
   background: color-mix(in srgb, var(--link) 25%, transparent);
 }
 #paint,
+#selection,
 #gutter {
   inset-block-end: auto;
   width: max-content;
@@ -861,8 +865,13 @@ textarea {
 }
 #editor {
   --outline: 0px;
+  isolation: isolate;
 }
-#editor:has(#outline:not([hidden])) {
+#chunk-bands,
+#selection {
+  z-index: -1;
+}
+#editor.outlined {
   --outline: clamp(110px, 26%, 220px);
 }
 #script {
@@ -958,6 +967,125 @@ textarea {
 #chunk-actions button:hover:enabled {
   color: var(--accent);
   background: linear-gradient(var(--vscode-toolbar-hoverBackground) 0 0) var(--raised);
+}
+#chunk-bands .running {
+  border-left: 2px solid var(--accent);
+}
+#selection {
+  color: transparent;
+}
+#selection mark {
+  color: transparent;
+  background: color-mix(in srgb, var(--link) 25%, transparent);
+}
+#selection .caret {
+  display: inline-block;
+  width: 0;
+  height: 1em;
+  vertical-align: text-bottom;
+  box-shadow: 0 0 0 0.5px var(--vscode-editorCursor-foreground, var(--fg));
+  animation: caret 1s step-end infinite;
+}
+#script:not(:focus) ~ #selection .caret {
+  display: none;
+}
+/* Animating opacity would put everything above the caret on its own GPU layer. */
+@keyframes caret {
+  50% {
+    visibility: hidden;
+  }
+}
+/* Results between lines. The field keeps the selection, #selection shows it. */
+#editor.spaced #script {
+  caret-color: transparent;
+}
+#editor.spaced #script::selection {
+  background: transparent;
+}
+#editor .space {
+  display: block;
+}
+#chunk-outputs {
+  position: absolute;
+  inset: 6px calc(var(--outline) + 14px) auto 38px;
+}
+#chunk-outputs section {
+  position: absolute;
+  inset-inline: 0;
+  padding: 4px 10px 10px 2px;
+}
+.output-head {
+  position: absolute;
+  z-index: 1;
+  inset: 2px 0 auto auto;
+  display: flex;
+  align-items: center;
+  height: 22px;
+  color: var(--dim);
+  background: var(--bg);
+}
+.output-head button {
+  width: 24px;
+  height: 100%;
+}
+.output-head svg {
+  width: 12px;
+  height: 12px;
+}
+.output-head [aria-expanded='true'] svg {
+  transform: rotate(180deg);
+}
+#chunk-outputs section:not(:has(.output-text, .output-plot)) {
+  height: 26px;
+}
+.output-views {
+  display: flex;
+  gap: 8px;
+  padding: 4px 140px 8px 0;
+  overflow: auto hidden;
+}
+.output-views button {
+  flex: none;
+  width: 98px;
+  height: 70px;
+  padding: 2px;
+  font-size: 11px;
+  border: 1px solid var(--line);
+}
+.output-views button[aria-pressed='true'] {
+  border-color: var(--accent);
+}
+.output-views img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.output-text {
+  max-height: 400px;
+  overflow: auto;
+}
+.output-text pre {
+  margin: 0;
+  font: var(--code);
+}
+section > .output-text:nth-child(2) {
+  padding-right: 60px;
+}
+.output-text .error {
+  margin-top: 6px;
+  padding: 4px 8px;
+  border-left: 2px solid currentColor;
+  background: var(--raised);
+}
+.output-plot {
+  display: grid;
+  place-items: center;
+  width: min(100%, 672px);
+  aspect-ratio: 7 / 5;
+  color: var(--dim);
+}
+#chunk-outputs .stale > :not(.output-head) {
+  opacity: 0.6;
 }
 #measure {
   position: absolute;
@@ -1109,7 +1237,7 @@ textarea {
   color: var(--vscode-errorForeground);
 }
 .c {
-  color: var(--vscode-descriptionForeground);
+  color: var(--dim);
   font-style: italic;
 }
 .n {
@@ -2166,7 +2294,7 @@ main.literate {
   --width: 48%;
 }
 @media (min-width: 561px) {
-  .literate:has(#viewer:not([hidden])) {
+  .literate.viewing {
     & #inspect,
     & #split-z {
       display: none;
@@ -2406,7 +2534,7 @@ main.literate {
     gap: 1px;
     background: var(--line);
   }
-  main:has(> #source > #data:not([hidden])) {
+  main.grid {
     grid-template-rows: 60fr 18fr 22fr;
   }
   #source {
@@ -2421,7 +2549,7 @@ main.literate {
   #output {
     grid-area: 3 / 2 / 4 / 3;
   }
-  .literate:has(#viewer:not([hidden])) {
+  .literate.viewing {
     grid-template-rows: 40fr 15fr 45fr;
     & #inspect {
       display: none;

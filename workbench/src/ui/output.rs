@@ -1,0 +1,583 @@
+//! Results of report chunks, shown under the chunk that ran like RStudio.
+use super::*;
+
+struct Plot {
+    id: String,
+    url: Option<String>,
+    // The theme it was drawn in. Another theme draws it again.
+    colors: Option<[u32; 2]>,
+    error: Option<String>,
+}
+
+impl Plot {
+    fn release(&mut self) {
+        if let Some(url) = self.url.take() {
+            let _ = web_sys::Url::revoke_object_url(&url);
+        }
+    }
+}
+
+impl Drop for Plot {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+struct Run {
+    // The host's command, unknown until it accepts a run submitted here.
+    command: Option<u32>,
+    session: String,
+    // The whole chunk as it ran.
+    code: String,
+}
+
+struct Output {
+    // The run without a result yet. Until it has one, the results shown keep their own run.
+    pending: Option<Run>,
+    shows: Option<Run>,
+    // UTF-16 offset of the opening fence. Edits above move it.
+    at: usize,
+    stale: bool,
+    text: String,
+    error: Option<String>,
+    plots: Vec<Plot>,
+    // The Console text comes first, then each plot.
+    shown: usize,
+    folded: bool,
+    height: i32,
+    view: HtmlElement,
+}
+
+impl Output {
+    fn console(&self) -> usize {
+        usize::from(!self.text.is_empty() || self.error.is_some())
+    }
+
+    fn status(&self) -> &'static str {
+        match (self.pending.is_some(), self.stale) {
+            (true, _) => "Running…",
+            (_, true) => "Chunk changed since this run",
+            _ => "",
+        }
+    }
+
+    fn label(&self) {
+        self.view
+            .class_list()
+            .toggle_with_force("stale", self.pending.is_some() || self.stale)
+            .unwrap();
+        if let Some(status) = self.view.query_selector("[role=status]").unwrap() {
+            status.set_text_content(Some(self.status()));
+        }
+    }
+
+    // Results replace the content at once. Until then the last ones stay readable.
+    fn draw(&mut self) {
+        let console = self.console();
+        let count = console + self.plots.len();
+        if count == 0 {
+            self.view.set_hidden(true);
+            self.view.set_inner_html("");
+            self.height = 0;
+            return;
+        }
+        let mut html = format!(
+            "<div class='output-head'><span role='status'>{}</span>\
+             <button data-output='fold' aria-expanded='{}' title='Expand or Collapse Output' \
+             aria-label='Output'><svg><use href='#i-chevron'/></svg></button>\
+             <button data-output='clear' title='Clear Output' aria-label='Clear output'>\
+             <svg><use href='#i-close'/></svg></button></div>",
+            self.status(),
+            !self.folded
+        );
+        if !self.folded {
+            if count > 1 {
+                html.push_str("<div class='output-views'>");
+                for i in 0..count {
+                    let plot = i.checked_sub(console);
+                    let name = plot.map_or("R Console".into(), |i| format!("Plot {}", i + 1));
+                    write!(
+                        html,
+                        "<button data-output='{i}' aria-pressed='{}' title='{name}'>{}</button>",
+                        i == self.shown,
+                        plot.map_or(name.clone(), |i| self.thumbnail(i))
+                    )
+                    .unwrap();
+                }
+                html.push_str("</div>");
+            }
+            match self.shown.checked_sub(console) {
+                None => {
+                    html.push_str("<div class='output-text' tabindex='0' role='group' aria-label='R Console'>");
+                    if !self.text.is_empty() {
+                        write!(html, "<pre>{}</pre>", escape(self.text.trim_end())).unwrap();
+                    }
+                    if let Some(error) = &self.error {
+                        write!(
+                            html,
+                            "<pre class='error'>{}</pre>",
+                            escape(error.trim_end())
+                        )
+                        .unwrap();
+                    }
+                    html.push_str("</div>");
+                }
+                Some(i) => html.push_str(&self.plot(i)),
+            }
+        }
+        self.view.set_inner_html(&html);
+        self.view.set_hidden(false);
+        self.label();
+        self.height = self.measure();
+    }
+
+    fn thumbnail(&self, i: usize) -> String {
+        match &self.plots[i].url {
+            Some(url) => format!("<img src='{url}' alt='Plot {}'>", i + 1),
+            None => format!("Plot {}", i + 1),
+        }
+    }
+
+    fn plot(&self, i: usize) -> String {
+        let plot = &self.plots[i];
+        match &plot.url {
+            Some(url) => format!(
+                "<img class='output-plot' src='{url}' alt='Plot {} of {}'>",
+                i + 1,
+                self.plots.len()
+            ),
+            None => format!(
+                "<div class='output-plot'>{}</div>",
+                escape(plot.error.as_deref().unwrap_or("Drawing plot…"))
+            ),
+        }
+    }
+
+    // Replaces one plot. The text beside it keeps its scroll position, selection and focus.
+    fn redraw(&mut self, i: usize) {
+        if self.folded {
+            return;
+        }
+        let at = i + self.console();
+        let find = |query: &str| self.view.query_selector(query).unwrap();
+        if let Some(button) = find(&format!(".output-views [data-output='{at}']")) {
+            button.set_inner_html(&self.thumbnail(i));
+        }
+        if at == self.shown
+            && let Some(plot) = find(".output-plot")
+        {
+            plot.set_outer_html(&self.plot(i));
+        }
+        // A broken fence hides the results, which then have no height to measure.
+        if !self.view.hidden() {
+            self.height = self.measure();
+        }
+    }
+
+    // Whole pixels, like the space made for it between the lines.
+    fn measure(&self) -> i32 {
+        let style = self.view.style();
+        style.remove_property("height").unwrap();
+        let height = self.view.offset_height();
+        style
+            .set_property("height", &format!("{height}px"))
+            .unwrap();
+        height
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Outputs {
+    list: Vec<Output>,
+    // One plot is drawn at a time, so a run waits for at most one.
+    drawing: bool,
+    colors: Option<[u32; 2]>,
+}
+
+impl Ui {
+    /// Marks the chunk holding this byte as running, before the host answers.
+    pub(super) fn chunk_started(&mut self, byte: usize, command: Option<u32>) {
+        let Some(block) = self.source.block(byte) else {
+            return;
+        };
+        let at = self.source.offset(block.start);
+        let code = self.source.text[block].to_owned();
+        let session = self.session.clone();
+        let pending = Some(Run {
+            command,
+            session,
+            code,
+        });
+        if let Some(output) = self.outputs.list.iter_mut().find(|o| o.at == at) {
+            output.pending = pending;
+            output.label();
+        } else {
+            let layer = el("chunk-outputs");
+            let view: HtmlElement = layer
+                .owner_document()
+                .unwrap()
+                .create_element("section")
+                .unwrap()
+                .unchecked_into();
+            view.set_hidden(true);
+            // Tab and screen readers meet results in the order of the report.
+            let index = self.outputs.list.partition_point(|o| o.at < at);
+            let next = self.outputs.list.get(index).map(|o| o.view.as_ref());
+            layer.insert_before(&view, next).unwrap();
+            let output = Output {
+                pending,
+                shows: None,
+                at,
+                stale: false,
+                text: String::new(),
+                error: None,
+                plots: Vec::new(),
+                shown: 0,
+                folded: false,
+                height: 0,
+                view,
+            };
+            self.outputs.list.insert(index, output);
+        }
+        self.draw_source();
+    }
+
+    /// The host accepted the run submitted here, or another view or Copilot started one.
+    pub(super) fn chunk_run(&mut self, id: u32, version: u32, start: u32, submitted: bool) {
+        if submitted {
+            let mut runs = self.outputs.list.iter_mut().flat_map(|o| &mut o.pending);
+            if let Some(run) = runs.find(|run| run.command.is_none()) {
+                run.command = Some(id);
+            }
+        } else if version == self.version && !self.pending {
+            self.chunk_started(self.source.byte(start), Some(id));
+        }
+    }
+
+    pub(super) fn chunk_result(
+        &mut self,
+        id: u32,
+        text: String,
+        error: Option<String>,
+        plots: Vec<String>,
+    ) {
+        let waits = |o: &&mut Output| o.pending.as_ref().is_some_and(|r| r.command == Some(id));
+        let Some(output) = self.outputs.list.iter_mut().find(waits) else {
+            return;
+        };
+        output.shows = output.pending.take();
+        output.text = text;
+        output.error = error;
+        output.folded = false;
+        output.plots = plots
+            .into_iter()
+            .map(|id| Plot {
+                id,
+                url: None,
+                colors: None,
+                error: None,
+            })
+            .collect();
+        // An error matters most, then the newest plot.
+        output.shown = if output.error.is_some() {
+            0
+        } else {
+            (output.console() + output.plots.len()).saturating_sub(1)
+        };
+        output.draw();
+        let at = output.at;
+        self.place_outputs();
+        self.show_output(at);
+        self.publish_selection(assistance::selection());
+        self.draw_next_plot();
+    }
+
+    /// Ends runs that will not report a result. None ends every one.
+    pub(super) fn chunk_ended(&mut self, command: Option<Option<u32>>) {
+        self.outputs.list.retain_mut(|output| {
+            let ends = |run: &Run| command.is_none_or(|id| id == run.command);
+            if output.pending.as_ref().is_some_and(ends) {
+                output.pending = None;
+                output.label();
+            }
+            let keep = output.pending.is_some() || output.shows.is_some();
+            if !keep {
+                output.view.remove();
+            }
+            keep
+        });
+        self.place_outputs();
+        self.draw_source();
+        self.publish_selection(assistance::selection());
+    }
+
+    /// R ended with its plots. Images already drawn stay.
+    pub(super) fn chunks_offline(&mut self) {
+        for output in &mut self.outputs.list {
+            for i in 0..output.plots.len() {
+                let plot = &mut output.plots[i];
+                if plot.url.is_none() && plot.error.is_none() {
+                    plot.error = Some("R ended before this plot was drawn.".into());
+                    output.redraw(i);
+                }
+            }
+        }
+        self.chunk_ended(None);
+    }
+
+    pub(super) fn running_chunk(&self) -> Option<usize> {
+        let output = self.outputs.list.iter().find(|o| o.pending.is_some())?;
+        Some(self.source.row(self.source.byte(output.at as u32)))
+    }
+
+    /// The run whose results the chunk at this byte shows, and whether the chunk changed since.
+    pub(super) fn chunk_output(&self, byte: usize) -> Option<(u32, bool)> {
+        let at = self.source.offset(self.source.block(byte)?.start);
+        let output = self.outputs.list.iter().find(|o| o.at == at)?;
+        if output.pending.is_some() {
+            return None;
+        }
+        Some((output.shows.as_ref()?.command?, output.stale))
+    }
+
+    pub(super) fn move_outputs(&mut self, edit: crate::source::Edit) {
+        if self.outputs.list.is_empty() {
+            return;
+        }
+        self.outputs.list.retain_mut(|output| {
+            if output.at >= edit.to {
+                output.at = output.at + edit.end - edit.to;
+            } else if output.at >= edit.from {
+                output.view.remove();
+                return false;
+            }
+            true
+        });
+        self.place_outputs();
+    }
+
+    // Finds the row above each result and moves the text below it down.
+    fn place_outputs(&mut self) {
+        let line = assistance::line_height();
+        let mut gaps = super::super::Gaps::default();
+        for output in &mut self.outputs.list {
+            let start = self.source.byte(output.at as u32);
+            // A broken fence hides the results until it is whole again.
+            let block = self.source.block(start).filter(|b| b.start == start);
+            output
+                .view
+                .set_hidden(block.is_none() || output.height == 0);
+            let Some(block) = block else { continue };
+            let code = output.shows.as_ref().map(|run| run.code.as_str());
+            let stale = code.is_some_and(|code| self.source.text[block.clone()] != *code);
+            if stale != output.stale {
+                output.stale = stale;
+                output.label();
+            }
+            if output.height == 0 {
+                continue;
+            }
+            let row = self.source.row(block.end - 1);
+            let top = (row as i32 + 1) * line + gaps.before(row);
+            output
+                .view
+                .style()
+                .set_property("top", &format!("{top}px"))
+                .unwrap();
+            gaps.0.push((row, output.height));
+        }
+        self.set_gaps(gaps);
+    }
+
+    pub(super) fn resize_outputs(&mut self) {
+        let mut changed = false;
+        for output in &mut self.outputs.list {
+            if output.height > 0 && !output.view.hidden() {
+                let height = output.measure();
+                changed |= height != output.height;
+                output.height = height;
+            }
+        }
+        if changed {
+            self.place_outputs();
+        }
+    }
+
+    // Scrolls results into view while the chunk's first line stays visible.
+    fn show_output(&mut self, at: usize) {
+        let Some(output) = self.outputs.list.iter().find(|o| o.at == at) else {
+            return;
+        };
+        let bottom = output.view.offset_top() + output.height;
+        let row = self.source.row(self.source.byte(at as u32));
+        self.reveal(row, bottom);
+    }
+
+    pub(super) fn recolor_outputs(&mut self, colors: Option<[u32; 2]>) {
+        self.outputs.colors = colors;
+        self.draw_next_plot();
+    }
+
+    // The visible plot of each chunk first, then the thumbnails.
+    pub(super) fn draw_next_plot(&mut self) {
+        if self.outputs.drawing || !self.ready || self.queue.is_some() || self.submitted.is_some() {
+            return;
+        }
+        let colors = self.outputs.colors;
+        let next = |visible: bool| {
+            self.outputs.list.iter().find_map(|output| {
+                let run = output
+                    .shows
+                    .as_ref()
+                    .filter(|r| r.session == self.session)?;
+                let console = output.console();
+                output
+                    .plots
+                    .iter()
+                    .enumerate()
+                    .find(|(i, plot)| {
+                        plot.error.is_none()
+                            && (plot.url.is_none() || plot.colors != colors)
+                            && (!visible || i + console == output.shown)
+                    })
+                    .map(|(_, plot)| (run.command, &plot.id))
+            })
+        };
+        let Some((Some(id), plot)) = next(true).or_else(|| next(false)) else {
+            return;
+        };
+        let ratio = web_sys::window().unwrap().device_pixel_ratio();
+        // knitr's default figure is 7 × 5 inches.
+        let width = f64::from((el("chunk-outputs").client_width() - 24).clamp(140, 672));
+        send(Action::ChunkPlot {
+            id,
+            plot,
+            session: &self.session,
+            width: (width * ratio).round() as u32,
+            height: (width * 5.0 / 7.0 * ratio).round() as u32,
+            scale: ratio,
+            colors,
+        });
+        self.outputs.drawing = true;
+    }
+
+    pub(super) fn chunk_plot(&mut self, reply: Drawn) {
+        self.outputs.drawing = false;
+        let colors = reply.colors;
+        let mut url = reply.png;
+        if let Some(output) = self.outputs.list.iter_mut().find(|o| {
+            o.shows
+                .as_ref()
+                .is_some_and(|r| r.command == Some(reply.id))
+        }) && let Some(i) = output.plots.iter().position(|p| p.id == reply.plot)
+        {
+            let plot = &mut output.plots[i];
+            if url.is_some() {
+                plot.release();
+                plot.url = url.take();
+                plot.colors = colors;
+            } else if !reply.busy {
+                plot.error = Some(reply.error.unwrap_or_default());
+            }
+            if !reply.busy {
+                output.redraw(i);
+                self.place_outputs();
+            }
+        }
+        if let Some(url) = url {
+            let _ = web_sys::Url::revoke_object_url(&url);
+        }
+        // A busy R draws again when it is ready.
+        if !reply.busy {
+            self.draw_next_plot();
+        }
+    }
+
+    fn output_action(&mut self, view: &HtmlElement, action: &str) {
+        let Some(index) = self.outputs.list.iter().position(|o| o.view == *view) else {
+            return;
+        };
+        let output = &mut self.outputs.list[index];
+        if action == "clear" {
+            if output.pending.is_some() {
+                return;
+            }
+            output.view.remove();
+            self.outputs.list.remove(index);
+            focus("script");
+        } else {
+            if action == "fold" {
+                output.folded = !output.folded;
+            } else if let Ok(shown) = action.parse() {
+                output.shown = shown;
+            }
+            output.draw();
+            output.focus(action);
+        }
+        self.place_outputs();
+        self.publish_selection(assistance::selection());
+        self.draw_next_plot();
+    }
+}
+
+impl Output {
+    fn focus(&self, action: &str) {
+        if let Ok(Some(button)) = self
+            .view
+            .query_selector(&format!("[data-output='{action}']"))
+        {
+            let _ = button.unchecked_into::<HtmlElement>().focus();
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct Drawn {
+    id: u32,
+    plot: String,
+    png: Option<String>,
+    colors: Option<[u32; 2]>,
+    error: Option<String>,
+    #[serde(default)]
+    busy: bool,
+}
+
+pub(super) fn mount() {
+    let layer = el("chunk-outputs");
+    listen(&layer, "click", |e: MouseEvent| {
+        let target = e.target().unwrap().unchecked_into::<web_sys::Element>();
+        let Some(button) = target.closest("[data-output]").unwrap() else {
+            return;
+        };
+        let action = button.get_attribute("data-output").unwrap();
+        let view: HtmlElement = button.closest("section").unwrap().unwrap().unchecked_into();
+        UI.with_borrow_mut(|ui| ui.output_action(&view, &action));
+    });
+    // Results lie above the text field. Scroll the report once their own text is at its end.
+    listen(&layer, "wheel", |e: web_sys::WheelEvent| {
+        let target = e.target().unwrap().unchecked_into::<web_sys::Element>();
+        // Sideways scrolling and zoom keep their native meaning.
+        if e.ctrl_key() || e.shift_key() || e.delta_x().abs() > e.delta_y().abs() {
+            return;
+        }
+        let down = e.delta_y() > 0.0;
+        if let Some(text) = target.closest(".output-text").unwrap() {
+            let end = text.scroll_height() - text.client_height();
+            if if down {
+                text.scroll_top() < end - 1
+            } else {
+                text.scroll_top() > 0
+            } {
+                return;
+            }
+        }
+        let script = el("script");
+        let lines = if e.delta_mode() == 1 {
+            f64::from(assistance::line_height())
+        } else {
+            1.0
+        };
+        script.set_scroll_top(script.scroll_top() + (e.delta_y() * lines) as i32);
+        e.prevent_default();
+    });
+}

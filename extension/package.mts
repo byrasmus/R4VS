@@ -1,19 +1,20 @@
 // Build a local preview from named inputs only. Never publish or modify an R library.
-const fs = require('node:fs');
-const path = require('node:path');
-const {execSync, execFileSync} = require('node:child_process');
-const {tmpdir} = require('node:os');
-const manifest = require('./package.json');
+import fs from 'node:fs';
+import path from 'node:path';
+import {execSync, execFileSync} from 'node:child_process';
+import {tmpdir} from 'node:os';
+const manifest = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, 'package.json'), 'utf8'));
 const [codec, output] = process.argv.slice(2);
 if (!codec || !path.isAbsolute(codec) || !output || !path.isAbsolute(output) || !output.endsWith('.vsix'))
   throw new Error('Provide absolute paths to a reviewed jsonlite package directory and a new .vsix file.');
 
 const win = process.platform === 'win32';
-const alpine = process.platform === 'linux' && !process.report.getReport().header.glibcVersionRuntime;
+const alpine =
+  process.platform === 'linux' && !('glibcVersionRuntime' in (process.report.getReport() as {header: object}).header);
 const target = (alpine ? 'alpine' : process.platform) + '-' + process.arch;
 const stage = fs.mkdtempSync(path.join(tmpdir(), 'r4vs-vsix-'));
 try {
-  function copy(file, source = path.join(__dirname, file)) {
+  function copy(file: string, source = path.join(import.meta.dirname, file)) {
     const dest = path.join(stage, file);
     fs.mkdirSync(path.dirname(dest), {recursive: true});
     fs.copyFileSync(source, dest, fs.constants.COPYFILE_EXCL);
@@ -24,12 +25,12 @@ try {
   manifest.publisher = 'r4vs-local';
   manifest.files = ['LICENSE', 'out/**', 'resources/**', 'node_modules/@xterm/**'];
   fs.writeFileSync(path.join(stage, 'package.json'), JSON.stringify(manifest, null, 2));
-  copy('LICENSE', path.join(__dirname, '../LICENSE'));
+  copy('LICENSE', path.join(import.meta.dirname, '../LICENSE'));
   copy('README.md');
-  for (const file of ['host.js', 'workbench.css', 'live-r.instructions.md', 'icon.png', 'activity-icon.svg'])
+  for (const file of ['workbench.css', 'live-r.instructions.md', 'icon.png', 'activity-icon.svg'])
     copy('resources/' + file);
-  for (const file of fs.readdirSync(path.join(__dirname, 'src'))) {
-    if (file.endsWith('.ts')) copy('out/' + file.replace(/\.ts$/, '.js'));
+  for (const file of fs.readdirSync(path.join(import.meta.dirname, 'src'))) {
+    if (/\.m?ts$/.test(file) && !file.endsWith('.d.ts')) copy('out/' + file.replace(/ts$/, 'js'));
   }
   copy('out/r4vs_ui.js');
   copy('out/r4vs_ui_bg.wasm');

@@ -1,20 +1,20 @@
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const {spawn} = require('node:child_process');
-const {once} = require('node:events');
-const {createInterface} = require('node:readline');
-const {join} = require('node:path');
-const {mkdtemp, rm, writeFile} = require('node:fs/promises');
-const {tmpdir} = require('node:os');
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {createInterface} from 'node:readline';
+import {join} from 'node:path';
+import {mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
 
 const binary = join(
-  process.env.R4VS_TEST_OUT || join(__dirname, '../out'),
+  process.env.R4VS_TEST_OUT || join(import.meta.dirname, '../out'),
   process.platform === 'win32' ? 'r4vs-runtime.exe' : 'r4vs-runtime'
 );
 
 test('isolated Shiny opens the selected app and closes its loopback listener on Stop', {timeout: 30000}, async t => {
   const child = spawn(binary, ['--shiny'], {
-    cwd: join(__dirname, '../../fixtures'),
+    cwd: join(import.meta.dirname, '../../fixtures'),
     stdio: ['pipe', 'pipe', 'inherit']
   });
   t.signal.addEventListener('abort', () => child.stdin.end());
@@ -32,7 +32,7 @@ test('isolated Shiny opens the selected app and closes its loopback listener on 
     child.stdin.end();
     assert.equal((await exited)[0], 0);
   }
-  await assert.rejects(fetch(url, {signal: AbortSignal.timeout(3000)}), e => e.cause?.code === 'ECONNREFUSED');
+  await assert.rejects(fetch(url, {signal: AbortSignal.timeout(3000)}), (e: any) => e.cause?.code === 'ECONNREFUSED');
 });
 
 test('app output cannot impersonate the launch callback after a startup error', {timeout: 15000}, async t => {

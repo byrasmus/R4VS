@@ -378,12 +378,29 @@ impl Source {
         let suffix = old_len - stop;
         let from = self.offset(prefix);
         let to = self.offset(stop);
+        // Chunks often open alike, so cutting or pasting one can match a few lines too far down.
+        // Report the equal change at the fence, where the chunk and its results begin.
+        let slide = self
+            .block(prefix)
+            .map(|block| block.start)
+            .filter(|&start| {
+                let shared = &old.as_bytes()[start..prefix];
+                let change = if stop == prefix {
+                    &text.as_bytes()[..text.len() - suffix]
+                } else {
+                    &old.as_bytes()[..stop]
+                };
+                (stop == prefix || text.len() - suffix == prefix)
+                    && change.len() >= prefix + shared.len()
+                    && change.ends_with(shared)
+            })
+            .map_or(0, |start| from - self.offset(start));
         self.text = text;
         self.rescan(old_len, prefix, suffix);
         Some(Edit {
-            from,
-            to,
-            end: self.offset(self.text.len() - suffix),
+            from: from - slide,
+            to: to - slide,
+            end: self.offset(self.text.len() - suffix) - slide,
         })
     }
 
@@ -522,6 +539,19 @@ impl Source {
         let code = self.text[from..to].trim_end_matches('\n');
         let caret = before.len() + 7;
         Some((format!("{before}```{{r}}\n{code}\n```{after}"), caret))
+    }
+
+    pub fn row_bytes(&self, rows: Range<usize>) -> Option<Range<usize>> {
+        let end = self.lines.get(rows.end).map_or(self.text.len(), |l| l.byte);
+        Some(self.lines.get(rows.start)?.byte..end)
+    }
+
+    // The chunk holding this byte, from its opening to its closing fence.
+    pub fn block(&self, byte: usize) -> Option<Range<usize>> {
+        self.blocks
+            .get(self.blocks.partition_point(|r| r.end <= byte))
+            .filter(|r| r.start <= byte)
+            .cloned()
     }
 
     // The rows from opening to closing fence of each chunk in view, in any language.
@@ -1991,6 +2021,47 @@ mod tests {
         assert_eq!(hint.choices[0].0, "width = ");
         s.libraries[0].attached = true;
         assert_eq!(read(&mut s, "customFunc(").unwrap().detail, "Width in cm");
+    }
+
+    #[test]
+    fn results_bind_to_the_whole_chunk_and_its_rows() {
+        let mut s = Source {
+            literate: true,
+            ..Source::default()
+        };
+        s.update("æ\n```{r}\nx\n```\nslut\n```{r}\ny".into());
+        let chunk = s.block(s.text.find("{r}").unwrap()).unwrap();
+        assert_eq!(s.text[chunk.clone()].trim_end(), "```{r}\nx\n```");
+        assert_eq!(s.block(chunk.start), Some(chunk.clone()));
+        assert_eq!(s.block(0), None);
+        assert_eq!(s.block(s.text.find("slut").unwrap()), None);
+        assert_eq!(&s.text[s.row_bytes(0..1).unwrap()], "æ\n");
+        assert_eq!(s.row_bytes(4..99).unwrap().end, s.text.len());
+        assert_eq!(s.row_bytes(99..100), None);
+    }
+
+    #[test]
+    fn a_cut_or_pasted_chunk_is_one_change_at_its_fence() {
+        let mut s = Source {
+            literate: true,
+            ..Source::default()
+        };
+        let (a, b) = ("```{r}\næ(1)\n```\n\n", "```{r}\n2\n```\n");
+        let len = a.encode_utf16().count();
+        s.update(format!("ø\n{a}{b}"));
+        let cut = s.update(format!("ø\n{b}")).unwrap();
+        assert_eq!((cut.from, cut.to, cut.end), (2, 2 + len, 2));
+        let paste = s.update(format!("ø\n{a}{b}")).unwrap();
+        assert_eq!((paste.from, paste.to, paste.end), (2, 2, 2 + len));
+        assert_eq!(s.inserted(paste), a);
+        // A copy pasted below its chunk is the new one.
+        s.update(format!("{a}Tekst\n"));
+        let copy = s.update(format!("{a}{a}Tekst\n")).unwrap();
+        assert_eq!((copy.from, copy.to, copy.end), (len, len, 2 * len));
+        s.update(format!("ø\n{a}{b}"));
+        // A change inside a chunk stays there.
+        let edit = s.update(format!("ø\n{a}{}", b.replace('2', "22"))).unwrap();
+        assert_eq!((edit.from, edit.to), (2 + len + 8, 2 + len + 8));
     }
 
     #[test]

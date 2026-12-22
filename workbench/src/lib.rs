@@ -902,9 +902,58 @@ fn toggle_comment(text: &str, start: usize, end: usize) -> (Range<usize>, String
     (first..last, replaced, selection)
 }
 
+/// Space for chunk results between Source lines, as the row above and its height in pixels.
+#[derive(Default, Clone, PartialEq, Debug)]
+struct Gaps(Vec<(usize, i32)>);
+
+impl Gaps {
+    /// The space above a row.
+    fn before(&self, row: usize) -> i32 {
+        let above = self.0.iter().take_while(|(above, _)| *above < row);
+        above.map(|(_, height)| height).sum()
+    }
+
+    /// The row at a height. A point in a gap belongs to the nearer row.
+    fn row_at(&self, y: i32, line: i32) -> usize {
+        let mut space = 0;
+        for (row, height) in &self.0 {
+            let top = (*row as i32 + 1) * line + space;
+            if y < top {
+                break;
+            }
+            if y < top + height {
+                return row + usize::from(y >= top + height / 2);
+            }
+            space += height;
+        }
+        ((y - space).max(0) / line) as usize
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gaps_keep_rows_and_heights_consistent() {
+        let gaps = Gaps(vec![(2, 100), (4, 30)]);
+        assert_eq!(
+            [0, 2, 3, 4, 5].map(|row| gaps.before(row)),
+            [0, 0, 100, 100, 130]
+        );
+        for row in 0..9 {
+            let top = row as i32 * 20 + gaps.before(row);
+            assert_eq!(
+                (gaps.row_at(top, 20), gaps.row_at(top + 19, 20)),
+                (row, row)
+            );
+        }
+        assert_eq!((gaps.row_at(60, 20), gaps.row_at(110, 20)), (2, 3));
+        assert_eq!(
+            (gaps.row_at(-5, 20), Gaps::default().row_at(45, 20)),
+            (0, 2)
+        );
+    }
     #[test]
     fn sizes_convert_between_units_at_the_resolution() {
         for unit in ["px", "in", "cm"] {

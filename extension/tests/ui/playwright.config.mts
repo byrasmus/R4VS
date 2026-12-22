@@ -1,7 +1,7 @@
-const {defineConfig} = require('@playwright/test');
-const {mkdtempSync, rmSync} = require('node:fs');
-const {tmpdir} = require('node:os');
-const {join} = require('node:path');
+import {defineConfig} from '@playwright/test';
+import {mkdtempSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 
 // Windows Chromium writes debug.log in its inherited working directory.
 const cwd = process.cwd();
@@ -12,7 +12,7 @@ process.once('exit', () => {
   rmSync(scratch, {recursive: true, force: true});
 });
 
-module.exports = defineConfig({
+export default defineConfig({
   reporter: 'dot',
   workers: 1,
   outputDir: join(scratch, 'results'),
@@ -22,6 +22,6 @@ module.exports = defineConfig({
   ignoreSnapshots: !!process.env.CI,
   use: {
     viewport: {width: 1024, height: 640},
-    reducedMotion: 'reduce'
+    contextOptions: {reducedMotion: 'reduce'}
   }
 });

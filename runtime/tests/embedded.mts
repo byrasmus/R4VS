@@ -1,13 +1,18 @@
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const {spawn} = require('node:child_process');
-const {once} = require('node:events');
-const {createInterface} = require('node:readline');
-const {mkdtempSync, readdirSync, rmSync} = require('node:fs');
-const {tmpdir} = require('node:os');
-const path = require('node:path');
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {createInterface} from 'node:readline';
+import {mkdtempSync, readdirSync, rmSync, watch} from 'node:fs';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import {createServer, type AddressInfo, type Socket} from 'node:net';
 
-const runtime = process.env.R4VS_RUNTIME;
+// Replies and messages are parsed JSON. The assertions check their shape.
+type Json = any;
+
+const runtime = process.env.R4VS_RUNTIME!;
+const probe = process.env.R4VS_PROBE!;
 const owner = 19;
 
 test('a late interrupt already in the pipe cannot stop the next execution', {timeout: 10000}, async t => {
@@ -24,22 +29,24 @@ test('a late interrupt already in the pipe cannot stop the next execution', {tim
     cat(readline("next"), "\\n", sep = "")
     .Call("r4vs_console", FALSE)
   })`;
-  const child = spawn(process.env.R4VS_PROBE, ['--vanilla', '--slave', '-e', start], {
+  const child = spawn(probe, ['--vanilla', '--slave', '-e', start], {
     env: {...process.env, R4VS_CALLBACK: 'a'.repeat(32)},
     windowsHide: true
   });
   const exited = once(child, 'close');
   t.signal.addEventListener('abort', () => child.kill());
   const lines = createInterface({input: child.stdout})[Symbol.asyncIterator]();
-  function control(epoch, line = '') {
+  // Node makes each pipe a socket, so the test can write where the supervisor would.
+  const controls = child.stderr as Socket;
+  function control(epoch: number, line = '') {
     const bytes = Buffer.from(line);
     const header = Buffer.alloc(8);
     header.writeUInt32LE(epoch, 0);
     header.writeUInt32LE(bytes.length, 4);
-    child.stderr.write(header);
-    if (bytes.length) child.stderr.write(bytes);
+    controls.write(header);
+    if (bytes.length) controls.write(bytes);
   }
-  async function until(pattern) {
+  async function until(pattern: RegExp) {
     for (;;) {
       const {done, value} = await lines.next();
       assert.ok(!done, 'Unexpected probe exit');
@@ -69,8 +76,8 @@ test('absent and incompatible callback hosts fail before ready and remove the pr
         env: {...process.env, TMPDIR: tmp, TEMP: tmp, TMP: tmp},
         windowsHide: true
       });
-      const records = [];
-      child.stdout.on('data', chunk => records.push(chunk));
+      const records: Buffer[] = [];
+      child.stdout.on('data', (chunk: Buffer) => records.push(chunk));
       child.stderr.resume();
       assert.equal((await once(child, 'close'))[0], 1);
       assert.deepEqual(records, []);
@@ -82,7 +89,7 @@ test('absent and incompatible callback hosts fail before ready and remove the pr
 });
 
 test('real R callbacks bind answers and interrupts to one execution', {timeout: 20000}, async t => {
-  const child = spawn(runtime, ['--callback-test', process.env.R4VS_PROBE], {
+  const child = spawn(runtime, ['--callback-test', probe], {
     windowsHide: true,
     stdio: ['pipe', 'pipe', 'inherit']
   });
@@ -97,17 +104,17 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
   try {
     const {session, ready, v} = await read();
     let id = 0;
-    function send(command, origin = 'user', target = session) {
+    function send(command: unknown, origin = 'user', target = session) {
       child.stdin.write(JSON.stringify({v, id: ++id, session: target, command, origin}) + '\n');
       return id;
     }
-    async function run(console, sourceLine) {
+    async function run(console: string, sourceLine?: number) {
       const execution = send({owner, console, sourceLine});
       assert.equal((await read()).continuation, false);
       assert.deepEqual(await read(), {v, session, id: execution, owner, running: true});
       return execution;
     }
-    async function interrupted(execution) {
+    async function interrupted(execution: number) {
       let reply = await read();
       // Some R builds service events during unwind. Polling is not completion.
       if (reply.running) {
@@ -123,7 +130,7 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     const input = await read();
     assert.deepEqual(input, {v, session, id: execution, owner, prompt: 1, kind: 'input', question: 'Ø\nSpørgsmål? '});
     const response = {owner, execution, prompt: 1, answer: 'hej ø'};
-    for (const args of [
+    const refused: [command: unknown, origin?: string, target?: string][] = [
       [response, 'agent'],
       [response, 'user', 'old'],
       [{...response, owner: 20}],
@@ -134,7 +141,8 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
       [{...response, interrupt: true}],
       [{owner, execution, interrupt: true}],
       ['x <- 0', 'agent']
-    ]) {
+    ];
+    for (const args of refused) {
       send(...args);
       assert.ok((await read()).rejected);
     }
@@ -166,16 +174,16 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     let stop = await read();
     assert.equal(stop.kind, 'debug');
     assert.match(stop.segment, /f\(40\)/);
-    const binding = name => stop.scope.objects.find(item => item.name === name);
+    const binding = (name: string) => stop.scope.objects.find((item: Json) => item.name === name);
     assert.deepEqual(
-      stop.scope.frames.map(f => f.name),
+      stop.scope.frames.map((f: Json) => f.name),
       ['f']
     );
     assert.equal(binding('værdi').sample, '41');
     assert.equal(binding('active').kind, 'active binding');
     assert.equal(binding('lazy').kind, 'promise');
     assert.equal(binding('missingArg').kind, 'unavailable');
-    async function debugLine(answer, origin = 'user') {
+    async function debugLine(answer: Json, origin = 'user') {
       send({owner, execution: stop.id, prompt: stop.prompt, answer}, origin);
       assert.equal((await read()).accepted, true);
       return read();
@@ -205,7 +213,7 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     stop = await debugLine('s', 'agent');
     assert.match(stop.segment, /g\(værdi\)/);
     assert.deepEqual(
-      stop.scope.frames.map(f => f.name),
+      stop.scope.frames.map((f: Json) => f.name),
       ['g', 'f']
     );
     assert.equal(binding('z').kind, 'promise');
@@ -250,7 +258,7 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     );
     stop = await read();
     assert.deepEqual(
-      stop.scope.frames.map(f => f.name),
+      stop.scope.frames.map((f: Json) => f.name),
       ['force_arg', 'caller']
     );
     assert.equal(binding('x').sample, '99');
@@ -261,14 +269,14 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     send('readline("private")', 'agent');
     assert.match((await read()).result.error, /No active Console/);
     await t.test('Stop releases a waiting socket reader without losing the session', async t => {
-      const server = require('node:net').createServer();
+      const server = createServer();
       let peer;
       try {
         server.listen(0, '127.0.0.1');
         await once(server, 'listening');
         const connected = once(server, 'connection');
         // Outlast the parent test so a read timeout cannot release a queued Stop.
-        send(`s <- socketConnection("127.0.0.1", port = ${server.address().port},
+        send(`s <- socketConnection("127.0.0.1", port = ${(server.address() as AddressInfo).port},
           blocking = TRUE, open = "r+b", timeout = 60)`);
         assert.equal((await read()).result.error, null);
         [peer] = await connected;
@@ -403,9 +411,9 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
       send('cat(tempdir())');
       const dir = (await read()).output;
       const writes = new Map(
-        ['test.sqlite-journal', 'other.sqlite-journal'].map(name => [name, Promise.withResolvers()])
+        ['test.sqlite-journal', 'other.sqlite-journal'].map(name => [name, Promise.withResolvers<void>()])
       );
-      const watcher = require('node:fs').watch(dir, (_, name) => writes.get(name)?.resolve());
+      const watcher = watch(dir, (_: string, name: string | null) => writes.get(name!)?.resolve());
       const timeout = AbortSignal.timeout(10000);
       try {
         send(`library(RSQLite)

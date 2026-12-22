@@ -1,10 +1,16 @@
 // Run from the repository root after npm --prefix extension run build. Synthetic sessions only.
-const assert = require('node:assert/strict');
-const {spawn, execFileSync} = require('node:child_process');
-const {once} = require('node:events');
-const {readReplies} = require('../extension/out/reply');
+import assert from 'node:assert/strict';
+import {spawn, execFileSync} from 'node:child_process';
+import {once} from 'node:events';
 
-async function session(run) {
+// Replies and messages are parsed JSON. The assertions check their shape.
+type Json = any;
+type Query = (command: Json, checkBusy?: boolean) => Promise<{ms: number; table: Json; output: string}>;
+type Run = (request: Query, pid: number, runtime: number) => Promise<void>;
+const out = new URL('../extension/out/reply.js', import.meta.url).href;
+const {readReplies}: typeof import('../extension/src/reply.ts') = await import(out);
+
+async function session(run: Run) {
   const child = spawn(
     process.platform === 'win32' ? 'target/release/r4vs-runtime.exe' : 'target/release/r4vs-runtime',
     [],
@@ -23,10 +29,10 @@ async function session(run) {
   try {
     const {session, ready, v} = await read();
     let id = 0;
-    function frame(command) {
+    function frame(command: Json) {
       return JSON.stringify({v, session, id: ++id, origin: command.table?.full ? 'agent' : 'user', command}) + '\n';
     }
-    async function request(command, checkBusy = false) {
+    async function request(command: Json, checkBusy = false) {
       const start = performance.now();
       const current = frame(command);
       const queryId = id;
@@ -44,38 +50,38 @@ async function session(run) {
       assert.equal(reply.rejected, undefined);
       assert.equal(reply.result.error, null);
       // Only the benchmark decodes the approved text, outside the timed interval.
-      const table = command.table?.full ? JSON.parse(reply.tableText) : reply.result.table;
+      const table = command.table?.full ? JSON.parse(reply.tableText!) : reply.result.table;
       return {ms, table, output: reply.output};
     }
-    await run(request, ready.pid, child.pid);
-    assert.equal((await request('cat(Sys.getpid())')).output, String(ready.pid));
+    await run(request, ready!.pid, child.pid!);
+    assert.equal((await request('cat(Sys.getpid())')).output, String(ready!.pid));
   } finally {
     child.stdin.end();
     assert.equal((await exit)[0], 0);
   }
 }
 
-function peakMiB(runtime, r) {
+function peakMiB(runtime: number, r: number) {
   const command = `(Get-Process -Id ${runtime},${r} | Measure-Object PeakWorkingSet64 -Sum).Sum`;
   const bytes = Number(
-    execFileSync('pwsh.exe', ['-NoProfile', '-Command', command], {windowsHide: true, encoding: 'utf8'})
+    execFileSync('powershell.exe', ['-NoProfile', '-Command', command], {windowsHide: true, encoding: 'utf8'})
   );
   assert.ok(bytes > 0);
   return bytes / 2 ** 20;
 }
 
-function stats(times) {
+function stats(times: number[]) {
   times.sort((a, b) => a - b);
   const middle = Math.floor(times.length / 2);
-  const median = (times[middle] + times[times.length - 1 - middle]) / 2;
-  return [median, times[Math.ceil(times.length * 0.95) - 1]].map(x => +x.toFixed(2));
+  const median = (times[middle]! + times[times.length - 1 - middle]!) / 2;
+  return [median, times[Math.ceil(times.length * 0.95) - 1]].map(x => +x!.toFixed(2));
 }
 
-async function measure(n, sort) {
+async function measure(n: number, sort: boolean) {
   await session(async (request, pid, runtime) => {
-    const first = [],
-      repeated = [],
-      next = [];
+    const first: number[] = [],
+      repeated: number[] = [],
+      next: number[] = [];
     const query = {
       table: {
         row: 0,
@@ -90,7 +96,7 @@ async function measure(n, sort) {
     await request('set.seed(42)');
     for (let i = 0; i <= 20; ++i) {
       await request(`df <- data.frame(x = runif(${n}), id = seq_len(${n})); View(df)`);
-      const before = i === 0 && process.platform === 'win32' && peakMiB(runtime, pid);
+      const before = i === 0 && process.platform === 'win32' ? peakMiB(runtime, pid) : 0;
       const a = await request(query);
       if (!i && process.platform === 'win32') peak = peakMiB(runtime, pid) - before;
       const b = await request(query);
@@ -103,10 +109,10 @@ async function measure(n, sort) {
         assert.equal(a.table.rows, n);
         assert.deepEqual(
           values,
-          values.toSorted((a, b) => a - b)
+          values.toSorted((a: Json, b: Json) => a - b)
         );
       } else {
-        assert.ok(values.every(x => x >= 0.75));
+        assert.ok(values.every((x: Json) => x >= 0.75));
       }
       if (i) {
         first.push(a.ms);
@@ -128,11 +134,11 @@ async function measure(n, sort) {
   });
 }
 
-async function measureText(action) {
+async function measureText(action: string) {
   const sort = action === 'text sort';
-  const first = [],
-    repeated = [],
-    changed = [];
+  const first: number[] = [],
+    repeated: number[] = [],
+    changed: number[] = [];
   const query = {
     table: {
       row: 0,
@@ -180,11 +186,11 @@ async function measureText(action) {
 
 async function measureFacets() {
   await session(async (request, pid, runtime) => {
-    const first = [],
-      repeated = [];
+    const first: number[] = [],
+      repeated: number[] = [];
     const query = {table: {row: 0, col: 0, down: false, facet: 0, search: '', filters: []}};
     await request('d <- data.frame(x = rep(sprintf("g%04d", 1:1000), 1000)); View(d)');
-    const before = process.platform === 'win32' && peakMiB(runtime, pid);
+    const before = process.platform === 'win32' ? peakMiB(runtime, pid) : 0;
     let peak;
     for (let i = 0; i < 23; ++i) {
       await request('invisible(NULL)');
@@ -209,13 +215,13 @@ async function measureFacets() {
   });
 }
 
-async function measureFull(numbers) {
+async function measureFull(numbers: boolean) {
   await session(async (request, pid, runtime) => {
     const values = numbers ? '(1:1000000) / 1000003 * 1000' : 'rep(sprintf("g%04d", 1:1000), 1000)';
     await request(`d <- data.frame(x = ${values}); View(d)`);
     const query = {table: {row: 0, col: 0, down: false, full: true, search: '', filters: []}};
-    const before = process.platform === 'win32' && peakMiB(runtime, pid);
-    const times = [];
+    const before = process.platform === 'win32' ? peakMiB(runtime, pid) : 0;
+    const times: number[] = [];
     let peak;
     let mismatches = 0;
     for (let i = 0; i <= 10; ++i) {
@@ -239,7 +245,7 @@ async function measureFull(numbers) {
 }
 
 async function main() {
-  if (['full', 'doubles'].includes(process.argv[2])) return measureFull(process.argv[2] === 'doubles');
+  if (['full', 'doubles'].includes(process.argv[2]!)) return measureFull(process.argv[2] === 'doubles');
   if (process.argv[2] === 'facet') return measureFacets();
   if (process.argv[2] === 'text') {
     await measureText('text sort');

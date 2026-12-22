@@ -267,6 +267,10 @@ pub(super) fn section(down: bool) {
 pub(super) fn toggle_outline() {
     let show = el("outline").hidden();
     el("outline").set_hidden(!show);
+    el("editor")
+        .class_list()
+        .toggle_with_force("outlined", show)
+        .unwrap();
     el("outline-toggle")
         .set_attribute("aria-pressed", if show { "true" } else { "false" })
         .unwrap();

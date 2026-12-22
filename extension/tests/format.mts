@@ -1,11 +1,12 @@
-const {execFileSync} = require('node:child_process');
-const {existsSync} = require('node:fs');
-const {join} = require('node:path');
+import {execFileSync} from 'node:child_process';
+import {existsSync} from 'node:fs';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 
-const root = join(__dirname, '../..');
+const root = join(import.meta.dirname, '../..');
 
-function format(check) {
-  const run = (bin, ...args) => execFileSync(bin, args, {cwd: root, stdio: 'inherit'});
+export default function format(check: boolean) {
+  const run = (bin: string, ...args: string[]) => execFileSync(bin, args, {cwd: root, stdio: 'inherit'});
   const files = [
     ...new Set(
       execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
@@ -19,7 +20,13 @@ function format(check) {
 
   const web = files.filter(file => /\.(?:[cm]?js|[cm]?ts|jsx|tsx|html|css|jsonc?|ya?ml)$/i.test(file));
   if (web.length)
-    run(process.execPath, require.resolve('prettier/bin/prettier.cjs'), check ? '--check' : '--write', '--', ...web);
+    run(
+      process.execPath,
+      fileURLToPath(import.meta.resolve('prettier/bin/prettier.cjs')),
+      check ? '--check' : '--write',
+      '--',
+      ...web
+    );
 
   const r = files.filter(file => /\.(?:r|rmd|qmd)$/i.test(file));
   if (r.length) {
@@ -39,5 +46,4 @@ function format(check) {
   }
 }
 
-if (require.main === module) format(process.argv.includes('--check'));
-module.exports = format;
+if (import.meta.main) format(process.argv.includes('--check'));

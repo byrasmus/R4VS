@@ -1,15 +1,25 @@
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const {spawn} = require('node:child_process');
-const path = require('node:path');
-const build = process.env.R4VS_TEST_OUT || path.join(__dirname, '../out');
-const {parseReply, readReplies} = require(path.join(build, 'reply'));
-const {once} = require('node:events');
-const {existsSync} = require('node:fs');
+import test, {type TestContext} from 'node:test';
+import assert from 'node:assert/strict';
+import {spawn, execFileSync} from 'node:child_process';
+import path from 'node:path';
+import {Readable} from 'node:stream';
+import {pathToFileURL} from 'node:url';
+const build = process.env.R4VS_TEST_OUT || path.join(import.meta.dirname, '../out');
+import {once} from 'node:events';
+import {existsSync, watch} from 'node:fs';
+import fs from 'node:fs/promises';
+import {tmpdir, availableParallelism} from 'node:os';
+import {inflateSync} from 'node:zlib';
+
+// Replies and messages are parsed JSON. The assertions check their shape.
+type Json = any;
+const {parseReply, readReplies}: typeof import('../src/reply.ts') = await import(
+  pathToFileURL(path.join(build, 'reply.js')).href
+);
 
 const binary = path.join(build, process.platform === 'win32' ? 'r4vs-runtime.exe' : 'r4vs-runtime');
 
-async function start(t, env = process.env, executable = binary) {
+async function start(t: TestContext, env = process.env, executable = binary) {
   const child = spawn(executable, [], {env, stdio: ['pipe', 'pipe', 'inherit']});
   const exited = once(child, 'close');
   t.after(async () => {
@@ -18,7 +28,7 @@ async function start(t, env = process.env, executable = binary) {
   });
   const replies = readReplies(child.stdout);
   async function read() {
-    const {value: reply} = await replies.next();
+    const {value: reply}: {value: Json} = await replies.next();
     assert.ok(reply, 'Runtime closed unexpectedly. Check R on PATH and jsonlite.');
     if (reply.tableText) reply.result.table = JSON.parse(reply.tableText);
     return reply;
@@ -27,7 +37,7 @@ async function start(t, env = process.env, executable = binary) {
   assert.equal(v, 2);
   assert.ok(ready.pid > 0);
   let id = 0;
-  function send(command, origin = 'user', target = session, requestId = ++id) {
+  function send(command: unknown, origin = 'user', target = session, requestId = ++id) {
     child.stdin.write(JSON.stringify({v, session: target, command, id: requestId, origin}) + '\n');
     return requestId;
   }
@@ -35,11 +45,11 @@ async function start(t, env = process.env, executable = binary) {
 }
 
 // Each case owns its R processes. Leave cores for Shiny, Chromium and the user's editor.
-const concurrency = Math.min(4, Math.ceil(require('node:os').availableParallelism() / 2));
+const concurrency = Math.min(4, Math.ceil(availableParallelism() / 2));
 test.suite('R sessions', {concurrency}, () => {
   if (process.env.R4VS_INSTALLED)
     test('installed preview starts with base R and keeps its helper private', async t => {
-      const out = path.join(process.env.R4VS_INSTALLED, 'out');
+      const out = path.join(process.env.R4VS_INSTALLED!, 'out');
       const r = await start(
         t,
         {...process.env, R_LIBS: 'NULL', R_LIBS_USER: 'NULL', R_LIBS_SITE: 'NULL'},
@@ -135,13 +145,13 @@ test.suite('R sessions', {concurrency}, () => {
       const chunks = [];
       for (let i = 0; i < wire.length; i += step) chunks.push(wire.subarray(i, i + step));
       const got = [];
-      for await (const reply of readReplies(chunks)) got.push(reply);
+      for await (const reply of readReplies(Readable.from(chunks))) got.push(reply);
       assert.deepEqual(
         got.map(reply => reply.id),
         [1, 2]
       );
-      assert.deepEqual(Buffer.from(got[0].image), png);
-      assert.equal(got[0].image.constructor, Uint8Array, 'a Buffer would reach the webview as JSON');
+      assert.deepEqual(Buffer.from(got[0]!.image!), png);
+      assert.equal(got[0]!.image!.constructor, Uint8Array, 'a Buffer would reach the webview as JSON');
     }
     assert.throws(
       () => parseReply(JSON.stringify({...identity, result: {count: 0, error: null, render: {width: 2, height: 1}}})),
@@ -179,17 +189,16 @@ test.suite('R sessions', {concurrency}, () => {
     const r = await start(t);
     r.send('f <- function(x, `a, b` = stop("never"), ...) NULL');
     const result = (await r.read()).result;
-    assert.equal(result.objects.find(o => o.name === 'f').preview, '(x, `a, b`, ...)');
+    assert.equal(result.objects.find((o: Json) => o.name === 'f').preview, '(x, `a, b`, ...)');
   });
 
   test('R reports its working directory at start and after every reply to code', async t => {
-    const {mkdtemp, rm, realpath} = require('node:fs/promises');
     // Windows forbids quotes and backslashes in names, which R must still read elsewhere.
     const name = process.platform === 'win32' ? "r4vs-wd it's æøå 🌊 " : 'r4vs-wd it\'s "q" \\ æøå 🌊 ';
     const r = await start(t);
     // Registered after start, so R has left the folder before it is removed.
-    const dir = await realpath(await mkdtemp(path.join(require('node:os').tmpdir(), name)));
-    t.after(() => rm(dir, {recursive: true, force: true, maxRetries: 10}));
+    const dir = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), name)));
+    t.after(() => fs.rm(dir, {recursive: true, force: true, maxRetries: 10}));
     assert.equal(typeof r.ready.wd, 'string');
     assert.equal(typeof r.ready.home, 'string');
     // The Console bar sends the folder as a JSON string, which R reads as the same text.
@@ -208,7 +217,7 @@ test.suite('R sessions', {concurrency}, () => {
   test('a list reports its length so Environment shows List of n', async t => {
     const r = await start(t);
     r.send('l <- list(a = 1, b = "x", 3)');
-    const list = (await r.read()).result.objects.find(o => o.name === 'l');
+    const list = (await r.read()).result.objects.find((o: Json) => o.name === 'l');
     assert.deepEqual([list.kind, list.length, list.preview], ['list', 3, 'a, b, ']);
   });
 
@@ -309,7 +318,7 @@ test.suite('R sessions', {concurrency}, () => {
     assert.equal(fit.result.error, null);
     assert.ok(Number.isSafeInteger(fit.result.cpuMs) && fit.result.cpuMs >= 0);
     assert.equal(fit.origin, 'agent');
-    assert.deepEqual(fit.result.objects.map(x => x.name).sort(), ['df', 'model', 'results']);
+    assert.deepEqual(fit.result.objects.map((x: Json) => x.name).sort(), ['df', 'model', 'results']);
     assert.equal(fit.result.plot, 'p1');
     const png = Buffer.from(fit.image);
     assert.equal(png.toString('ascii', 1, 4), 'PNG');
@@ -326,12 +335,11 @@ test.suite('R sessions', {concurrency}, () => {
   test('an interrupt stops only the running request it names and R stays usable', {timeout: 60000}, async t => {
     const r = await start(t);
     assert.equal(r.interrupt, '', 'the viewer library opened its interrupt channel');
-    const fs = require('node:fs/promises');
-    const dir = await fs.mkdtemp(path.join(require('node:os').tmpdir(), 'r4vs-interrupt-'));
+    const dir = await fs.mkdtemp(path.join(tmpdir(), 'r4vs-interrupt-'));
     t.after(() => fs.rm(dir, {recursive: true, force: true}));
     // Let R signal entry into the evaluated code even on a loaded host.
-    async function running(name, code, origin = 'user') {
-      const watcher = require('node:fs').watch(dir);
+    async function running(name: string, code: (signal: string) => string, origin = 'user') {
+      const watcher = watch(dir);
       try {
         const started = once(watcher, 'change', {signal: AbortSignal.timeout(15000)});
         const marker = JSON.stringify(path.join(dir, name));
@@ -343,7 +351,7 @@ test.suite('R sessions', {concurrency}, () => {
         watcher.close();
       }
     }
-    const interrupted = async (id, origin = 'user', expected = /^Interrupted$/) => {
+    const interrupted = async (id: number, origin = 'user', expected = /^Interrupted$/) => {
       const started = performance.now();
       r.send({interrupt: id}, origin);
       assert.equal((await r.read()).interrupting, id);
@@ -365,12 +373,15 @@ test.suite('R sessions', {concurrency}, () => {
     r.send('cat(exists("missed"), Sys.getpid())');
     assert.equal((await r.read()).output, 'FALSE ' + r.pid);
 
-    let loop = await running('loop', signal => `step <- 0; repeat {step <- step + 1; if (step == 1) ${signal}}`);
+    let loop = await running(
+      'loop',
+      (signal: string) => `step <- 0; repeat {step <- step + 1; if (step == 1) ${signal}}`
+    );
     t.diagnostic('R loop interrupt: ' + (await interrupted(loop)).toFixed(1) + ' ms');
     r.send('cat(step > 0, Sys.getpid())');
     assert.equal((await r.read()).output, 'TRUE ' + r.pid, 'the loop ran and the same R answers');
 
-    const sleep = await running('sleep', signal => `${signal}; Sys.sleep(30); slept <- TRUE`);
+    const sleep = await running('sleep', (signal: string) => `${signal}; Sys.sleep(30); slept <- TRUE`);
     r.send({interrupt: sleep}, 'agent');
     assert.equal((await r.read()).rejected, 'Copilot can only interrupt its own request');
     r.send({interrupt: loop});
@@ -379,7 +390,7 @@ test.suite('R sessions', {concurrency}, () => {
     r.send('cat(exists("slept"))', 'agent');
     assert.equal((await r.read()).output, 'FALSE');
 
-    loop = await running('agent', signal => `${signal}; repeat {}`, 'agent');
+    loop = await running('agent', (signal: string) => `${signal}; repeat {}`, 'agent');
     await interrupted(loop, 'agent');
 
     // An interrupt that reaches R after its request finished must not touch the next one.
@@ -407,8 +418,7 @@ test.suite('R sessions', {concurrency}, () => {
     const r = await start(t);
     r.send('cat(requireNamespace("RSQLite", quietly = TRUE))');
     if ((await r.read()).output !== 'TRUE') return t.skip('Requires RSQLite');
-    const fs = require('node:fs/promises');
-    const dir = await fs.mkdtemp(path.join(require('node:os').tmpdir(), 'r4vs-sqlite-'));
+    const dir = await fs.mkdtemp(path.join(tmpdir(), 'r4vs-sqlite-'));
     t.after(() => fs.rm(dir, {recursive: true, force: true}));
     const file = JSON.stringify(path.join(dir, 'test.sqlite'));
     r.send(`library(RSQLite)
@@ -455,8 +465,7 @@ test.suite('R sessions', {concurrency}, () => {
 
   test('plots stay in R memory and redraw or export at any size without files', async t => {
     const r = await start(t);
-    const fs = require('node:fs/promises');
-    const dir = await fs.mkdtemp(path.join(require('node:os').tmpdir(), 'r4vs-export-'));
+    const dir = await fs.mkdtemp(path.join(tmpdir(), 'r4vs-export-'));
     t.after(() => fs.rm(dir, {recursive: true, force: true}));
     r.send('hist(rnorm(50), main = "Ærø")');
     const drawn = await r.read();
@@ -464,7 +473,7 @@ test.suite('R sessions', {concurrency}, () => {
     assert.deepEqual(drawn.result.render, {width: 672, height: 504, scale: 1, colors: null});
     r.send('pdf(NULL); mine <- dev.cur()');
     assert.equal((await r.read()).result.plot, null, "the user's own device gets no Plots entry");
-    const size = png => [png.readUInt32BE(16), png.readUInt32BE(20)];
+    const size = (png: Buffer) => [png.readUInt32BE(16), png.readUInt32BE(20)];
     r.send({render: {plot: 'p1', width: 1300, height: 700, scale: 2, pane: true}});
     const pane = await r.read();
     assert.deepEqual(size(Buffer.from(pane.image)), [1300, 700]);
@@ -508,11 +517,7 @@ test.suite('R sessions', {concurrency}, () => {
       const start = at + 7;
       if (pdf.subarray(at - 3, at).toString() === 'end') continue;
       try {
-        streams.push(
-          require('node:zlib')
-            .inflateSync(pdf.subarray(start, pdf.indexOf('endstream', start)))
-            .toString()
-        );
+        streams.push(inflateSync(pdf.subarray(start, pdf.indexOf('endstream', start))).toString());
       } catch {}
     }
     assert.ok(
@@ -520,10 +525,10 @@ test.suite('R sessions', {concurrency}, () => {
       'the PDF page is painted white'
     );
     // The Source pane shows a PDF or TIFF through the runtime, at the screen's pixel ratio.
-    const draw = file => {
-      const out = require('node:child_process').execFileSync(binary, ['--file', file, '2']);
+    const draw = (file: string) => {
+      const out = execFileSync(binary, ['--file', file, '2']);
       const end = out.indexOf(10);
-      return [JSON.parse(out.subarray(0, end)), size(out.subarray(end + 1))];
+      return [JSON.parse(out.toString('utf8', 0, end)), size(out.subarray(end + 1))];
     };
     assert.deepEqual(draw(path.join(dir, 'p.pdf')), [{width: 768, height: 512}, [1536, 1024]]);
     r.send({export: {plot: 'p1', format: 'tiff', width: 1200, height: 800, scale: 1, path: path.join(dir, 'p.tif')}});
@@ -540,31 +545,29 @@ test.suite('R sessions', {concurrency}, () => {
 
   test('the pane draws grey in the editor theme and exports keep the plot colours', async t => {
     const r = await start(t);
-    const fs = require('node:fs/promises');
-    const dir = await fs.mkdtemp(path.join(require('node:os').tmpdir(), 'r4vs-theme-'));
+    const dir = await fs.mkdtemp(path.join(tmpdir(), 'r4vs-theme-'));
     t.after(() => fs.rm(dir, {recursive: true, force: true}));
     // Decode the 8-bit RGB or RGBA PNG the runtime encodes into one hex string per pixel.
-    const pixels = png => {
-      const zlib = require('node:zlib');
+    const pixels = (png: Buffer) => {
       const [width, height, channels] = [png.readUInt32BE(16), png.readUInt32BE(20), png[25] === 6 ? 4 : 3];
       const chunks = [];
       for (let at = 8; at < png.length; at += png.readUInt32BE(at) + 12)
         if (png.toString('latin1', at + 4, at + 8) === 'IDAT')
           chunks.push(png.subarray(at + 8, at + 8 + png.readUInt32BE(at)));
-      const data = zlib.inflateSync(Buffer.concat(chunks));
+      const data = inflateSync(Buffer.concat(chunks));
       const stride = width * channels;
       const out = Buffer.alloc(stride * height);
       for (let y = 0; y < height; y++) {
         const filter = data[y * (stride + 1)];
         for (let x = 0; x < stride; x++) {
           const raw = data[y * (stride + 1) + 1 + x];
-          const left = x >= channels ? out[y * stride + x - channels] : 0;
-          const up = y ? out[(y - 1) * stride + x] : 0;
-          const corner = x >= channels && y ? out[(y - 1) * stride + x - channels] : 0;
+          const left = x >= channels ? out[y * stride + x - channels]! : 0;
+          const up = y ? out[(y - 1) * stride + x]! : 0;
+          const corner = x >= channels && y ? out[(y - 1) * stride + x - channels]! : 0;
           const p = left + up - corner;
           const paeth = [left, up, corner].sort((a, b) => Math.abs(p - a) - Math.abs(p - b))[0];
-          const predict = [0, left, up, (left + up) >> 1, paeth][filter];
-          out[y * stride + x] = (raw + predict) & 255;
+          const predict = [0, left, up, (left + up) >> 1, paeth!][filter!]!;
+          out[y * stride + x] = (raw! + predict) & 255;
         }
       }
       return Array.from({length: width * height}, (_, i) => out.toString('hex', i * channels, i * channels + 3));
@@ -607,11 +610,11 @@ test.suite('R sessions', {concurrency}, () => {
 
   test('every page of a run stays in Plots and earlier pages draw on demand', {timeout: 60000}, async t => {
     const r = await start(t);
-    const run = async code => {
-      r.send(code);
+    const run = async (command: unknown) => {
+      r.send(command);
       return (await r.read()).result;
     };
-    const size = png => [png.readUInt32BE(16), png.readUInt32BE(20)];
+    const size = (png: Buffer) => [png.readUInt32BE(16), png.readUInt32BE(20)];
     let result = await run('setHook("before.plot.new", function() NULL); for (i in 1:3) plot(i, main = i)');
     assert.deepEqual([result.pages, result.plot], [['p1', 'p2'], 'p3']);
     r.send({render: {plot: 'p1', width: 300, height: 200, scale: 1, pane: false}});
@@ -632,7 +635,7 @@ test.suite('R sessions', {concurrency}, () => {
       Array.from({length: 500}, (_, i) => 'p' + (i + 8))
     );
     assert.ifError((await run({forget: {plot: 'p250'}})).error);
-    const render = plot => run({render: {plot, width: 300, height: 200, scale: 1, pane: false}});
+    const render = (plot: string) => run({render: {plot, width: 300, height: 200, scale: 1, pane: false}});
     assert.match((await render('p250')).error, /no longer available/);
     assert.ifError((await render('p251')).error);
     assert.equal((await run('plot(1)')).plot, 'p508');
@@ -685,7 +688,7 @@ test.suite('R sessions', {concurrency}, () => {
     r.send('stopifnot(n == 1L, length(bad) == 1L); rm(bad); n <- 0L');
     const recovered = (await r.read()).result;
     assert.ifError(recovered.error);
-    assert.deepEqual(recovered.objects.map(item => item.name).sort(), ['d', 'n']);
+    assert.deepEqual(recovered.objects.map((item: Json) => item.name).sort(), ['d', 'n']);
     assert.equal(recovered.attached, undefined);
     // High entropy keeps the PNG larger than the former frame limit after compression.
     r.send(`set.seed(42); plot.new(); par(mar=c(0,0,0,0), usr=c(0,1,0,1))
@@ -726,7 +729,7 @@ test.suite('R sessions', {concurrency}, () => {
     assert.equal(refusal.session, a.session);
     a.send('x <- 1');
     assert.deepEqual(
-      (await a.read()).result.objects.map(x => x.name),
+      (await a.read()).result.objects.map((x: Json) => x.name),
       ['x']
     );
     b.send('ls()');
@@ -734,8 +737,7 @@ test.suite('R sessions', {concurrency}, () => {
   });
 
   test('a missing native parser refuses the draft without executing or losing R', async t => {
-    const fs = require('node:fs/promises');
-    const dir = await fs.mkdtemp(path.join(require('node:os').tmpdir(), 'r4vs-parser-'));
+    const dir = await fs.mkdtemp(path.join(tmpdir(), 'r4vs-parser-'));
     const executable = path.join(dir, path.basename(binary));
     try {
       await fs.copyFile(binary, executable);
@@ -753,7 +755,7 @@ test.suite('R sessions', {concurrency}, () => {
   test('only the submitting Console can finish or cancel an incomplete expression', {timeout: 10000}, async t => {
     const r = await start(t, {...process.env, LANGUAGE: 'en'});
     const owner = 17;
-    const prompt = async (console, continuation) => {
+    const prompt = async (console: Json, continuation?: boolean) => {
       r.send({owner, console, continuation});
       const reply = await r.read();
       assert.equal(reply.continuation, true);
@@ -773,7 +775,7 @@ test.suite('R sessions', {concurrency}, () => {
     assert.equal((await r.read()).rejected, 'Invalid query');
     r.send({owner, console: 'n <- 99L\u0000', continuation: current});
     assert.match((await r.read()).rejected, /unsupported R string/);
-    for (const [command, origin] of [
+    const refused: [command: unknown, origin: string][] = [
       ['n <- 100L', 'agent'],
       ['n <- 200L', 'user'],
       [{owner, console: 'n <- 300L'}, 'user'],
@@ -783,7 +785,8 @@ test.suite('R sessions', {concurrency}, () => {
       [{owner, cancel: first}, 'user'],
       [{owner: 18, console: 'n <- 600L', continuation: current}, 'user'],
       [{owner: 18, cancel: current}, 'user']
-    ]) {
+    ];
+    for (const [command, origin] of refused) {
       r.send(command, origin);
       assert.match((await r.read()).rejected, /Console/);
     }
@@ -815,7 +818,7 @@ test.suite('R sessions', {concurrency}, () => {
     );
     const failure = await r.read();
     assert.equal(failure.result.error, 'øvelse');
-    assert.deepEqual(failure.result.objects.map(x => x.name).sort(), ['lazy', 'trap']);
+    assert.deepEqual(failure.result.objects.map((x: Json) => x.name).sort(), ['lazy', 'trap']);
     for (const name of ['lazy', 'trap']) {
       r.send({object: {name, limit: 4}});
       assert.match((await r.read()).result.error, /cannot be inspected safely/);
@@ -853,8 +856,8 @@ test.suite('R sessions', {concurrency}, () => {
     cars <- data.frame(cyl, ratio = c(41.98123456789, 0.1 + 0.2, 1e-300, NA))`);
     const snapshot = (await r.read()).result;
     assert.equal(snapshot.error, null);
-    if (snapshot.objects.find(item => item.name === 'df').kind === 'object') return t.skip('rlang unavailable');
-    const sample = name => snapshot.objects.find(item => item.name === name);
+    if (snapshot.objects.find((item: Json) => item.name === 'df').kind === 'object') return t.skip('rlang unavailable');
+    const sample = (name: string) => snapshot.objects.find((item: Json) => item.name === name);
     assert.equal(sample('x').sample, '1 2 3 4 5 6 7 8 9 10 …');
     assert.equal(sample('ratio').sample, '41.98123 1000000 NA -Inf');
     assert.deepEqual([sample('cyl').kind, sample('cyl').length], ['factor', 4]);
@@ -882,7 +885,7 @@ test.suite('R sessions', {concurrency}, () => {
     const r = await start(t);
     r.send('before <- loadedNamespaces()');
     await r.read();
-    const reference = async (packageName, topic) => {
+    const reference = async (packageName: string, topic: string) => {
       r.send({reference: {package: packageName, topic}});
       return (await r.read()).result;
     };
@@ -892,7 +895,7 @@ test.suite('R sessions', {concurrency}, () => {
     const help = (await reference('ggplot2', 'ggplot')).reference;
     assert.equal(help.version, index.reference.version);
     assert.match(help.usage, /ggplot\(/);
-    assert.ok(help.docs.some(([name, text]) => name === 'mapping' && text.length > 0));
+    assert.ok(help.docs.some(([name, text]: [string, string]) => name === 'mapping' && text.length > 0));
     assert.match((await reference('../other', '')).error, /Invalid reference/);
     assert.match((await reference('splines', 'ns')).reference.usage, /intercept = FALSE/);
     r.send('stopifnot(identical(before, loadedNamespaces()), identical(ls(), "before")); cat(Sys.getpid())');
@@ -909,7 +912,7 @@ test.suite('R sessions', {concurrency}, () => {
     r.send({help: {topic: 'lm', package: 'stats'}});
     r.send({wait: true});
     const listed = await r.read();
-    const stats = listed.result.packages.find(p => p.name === 'stats');
+    const stats = listed.result.packages.find((p: Json) => p.name === 'stats');
     assert.match(stats.version, /^\d/);
     assert.equal(listed.result.objects, undefined);
     assert.equal(listed.result.attached, undefined);
@@ -938,7 +941,7 @@ test.suite('R sessions', {concurrency}, () => {
   });
 
   // Asks for one window and one column's counts, as the workbench does.
-  const viewer = r => async window => {
+  const viewer = (r: Json) => async (window: Json) => {
     r.send({
       table: {
         row: 0,
@@ -946,7 +949,7 @@ test.suite('R sessions', {concurrency}, () => {
         down: false,
         search: '',
         ...window,
-        filters: (window.filters ?? []).map(filter => ({text: '', values: [], ...filter}))
+        filters: (window.filters ?? []).map((filter: Json) => ({text: '', values: [], ...filter}))
       }
     });
     return (await r.read()).result;
@@ -1045,7 +1048,7 @@ test.suite('R sessions', {concurrency}, () => {
     assert.deepEqual(sorted.table.names, ['én', 'to']);
     assert.equal(sorted.table.columns[1].name, null);
     assert.deepEqual(
-      sorted.table.columns.map(c => c.cells),
+      sorted.table.columns.map((c: Json) => c.cells),
       [
         ['1', '2'],
         [null, '-7'],
@@ -1062,14 +1065,14 @@ test.suite('R sessions', {concurrency}, () => {
     for (const full of [true, false]) {
       const {columns} = (await table({full})).table;
       assert.deepEqual(
-        columns.slice(-2).map(c => c.cells),
+        columns.slice(-2).map((c: Json) => c.cells),
         natural
       );
     }
     const empty = await table({...request, search: 'absent'});
     assert.ifError(empty.error);
     assert.deepEqual(empty.table.names, []);
-    assert.ok(empty.table.columns.every(c => c.cells.length === 0));
+    assert.ok(empty.table.columns.every((c: Json) => c.cells.length === 0));
     r.send('d <- structure(list(x=1:2), class="data.frame", row.names=c("a","b","c")); View(d)');
     assert.ifError((await r.read()).result.error);
     assert.match((await table({full: true})).error, /Incomplete display column/);
@@ -1090,7 +1093,7 @@ test.suite('R sessions', {concurrency}, () => {
     const {open, title, total, names, columns} = opened.table;
     assert.deepEqual([open, title, total, names], [true, 'odd', 4, ['r1', 'r2', 'r3', 'r4']]);
     assert.deepEqual(
-      columns.map(c => c.kind),
+      columns.map((c: Json) => c.kind),
       ['numeric', 'character', 'factor', 'Date', 'list']
     );
     assert.deepEqual(columns[0].cells, ['1.5', null, 'NaN', 'Inf']);
@@ -1224,9 +1227,9 @@ test.suite('R sessions', {concurrency}, () => {
   test('filters, order and counts in the viewer agree with R', {timeout: 60000}, async t => {
     const r = await start(t);
     const table = viewer(r);
-    const names = async window => (await table(window)).table.names.map(Number);
+    const names = async (window: Json) => (await table(window)).table.names.map(Number);
     // R is the reference for every expected result.
-    const expected = async code => {
+    const expected = async (code: string) => {
       r.send(`cat(${code})`);
       return (await r.read()).output.split(' ').filter(Boolean).map(Number);
     };
@@ -1239,7 +1242,7 @@ test.suite('R sessions', {concurrency}, () => {
     View(d)`);
     const {columns} = (await r.read()).result.table;
     assert.deepEqual(
-      columns.map(c => c.shape),
+      columns.map((c: Json) => c.shape),
       ['number', 'text', 'text', 'date', 'time']
     );
 
@@ -1262,7 +1265,7 @@ test.suite('R sessions', {concurrency}, () => {
     const restored = (await table({sort: 0, facet: 2})).table;
     assert.deepEqual(restored.names.map(Number), full);
     assert.equal(
-      restored.facet.values.reduce((n, [, count]) => n + count, restored.facet.missing),
+      restored.facet.values.reduce((n: number, [, count]: [string, number]) => n + count, restored.facet.missing),
       full.length
     );
     assert.deepEqual(
@@ -1278,7 +1281,7 @@ test.suite('R sessions', {concurrency}, () => {
       await expected('which(!is.na(d$level))')
     );
     // 02:00 to 03:00 does not exist on this clock. The filter uses the times that are shown.
-    const clock = text => Date.parse(text + 'Z') / 1000;
+    const clock = (text: string) => Date.parse(text + 'Z') / 1000;
     const night = {col: 4, name: 'time', min: clock('2026-03-29T01:30'), max: clock('2026-03-29T03:30')};
     assert.deepEqual(
       await names({filters: [night]}),
@@ -1288,19 +1291,19 @@ test.suite('R sessions', {concurrency}, () => {
     const {facet, rows, total} = (await table({filters: both, facet: 2})).table;
     const [passing] = await expected('sum(d$num >= -0.5 & d$num <= 1, na.rm = TRUE)');
     assert.equal(
-      facet.values.reduce((n, [, count]) => n + count, facet.missing),
+      facet.values.reduce((n: number, [, count]: [string, number]) => n + count, facet.missing),
       passing
     );
     assert.ok(
-      facet.values.some(([value]) => value === 'mid'),
+      facet.values.some(([value]: [string]) => value === 'mid'),
       'A column lists values its own filter hides'
     );
     assert.ok(total === 60 && rows < 60);
     const {bins, missing} = (await table({facet: 0})).table.facet;
-    assert.ok(bins.some(bin => !bin.count));
-    assert.ok(bins.every(bin => Number.isFinite(bin.min) && Number.isFinite(bin.max)));
-    assert.deepEqual([missing, bins.reduce((n, bin) => n + bin.count, 0)], [2, 57]);
-    const bin = bins.find(bin => bin.count > 1);
+    assert.ok(bins.some((bin: Json) => !bin.count));
+    assert.ok(bins.every((bin: Json) => Number.isFinite(bin.min) && Number.isFinite(bin.max)));
+    assert.deepEqual([missing, bins.reduce((n: number, bin: Json) => n + bin.count, 0)], [2, 57]);
+    const bin = bins.find((bin: Json) => bin.count > 1);
     const inside = [{col: 0, name: 'num', min: bin.min, max: bin.max}];
     assert.equal((await table({filters: inside})).table.rows, bin.count);
 

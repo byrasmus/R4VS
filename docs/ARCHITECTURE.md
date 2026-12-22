@@ -23,6 +23,25 @@ The workbench is a custom text editor for R scripts. Rust renders the panes with
 
 The editor owns its render-on-save switch. Opening and saving request a Pandoc layout preview with execution disabled. A deliberate data run executes knitr in a clean R process with the document directory as its working directory. It can read or write files. Interactive execution stays in the selected session. The Rust worker owns process lifetime and a private in-memory result cache per panel. Replace, Stop and closing a panel end the converter's whole process tree, because a chunk may start processes that hold its output. The preview uses Pandoc and knitr directly rather than the Quarto CLI. PRODUCT_SPEC §20 expects the official Quarto extension and CLI, so that decision stays open until a Quarto render path is compared on the same documents. Reuse requires identical ordered code and YAML. Inline execution requires identical source. External data freshness cannot be inferred. Keep the last usable page with its version during pending work and on errors. Draft output is a reading preview, independent of the final publishing format.
 
+## Chunk results in the report editor
+
+RStudio shows text, errors and plots under the chunk that ran. The reference was RStudio Desktop with the same .qmd on 2026-12-21.
+
+- **Binding.** A run from a report carries the offset of its code. The host answers every view of that document with `chunkRun` (command, document version, offset) and later `chunkResult` (complete text, error, plot IDs). Rust anchors the result to the chunk's opening fence and moves it with each edit. A view with another document version ignores the run. Removing the chunk removes the result, a broken fence hides it, and a chunk whose text differs from the code that ran says *Chunk changed since this run*. A new run replaces the result when it finishes. A run stopped by Interrupt shows R's *Interrupted*. A refused run, or one lost with its session, keeps the earlier result bound to the code that made it.
+- **Space between lines.** A native text field cannot leave space between two lines, and output must never enter the text or its undo history. `Gaps` in Rust maps rows to heights for everything that is painted. The field keeps text, undo, selection, clipboard and input methods. Its top padding moves so the part under the pointer or caret lies exactly under the painted text, and a painted layer shows the caret and selection across results. Reports without results use the native caret and selection as before. Rejected alternatives: one field per segment breaks selection and undo across results, blank lines in the field break text identity, and a JavaScript editor breaks the rule that Rust owns Source.
+- **Plots.** The result holds plot IDs, not images. The view asks for one plot at a time through the same `render` read as Plots with `pane` false, at most 672 CSS pixels wide in knitr's default 7 × 5, in the editor theme. The visible plot comes first, then thumbnails. A busy R draws them when it is ready. A plot removed from Plots before it was drawn says so.
+- **No cap.** The box scrolls after 400 pixels and holds the complete text.
+
+### Copilot design
+
+1. *“Kør denne chunk”*, *“hvorfor fejler min chunk”*. The caret selects the chunk. The user supplies no ID.
+2. `r4vs_session_status` exposes `chunk` with `output`: the Console command, its status, plot count and whether the chunk changed since. This metadata follows Console sharing. Text, errors and images still need the approved `r4vs_inspect` of Console or Plots.
+3. The button, the shortcuts and `r4vs_execute` with `chunk.id` use the same run. A run by Copilot shows under the chunk for the user, who can stop it.
+4. An edit, a moved caret or another session expires `chunk.id`. New results alone do not, so approval for the same code stays valid.
+5. Open: a signed-in Copilot trial in both directions with denial, a stale chunk and recovery.
+
+Open: results are kept in the page, so closing the editor clears them, while RStudio stores them. Show in New Window, chunk options such as `fig.width`, HTML widgets and paged data frames are not shown under the chunk.
+
 ## Live Source diagnostics and call help
 
 Source checks the draft during the input event. In `data("iris"]` a red wave marks just `]`. Replacing it with `)` removes the wave. Deleting it leaves an open call with argument help. None of these actions waits for save, an idle timer, the extension host, a language server, R or Copilot.
@@ -255,8 +274,8 @@ Reproduce from the root with R 4.4.2, MSVC x64, Cargo, Node, Rscript and Rterm o
 
 ```powershell
 npm --prefix extension run build
-node benchmarks/compare.cjs
-node benchmarks/compare.cjs doubles
+node benchmarks/compare.mts
+node benchmarks/compare.mts doubles
 ```
 
 Each timing pair reports median and p95 in milliseconds. `first` follows a column replacement, `repeated` repeats that query and `next` checks the same R PID after the reply. On Windows `peakMiB` is the warm-up increase in summed process high-water marks. The two processes can peak at different times. Other systems report null.

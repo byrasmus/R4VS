@@ -1,11 +1,21 @@
-const {test, expect} = require('@playwright/test');
-const path = require('node:path');
+import {test, expect} from '@playwright/test';
+import path from 'node:path';
+
+// Replies and messages are parsed JSON. The assertions check their shape.
+type Json = any;
+
+// The fake VS Code port keeps the last message of each type here for the tests to read.
+declare global {
+  interface Window {
+    [message: string]: Json;
+  }
+}
 
 // Serve the built webview entirely in memory. Only the VS Code message port is synthetic.
 test.beforeEach(async ({page}) => {
   const assets = [
     '/resources/workbench.css',
-    '/resources/host.js',
+    '/out/host.mjs',
     '/out/r4vs_ui.js',
     '/out/r4vs_ui_bg.wasm',
     '/node_modules/@xterm/xterm/css/xterm.css',
@@ -18,7 +28,7 @@ test.beforeEach(async ({page}) => {
     if (assets.includes(url.pathname)) {
       if (process.env.R4VS_TEST_OUT && url.pathname.startsWith('/out/'))
         return route.fulfill({path: path.join(process.env.R4VS_TEST_OUT, path.basename(url.pathname))});
-      return route.fulfill({path: path.join(__dirname, '../..', url.pathname)});
+      return route.fulfill({path: path.join(import.meta.dirname, '../..', url.pathname)});
     }
     if (url.pathname !== '/') return route.abort();
     return route.fulfill({
@@ -33,12 +43,12 @@ test.beforeEach(async ({page}) => {
         --vscode-focusBorder:#0078d4; --vscode-font-family:system-ui;
         --vscode-editor-font-size:14px; --vscode-editor-font-family:monospace;
       }</style>
-      <body class="vscode-dark"><script type="module" src="/resources/host.js"></script>`
+      <body class="vscode-dark"><script type="module" src="/out/host.mjs"></script>`
     });
   });
   await page.addInitScript(() => {
     window.acquireVsCodeApi = () => ({
-      postMessage(message) {
+      postMessage(message: Json) {
         if (message.type === 'ready') {
           window.postMessage({type: 'preferences', keys: true, sharing: false, nativePipe: true}, location.origin);
           window.postMessage({type: 'state', phase: 'ready', session: 'fixture', label: 'R'}, location.origin);
@@ -63,6 +73,7 @@ test.beforeEach(async ({page}) => {
             'selection',
             'preview',
             'execute',
+            'chunkPlot',
             'respond',
             'detail',
             'clearEnvironment',
@@ -95,7 +106,8 @@ test('Run Chunk targets only the closed R body and keeps the caret and Console d
   const prefix = '🌊\n```{python}\nstop()\n```\n```{r test}\n';
   const body = 'x <- "Æø🧪"\nprint(x)\n';
   const text = prefix + body + '```\nProse\n```{r}\nstop()';
-  const place = (start, end = start) => script.evaluate((s, range) => s.setSelectionRange(...range), [start, end]);
+  const place = (start: number, end = start) =>
+    script.evaluate((s: HTMLTextAreaElement, [start, end]) => s.setSelectionRange(start!, end!), [start, end]);
   await page.evaluate(
     text => window.postMessage({type: 'document', text, crlf: false, literate: true, version: 3}, location.origin),
     text
@@ -113,28 +125,28 @@ test('Run Chunk targets only the closed R body and keeps the caret and Console d
   const action = page.locator('#chunk-actions button');
   await expect(action).toHaveCount(1);
   await expect(action).toHaveAccessibleName('Run chunk at line 5');
-  const line = await page.locator('#gutter').evaluate(g => {
+  const line = await page.locator('#gutter').evaluate((g: HTMLElement) => {
     const range = document.createRange();
-    range.setStart(g.firstChild, g.innerText.indexOf('5'));
-    range.setEnd(g.firstChild, g.innerText.indexOf('5') + 1);
+    range.setStart(g.firstChild!, g.innerText.indexOf('5'));
+    range.setEnd(g.firstChild!, g.innerText.indexOf('5') + 1);
     return range.getBoundingClientRect().y;
   });
-  expect(Math.abs((await action.boundingBox()).y - line)).toBeLessThan(4);
+  expect(Math.abs((await action.boundingBox())!.y - line)).toBeLessThan(4);
   // The band spans the fences of every chunk, whatever its language.
   const bands = await page
     .locator('#chunk-bands div')
     .evaluateAll(all => all.map(b => b.getBoundingClientRect().toJSON()));
-  const row = (await action.boundingBox()).height;
+  const row = (await action.boundingBox())!.height;
   expect(bands.map(b => Math.round(b.height / row))).toEqual([3, 4, 2]);
-  expect(Math.abs(bands[1].y - (await action.boundingBox()).y)).toBeLessThan(1);
+  expect(Math.abs(bands[1].y - (await action.boundingBox())!.y)).toBeLessThan(1);
   // Render and the chunks' own buttons replace the script's Run button.
   await expect(page.locator('#execute')).toBeHidden();
-  const outside = await script.evaluate(s => s.selectionStart);
+  const outside = await script.evaluate((s: HTMLTextAreaElement) => s.selectionStart);
   await action.click();
   await expect
     .poll(() => page.evaluate(() => window.execute))
     .toMatchObject({code: body, version: 3, sourceLine: 6, prompt: false});
-  expect(await script.evaluate(s => s.selectionStart)).toBe(outside);
+  expect(await script.evaluate((s: HTMLTextAreaElement) => s.selectionStart)).toBe(outside);
   await expect(script).toBeFocused();
   await page.evaluate(() => {
     window.execute = undefined;
@@ -159,7 +171,7 @@ test('Run Chunk targets only the closed R body and keeps the caret and Console d
   await expect
     .poll(() => page.evaluate(() => window.execute))
     .toMatchObject({code: body, version: 3, session: 'fixture', prompt: false});
-  expect(await script.evaluate(s => s.selectionStart)).toBe(start + 2);
+  expect(await script.evaluate((s: HTMLTextAreaElement) => s.selectionStart)).toBe(start + 2);
   await expect(script).toBeFocused();
   await expect(page.locator('#input')).toHaveValue('keep draft');
   await place(0);
@@ -167,7 +179,7 @@ test('Run Chunk targets only the closed R body and keeps the caret and Console d
 });
 
 test('report preview keeps the last page, blocks active markup and toggles in Source', async ({page}) => {
-  const post = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
+  const post = (data: object) => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
   const state = {
     type: 'preview',
     name: 'rapport.Rmd',
@@ -236,7 +248,7 @@ test('Explorer shortcut preserves the output selection and Console draft', async
   await input.fill('sum(x,');
   await input.press('Control+Alt+5');
   expect(await page.evaluate(() => window.nativeView)).toBeUndefined();
-  const keys = enabled =>
+  const keys = (enabled: boolean) =>
     page.evaluate(
       keys =>
         window.dispatchEvent(
@@ -257,7 +269,7 @@ test('Explorer shortcut preserves the output selection and Console draft', async
 test('JSON settings apply atomically and clearing overrides restores defaults without losing a draft', async ({
   page
 }) => {
-  const notify = bindings =>
+  const notify = (bindings: object) =>
     page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), {type: 'shortcuts', bindings});
   const bindings = [
     ['insertAssignmentOperator', 'F8|F9'],
@@ -289,7 +301,8 @@ test('JSON settings apply atomically and clearing overrides restores defaults wi
 });
 
 test('Plot shortcuts use enabled toolbar actions and the selected plot identity', async ({page}) => {
-  const notify = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
+  const notify = (data: object) =>
+    page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
   const script = page.locator('#script');
   await script.press('ControlOrMeta+Shift+PageUp');
   expect(await page.evaluate(() => window.plot)).toBeUndefined();
@@ -320,7 +333,8 @@ test('Plot shortcuts use enabled toolbar actions and the selected plot identity'
 });
 
 test('An undrawn page of a run keeps its position and actions until R draws it', async ({page}) => {
-  const notify = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
+  const notify = (data: object) =>
+    page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
   const status = page.locator('#plot-status');
   const image = page.locator('#image');
   await notify({type: 'plot', id: 50, page: 1, total: 3, shared: false});
@@ -343,11 +357,12 @@ test('An undrawn page of a run keeps its position and actions until R draws it',
 });
 
 test('Plots reports its device-pixel size and exports at an exact size like RStudio', async ({page, context}) => {
-  const notify = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
-  const size = view => () => page.evaluate(view => window.plotSize?.[view], view);
+  const notify = (data: object) =>
+    page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
+  const size = (view: string) => () => page.evaluate(view => window.plotSize?.[view], view);
   // The preview keeps the file's layout in inches (scale = shown fraction × dpi / 96) but draws
   // no more pixels than its box shows.
-  const previewOf = (width, height, dpi) =>
+  const previewOf = (width: number, height: number, dpi: number) =>
     expect
       .poll(async () => {
         const s = await size('preview')();
@@ -390,8 +405,8 @@ test('Plots reports its device-pixel size and exports at an exact size like RStu
   const shown = await page.locator('#plot-preview').getAttribute('src');
   await notify({type: 'plot', view: 'preview', id: 7, keep: true, stale: true});
   await expect(page.locator('#plot-preview')).toHaveClass(/stale/);
-  await expect(page.locator('#plot-preview')).toHaveAttribute('src', shown, {message: 'keep reuses the shown image'});
-  await expect(page.locator('#image')).toHaveAttribute('src', /^blob:/, {message: 'the pane keeps its own image'});
+  await expect(page.locator('#plot-preview'), 'keep reuses the shown image').toHaveAttribute('src', shown!);
+  await expect(page.locator('#image'), 'the pane keeps its own image').toHaveAttribute('src', /^blob:/);
   // The lock keeps the proportions. Unlocked, each side is typed on its own.
   await page.locator('#export-width').fill('1200');
   const linked = Math.round((1200 * canvas.height) / canvas.width);
@@ -465,8 +480,8 @@ test('Plots reports its device-pixel size and exports at an exact size like RStu
   });
   const png = await page.evaluate(async () => {
     const canvas = Object.assign(document.createElement('canvas'), {width: 2, height: 2});
-    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
-    return [...new Uint8Array(await blob.arrayBuffer())];
+    const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/png'));
+    return [...new Uint8Array(await blob!.arrayBuffer())];
   });
   await notify({type: 'clipboard', png: new Uint8Array(png)});
   await expect(page.locator('#export-status')).toHaveText('Copied to the clipboard');
@@ -486,7 +501,8 @@ test('Plots reports its device-pixel size and exports at an exact size like RStu
 });
 
 test('Mapped Help navigation and a custom focus switch keep the Console draft', async ({page}) => {
-  const notify = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
+  const notify = (data: object) =>
+    page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
   const input = page.locator('#input');
   await input.fill('sum(x,');
   await notify({type: 'shortcuts', bindings: [['switchFocusSourceConsole', 'F8']]});
@@ -508,7 +524,8 @@ test('Mapped Help navigation and a custom focus switch keep the Console draft', 
 });
 
 test('RStudio operator keys type spaced assignment, pipe and ggplot + in Console and Source', async ({page}) => {
-  const notify = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
+  const notify = (data: object) =>
+    page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
   const input = page.locator('#input');
   await input.fill('x');
   await input.press('Alt+-');
@@ -540,11 +557,11 @@ test('RStudio operator keys type spaced assignment, pipe and ggplot + in Console
   await expect(script).toBeFocused();
   await page.evaluate(() => (window.holdEdit = true));
   const prefix = '# 🧪\nø <- ggplot(df)';
-  for (const direction of ['forward', 'backward']) {
+  for (const direction of ['forward', 'backward'] as const) {
     await script.fill(prefix + ' |> print()');
     await script.evaluate(
-      (el, [start, direction]) => el.setSelectionRange(start, el.value.length, direction),
-      [prefix.length, direction]
+      (el: HTMLTextAreaElement, {start, direction}) => el.setSelectionRange(start, el.value.length, direction),
+      {start: prefix.length, direction}
     );
     await script.press('ControlOrMeta+Shift+M');
     await expect(script).toHaveValue(prefix + ' + ');
@@ -553,9 +570,10 @@ test('RStudio operator keys type spaced assignment, pipe and ggplot + in Console
 
 test('Comment/Uncomment Lines toggles Source lines and selects them like RStudio', async ({page}) => {
   const script = page.locator('#script');
-  const selection = () => script.evaluate(e => [e.selectionStart, e.selectionEnd, e.selectionDirection]);
+  const selection = () =>
+    script.evaluate((e: HTMLTextAreaElement) => [e.selectionStart, e.selectionEnd, e.selectionDirection]);
   await script.fill('ø <- 1\n  f()\nz');
-  await script.evaluate(e => e.setSelectionRange(1, 11, 'backward'));
+  await script.evaluate((e: HTMLTextAreaElement) => e.setSelectionRange(1, 11, 'backward'));
   await script.press('ControlOrMeta+Shift+C');
   await expect(script).toHaveValue('# ø <- 1\n#   f()\nz');
   expect(await selection()).toEqual([0, 16, 'forward']);
@@ -564,12 +582,12 @@ test('Comment/Uncomment Lines toggles Source lines and selects them like RStudio
   await expect(script).toHaveValue('ø <- 1\n  f()\nz');
   expect(await selection()).toEqual([0, 12, 'forward']);
   // A selection ending at a line start leaves that line alone.
-  await script.evaluate(e => e.setSelectionRange(0, 7));
+  await script.evaluate((e: HTMLTextAreaElement) => e.setSelectionRange(0, 7));
   await script.press('ControlOrMeta+Shift+C');
   await expect(script).toHaveValue('# ø <- 1\n  f()\nz');
   expect(await selection()).toEqual([0, 9, 'forward']);
   // One line keeps its selection and direction, shifted by the marker.
-  await script.evaluate(e => e.setSelectionRange(12, 13, 'backward'));
+  await script.evaluate((e: HTMLTextAreaElement) => e.setSelectionRange(12, 13, 'backward'));
   await script.press('ControlOrMeta+Shift+C');
   await expect(script).toHaveValue('# ø <- 1\n  # f()\nz');
   expect(await selection()).toEqual([14, 15, 'backward']);
@@ -583,7 +601,8 @@ test('Comment/Uncomment Lines toggles Source lines and selects them like RStudio
 
 test('only plain Console Escape targets the current Shiny launch and preserves the draft', async ({page}) => {
   const input = page.locator('#input');
-  const notify = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
+  const notify = (data: object) =>
+    page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
   await input.fill('sum(1,');
   await input.press('Escape');
   await notify({type: 'shiny', id: 42});
@@ -601,7 +620,7 @@ test('only plain Console Escape targets the current Shiny launch and preserves t
 
 test('a refused Console continuation keeps the editable draft and its original prompt', async ({page}) => {
   const input = page.locator('#input');
-  const state = (phase, continuation) =>
+  const state = (phase: string, continuation?: number) =>
     page.evaluate(data => window.postMessage(data, location.origin), {
       type: 'state',
       phase,
@@ -634,9 +653,9 @@ test('a refused Console continuation keeps the editable draft and its original p
 });
 
 test('Environment follows the selected paused frame and restores the global inventory', async ({page}) => {
-  const post = data => page.evaluate(data => window.postMessage(data, location.origin), data);
+  const post = (data: object) => page.evaluate(data => window.postMessage(data, location.origin), data);
   await post({type: 'document', text: 'x <- 40\ng(x)', version: 9, crlf: false});
-  const state = (phase, request) =>
+  const state = (phase: string, request?: object) =>
     post({
       type: 'state',
       phase,
@@ -649,7 +668,7 @@ test('Environment follows the selected paused frame and restores the global inve
     {name: 'g', line: 2},
     {name: 'f <b>', line: null}
   ];
-  const pause = (prompt, frame, value) =>
+  const pause = (prompt: number, frame: number, value: string) =>
     state('waiting', {
       prompt,
       kind: 'debug',
@@ -714,7 +733,7 @@ test('Environment follows the selected paused frame and restores the global inve
 });
 
 test('Console keeps callback answers separate from commands and the next prompt', async ({page}) => {
-  const state = (phase, execution, request, interruptPrompt) =>
+  const state = (phase: string, execution?: number, request?: object, interruptPrompt?: number) =>
     page.evaluate(data => window.postMessage(data, location.origin), {
       type: 'state',
       phase,
@@ -828,10 +847,11 @@ test('Terminal stays in the Console pane and rejects output from the previous sh
   const screen = page.locator('#terminal-screen');
   await expect(screen.locator('textarea')).toBeFocused();
   const first = await page.evaluate(() => window.shell.id);
-  const post = data => page.evaluate(data => window.postMessage({type: 'terminal', ...data}, location.origin), data);
+  const post = (data: object) =>
+    page.evaluate(data => window.postMessage({type: 'terminal', ...data}, location.origin), data);
   await post({id: first, bytes: 'shell ready'});
   await expect(screen).toContainText('shell ready');
-  await page.getByRole('tab', {name: 'R Console'}).click();
+  await page.getByRole('tab', {name: 'R Console', exact: true}).click();
   await expect(draft).toHaveValue('sum(x,');
   await page.getByRole('tab', {name: 'Terminal'}).click();
   await expect(screen).toContainText('shell ready');
@@ -864,7 +884,7 @@ test('Source transfers native edits without rereading the textarea and resyncs u
       ...descriptor,
       get() {
         window.fullReads++;
-        return descriptor.get.call(this);
+        return descriptor!.get!.call(this);
       }
     });
   });
@@ -888,7 +908,7 @@ test('Source drains a queued save only after the right host acknowledgement', as
   await script.press('y');
   await script.press('Backspace');
   await script.press('ControlOrMeta+s');
-  const ack = step =>
+  const ack = (step: number) =>
     page.evaluate(step => {
       window.dispatchEvent(new MessageEvent('message', {data: {type: 'ack', version: window.edit.version + step}}));
       return window.savedVersion;
@@ -900,7 +920,7 @@ test('Source drains a queued save only after the right host acknowledgement', as
 
 test('A report has RStudio sections, chunk insertion and a run of the chunks above', async ({page}) => {
   const script = page.locator('#script');
-  const send = message => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const send = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
   const text =
     '---\ntitle: "Æ"\n---\n# En\n**fed** og *k*\n```{r}\na <- 1\n```\n```{r, eval=FALSE}\nno\n```\n## To\n```{r}\nb <- 2\n```\n```{r}\nc\n```\n';
   await send({type: 'document', text, crlf: false, literate: true, version: 3});
@@ -911,7 +931,7 @@ test('A report has RStudio sections, chunk insertion and a run of the chunks abo
   await page.locator('#outline-toggle').click();
   await expect(page.locator('#outline button')).toHaveText(['En', 'To']);
   await page.locator('#outline').getByText('To').click();
-  const at = () => script.evaluate(s => s.selectionStart);
+  const at = () => script.evaluate((s: HTMLTextAreaElement) => s.selectionStart);
   expect(await at()).toBe(text.indexOf('## To'));
   await script.press('Control+PageUp');
   expect(await at()).toBe(text.indexOf('```{r, eval'));
@@ -920,9 +940,16 @@ test('A report has RStudio sections, chunk insertion and a run of the chunks abo
   expect(await at()).toBe(text.indexOf('```{r}\nb'));
   // Each chunk keeps its own submission. The next waits until R has finished and is ready.
   const code = () => page.evaluate(() => window.execute?.code);
-  const command = (id, status) => ({type: 'command', id, origin: 'user', text: 'x', started: '12:00', status});
-  const state = phase => send({type: 'state', phase, session: 'fixture', label: 'R'});
-  const run = async id => {
+  const command = (id: number, status: string) => ({
+    type: 'command',
+    id,
+    origin: 'user',
+    text: 'x',
+    started: '12:00',
+    status
+  });
+  const state = (phase: string) => send({type: 'state', phase, session: 'fixture', label: 'R'});
+  const run = async (id: number) => {
     await send({...command(id, 'running'), submitted: true, fromSource: true});
     await state('busy');
   };
@@ -950,7 +977,7 @@ test('A report has RStudio sections, chunk insertion and a run of the chunks abo
   await expect(page.locator('#desk')).toHaveAttribute('data-phase', 'ready');
   expect(await code()).toBe('a <- 1\n');
   await script.focus();
-  await script.evaluate((s, i) => s.setSelectionRange(i, i), text.length);
+  await script.evaluate((s: HTMLTextAreaElement, i) => s.setSelectionRange(i, i), text.length);
   await script.press('Control+Alt+i');
   await expect(script).toHaveValue(text + '```{r}\n\n```');
   expect(await at()).toBe(text.length + 7);
@@ -987,7 +1014,7 @@ test('Source suggests live values and navigates and renames local calls in one u
   for (const [key, caret] of [
     ['ArrowLeft', 2],
     ['ArrowRight', 3]
-  ]) {
+  ] as const) {
     await script.press(key);
     await expect.poll(() => page.evaluate(() => window.feedback.caret)).toBe(caret);
   }
@@ -1005,7 +1032,7 @@ test('Source suggests live values and navigates and renames local calls in one u
   await script.press('ArrowLeft');
   await expect(hints).toContainText('Pris før moms');
   await hints.getByText('Definition · 3').click();
-  expect(await script.evaluate(s => s.selectionStart)).toBe(code.indexOf('pris <-'));
+  expect(await script.evaluate((s: HTMLTextAreaElement) => s.selectionStart)).toBe(code.indexOf('pris <-'));
   await script.press('Control+End');
   await script.press('ArrowLeft');
   await hints.getByText('Find calls').click();
@@ -1061,9 +1088,9 @@ test('Source checks and fixes calls locally, even before the host acknowledges a
   await script.fill('data("iris", pakcage = "datasets")');
   await expect(page.locator('.suspect')).toHaveText('pakcage');
   const rect = await page.locator('.suspect').boundingBox();
-  await page.mouse.move(rect.x + 2, rect.y + 3);
+  await page.mouse.move(rect!.x + 2, rect!.y + 3);
   const choice = await hints.getByText('Did you mean package?').boundingBox();
-  await page.mouse.move(choice.x + 2, choice.y + 2, {steps: 12});
+  await page.mouse.move(choice!.x + 2, choice!.y + 2, {steps: 12});
   await hints.getByText('Did you mean package?').click();
   await expect(script).toHaveValue('data("iris", package = "datasets")');
   await expect(hints.locator('mark')).toHaveText('package = NULL');
@@ -1079,7 +1106,7 @@ test('Source checks and fixes calls locally, even before the host acknowledges a
   await expect
     .poll(() =>
       page.locator('#paint').evaluate(paint => {
-        const gutter = document.getElementById('gutter').getBoundingClientRect();
+        const gutter = document.getElementById('gutter')!.getBoundingClientRect();
         paint.style.pointerEvents = 'auto';
         const hit = document.elementFromPoint(gutter.right - 5, gutter.top + 10);
         paint.style.removeProperty('pointer-events');
@@ -1096,7 +1123,7 @@ test('Source checks and fixes calls locally, even before the host acknowledges a
       true
     )
   );
-  await script.evaluate(el => {
+  await script.evaluate((el: HTMLTextAreaElement) => {
     el.value = '# large\n'.repeat(5000) + 'sum(';
     el.dispatchEvent(new InputEvent('input'));
   });
@@ -1111,7 +1138,7 @@ test('Source checks and fixes calls locally, even before the host acknowledges a
 test('Source uses the current package hint and never revives a dismissed card', async ({page}) => {
   const script = page.locator('#script');
   const hints = page.locator('#hints');
-  const reply = data =>
+  const reply = (data: object) =>
     page.evaluate(reference => window.postMessage({...window.reference, reference}, location.origin), data);
   await script.fill('jsonlite::fro');
   await expect(hints).toContainText('Reading jsonlite');
@@ -1129,7 +1156,7 @@ test('Source uses the current package hint and never revives a dismissed card', 
     usage: 'fromJSON(txt, flatten = FALSE)',
     docs: [['flatten', 'Flatten nested data frames.']]
   });
-  await script.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
+  await script.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
   await expect(hints).toBeHidden();
   await script.pressSequentially('x, fl');
   await expect(hints).toContainText('Flatten nested data frames.');
@@ -1154,7 +1181,7 @@ test('Source uses the current package hint and never revives a dismissed card', 
 });
 
 test('History distinguishes process CPU from elapsed time for the same Source run', async ({page}) => {
-  const post = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
+  const post = (data: object) => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
   const command = {
     type: 'command',
     id: 1,
@@ -1196,13 +1223,13 @@ test('Source publishes only the UTF-16 range used by Run Selection', async ({pag
   await script.focus();
   const start = prefix.length,
     end = start + code.length;
-  await script.evaluate((el, [start, end]) => el.setSelectionRange(start, end), [start, end]);
+  await script.evaluate((el: HTMLTextAreaElement, [start, end]) => el.setSelectionRange(start!, end!), [start, end]);
   await expect.poll(() => page.evaluate(() => window.selection)).toEqual({type: 'selection', version: 9, start, end});
-  await page.locator('#conflict').evaluate(el => (el.hidden = false));
+  await page.locator('#conflict').evaluate((el: HTMLElement) => (el.hidden = false));
   await script.press('Control+Enter');
   await expect(page.locator('#state')).toHaveText('Resolve the Source conflict first.');
   expect(await page.evaluate(() => window.execute?.code)).toBeUndefined();
-  await page.locator('#conflict').evaluate(el => (el.hidden = true));
+  await page.locator('#conflict').evaluate((el: HTMLElement) => (el.hidden = true));
   await script.press('Control+Enter');
   await expect.poll(() => page.evaluate(() => window.execute)).toMatchObject({code, version: 9, sourceLine: 2});
   await expect(script).toBeFocused();
@@ -1215,7 +1242,7 @@ test('Source publishes only the UTF-16 range used by Run Selection', async ({pag
 test('Packages keeps the last list during a failed read and recovers in the same session', async ({page}) => {
   const packages = page.getByRole('tab', {name: 'Packages'});
   const status = page.locator('#package-status');
-  const reply = result =>
+  const reply = (result: object) =>
     page.evaluate(
       result => window.postMessage({type: 'packages', session: 'fixture', ...result}, location.origin),
       result
@@ -1241,7 +1268,7 @@ test('Packages keeps the last list during a failed read and recovers in the same
 });
 
 test('Inspect keeps focus by name and shows a bounded preview without executing R', async ({page}) => {
-  const send = data => page.evaluate(data => window.postMessage(data, location.origin), data);
+  const send = (data: object) => page.evaluate(data => window.postMessage(data, location.origin), data);
   await send({type: 'command', id: 3, origin: 'user', text: 'df <- mtcars', started: '12:00', status: 'completed'});
   const df = {name: 'df', kind: 'data.frame', preview: 'mpg, cyl', rows: 32, cols: 2};
   await send({
@@ -1279,7 +1306,7 @@ test('Inspect keeps focus by name and shows a bounded preview without executing 
 });
 
 test('The Console bar shows the working directory and sets it through a visible setwd', async ({page}) => {
-  const send = data => page.evaluate(data => window.postMessage(data, location.origin), data);
+  const send = (data: object) => page.evaluate(data => window.postMessage(data, location.origin), data);
   const button = page.locator('#wd');
   await send({type: 'state', phase: 'ready', session: 'fixture', label: 'R 4.4.2  ·  PID 42'});
   await expect(button).toBeHidden();
@@ -1293,7 +1320,7 @@ test('The Console bar shows the working directory and sets it through a visible 
   await expect(menu).toBeVisible();
   await expect(menu.locator('#wd-path')).toHaveText(wd);
   await expect(button).toHaveAttribute('aria-expanded', 'true');
-  const item = name => page.getByRole('menuitem', {name});
+  const item = (name: string) => page.getByRole('menuitem', {name});
   await expect(item('To Project Directory')).toBeFocused();
   await page.keyboard.press('ArrowUp');
   await expect(item('Choose Directory…')).toBeFocused();
@@ -1354,14 +1381,14 @@ test('The Console bar shows the working directory and sets it through a visible 
   // A long path truncates inside the bar without moving its other controls.
   const erase = await page.locator('#erase').boundingBox();
   await send({type: 'directory', wd: '/srv/' + 'a long project folder/'.repeat(30), home: '/home/ana'});
-  expect((await page.locator('#erase').boundingBox()).x).toBeCloseTo(erase.x, 0);
+  expect((await page.locator('#erase').boundingBox())!.x).toBeCloseTo(erase!.x, 0);
   // A new session shows no folder until R reports its own.
   await send({type: 'directory'});
   await expect(button).toBeHidden();
 });
 
 test('Clear Environment confirms the exact count for the selected session and follows changes', async ({page}) => {
-  const send = data => page.evaluate(data => window.postMessage(data, location.origin), data);
+  const send = (data: object) => page.evaluate(data => window.postMessage(data, location.origin), data);
   const clear = page.getByRole('button', {name: 'Clear Environment'});
   await expect(clear).toBeDisabled();
   await send({type: 'state', phase: 'ready', session: 'fixture', label: 'R 4.4.2  ·  PID 42'});
@@ -1425,7 +1452,7 @@ test('Clear Environment confirms the exact count for the selected session and fo
 });
 
 test('Restart R and the R version dropdown confirm the session, count and listed R', async ({page}) => {
-  const send = data => page.evaluate(data => window.postMessage(data, location.origin), data);
+  const send = (data: object) => page.evaluate(data => window.postMessage(data, location.origin), data);
   const label = 'R 4.4.2  ·  PID 42';
   await send({type: 'state', phase: 'ready', session: 'fixture', label});
   await send({
@@ -1521,7 +1548,8 @@ test('Restart R and the R version dropdown confirm the session, count and listed
 });
 
 test('A saved file shows in the Source pane like a script and keeps its last image on failure', async ({page}) => {
-  const notify = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
+  const notify = (data: object) =>
+    page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
   const file = {type: 'file', name: 'Rplot.pdf', folder: 'motor-trends/figures', detail: 'PDF · 27.0 KB'};
   await notify({...file, loading: true});
   await expect(page.locator('#file-title')).toHaveText('Rplot.pdf');
@@ -1534,22 +1562,22 @@ test('A saved file shows in the Source pane like a script and keeps its last ima
   expect(await page.evaluate(() => window.openFile)).toEqual({type: 'openFile', scale});
   const png = await page.evaluate(async () => {
     const canvas = Object.assign(document.createElement('canvas'), {width: 80, height: 40});
-    const blob = await new Promise(resolve => canvas.toBlob(resolve));
-    return new Uint8Array(await blob.arrayBuffer());
+    const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve));
+    return new Uint8Array(await blob!.arrayBuffer());
   });
   await page.evaluate(
-    ([file, png]) =>
+    ({file, png}) =>
       window.dispatchEvent(
         new MessageEvent('message', {
           data: {...file, loading: false, image: new Uint8Array(png), mime: 'image/png', width: 40}
         })
       ),
-    [file, [...png]]
+    {file, png: [...png]}
   );
   const image = page.getByRole('img', {name: 'Rplot.pdf'});
   await expect(image).toBeVisible();
   // A file drawn at the pixel ratio keeps its CSS size.
-  expect((await image.boundingBox()).width).toBeCloseTo(40, 0);
+  expect((await image.boundingBox())!.width).toBeCloseTo(40, 0);
   await expect(page.locator('#file-state')).toBeEmpty();
   await expect(page.locator('#file-stage')).toHaveAttribute('aria-busy', 'false');
   // A re-saved file loads again. A failed draw keeps the last image, dimmed, under the reason.
@@ -1575,12 +1603,13 @@ test('A small table fills the pane and a dismissed summary cannot reopen it', as
     names: ['1', '2', '3', '4', '5'],
     columns: [{name: 'd', kind: 'integer', shape: 'number', cells: ['1', '2', '3', '4', '5']}]
   };
-  const reply = table => page.evaluate(table => window.postMessage({type: 'table', table}, location.origin), table);
+  const reply = (table: object) =>
+    page.evaluate(table => window.postMessage({type: 'table', table}, location.origin), table);
   await reply(table);
   const grid = page.locator('#grid');
   const cell = page.locator('#cells td').first();
   await expect(cell).toBeInViewport();
-  expect((await cell.boundingBox()).width).toBeGreaterThan((await grid.boundingBox()).width * 0.75);
+  expect((await cell.boundingBox())!.width).toBeGreaterThan((await grid.boundingBox())!.width * 0.75);
   await page.getByRole('button', {name: 'Filter d', exact: true}).click();
   await expect(cell).toBeInViewport();
   await page.getByRole('button', {name: 'Close column tools'}).click();
@@ -1594,7 +1623,7 @@ test('A small table fills the pane and a dismissed summary cannot reopen it', as
 test('Grid reaches both distant edges and skips a delayed window after a second jump', async ({page}) => {
   const rows = 2147483647;
   const cols = 1000000;
-  const reply = async (row, col, generation) => {
+  const reply = async (row: number, col: number, generation: number) => {
     const names = Array.from({length: 100}, (_, i) => String(row + i + 1));
     const columns = Array.from({length: 30}, (_, i) => ({
       name: 'v' + (col + i + 1),
@@ -1624,21 +1653,21 @@ test('Grid reaches both distant edges and skips a delayed window after a second 
   const retained = grid.locator('tbody tr:nth-child(11) th');
   await expect(retained).toHaveText('11');
   const label = await retained.elementHandle();
-  const stripe = el => getComputedStyle(el.nextElementSibling).backgroundColor;
-  const before = await label.evaluate(stripe);
+  const stripe = (el: HTMLElement) => getComputedStyle(el.nextElementSibling!).backgroundColor;
+  const before = await label!.evaluate(stripe);
   expect(await grid.locator('tbody tr:nth-child(10) th').evaluate(stripe)).not.toBe(before);
   // Only the vertical margin expires. Keep the overlapping rows and their stripes.
   await grid.evaluate(g => g.scrollTo(88, 8 * 22));
   await expect(page.locator('#range')).toHaveText(/^Rows 9–/);
-  expect(await label.evaluate(el => el.isConnected && el.innerText === '11')).toBe(true);
-  expect(await label.evaluate(stripe)).toBe(before);
+  expect(await label!.evaluate((el: HTMLElement) => el.isConnected && el.innerText === '11')).toBe(true);
+  expect(await label!.evaluate(stripe)).toBe(before);
   const cell = await grid.getByRole('cell', {name: '11/6', exact: true}).elementHandle();
   const sort = grid.getByRole('button', {name: 'Sort by v6', exact: true});
   await sort.focus();
   await grid.evaluate(g => g.scrollTo(5 * 88, 8 * 22));
   await expect(grid.getByRole('button', {name: 'Sort by v10', exact: true})).toBeInViewport();
   await expect(sort).toBeFocused();
-  expect(await cell.evaluate(el => el.isConnected && el.innerText === '11/6')).toBe(true);
+  expect(await cell!.evaluate((el: HTMLElement) => el.isConnected && el.innerText === '11/6')).toBe(true);
   await expect(grid.getByRole('cell', {name: '11/10', exact: true})).toBeInViewport();
   await grid.evaluate(g => g.scrollTo(0, 8 * 22));
   await expect(grid.getByRole('cell', {name: '11/1', exact: true})).toBeInViewport();
@@ -1684,7 +1713,7 @@ test('Grid reaches both distant edges and skips a delayed window after a second 
   await grid.evaluate(g => g.scrollTo(g.scrollWidth, 0));
   await expect.poll(request).toEqual([0, cols - 30]);
   const small = {title: 'big', open: false, rows: 1, total: 1, cols: 1, row: 0, automatic: true, names: ['1']};
-  const post = (generation, col, columns) =>
+  const post = (generation: number, col: number, columns: object[]) =>
     page.evaluate(message => window.postMessage(message, location.origin), {
       type: 'table',
       generation,
@@ -1703,7 +1732,7 @@ test('Grid can reach a final partial window even on a zoomed-out oversized displ
   await page.setViewportSize({width: 3500, height: 3000});
   const grid = page.locator('#grid');
   await grid.evaluate(g => (g.style.zoom = '0.9'));
-  const show = (row, col) => {
+  const show = (row: number, col: number) => {
     const names = Array.from({length: 100}, (_, i) => String(row + i + 1));
     const columns = Array.from({length: 30}, (_, i) => ({
       name: 'v' + (col + i + 1),
@@ -1750,10 +1779,10 @@ test('Grid geometry follows the actual visible rows when expanding and restoring
     });
   expect(await visible()).toBeGreaterThanOrEqual(12);
   await page.getByRole('button', {name: 'Maximize table'}).click();
-  await expect(range).not.toHaveText(before);
+  await expect(range).not.toHaveText(before!);
   await expect(range).toHaveText('Rows 1–' + (await visible()) + ' of 100');
   await page.keyboard.press('Escape');
-  await expect(range).toHaveText(before);
+  await expect(range).toHaveText(before!);
 });
 
 for (const pane of ['inspect', 'output']) {
@@ -1763,7 +1792,7 @@ for (const pane of ['inspect', 'output']) {
 }
 
 test('Build runs, streams, stops and reports like RStudio without leaving the pane', async ({page}) => {
-  const post = message => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
   await page.locator('#tab-build').click();
   await expect(page.locator('#build-empty')).toBeVisible();
   await expect(page.locator('#build-test')).toBeDisabled();
@@ -1822,7 +1851,7 @@ test('Build runs, streams, stops and reports like RStudio without leaving the pa
 });
 
 test('Build waits for unacknowledged Source edits like Save, so it builds what Source shows', async ({page}) => {
-  const post = message => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
   await page.evaluate(() => {
     window.holdEdit = true;
   });
@@ -1854,9 +1883,199 @@ test('Build waits for unacknowledged Source edits like Save, so it builds what S
   // A Source conflict cannot be built until the user resolves it.
   await page.evaluate(() => {
     window.build = undefined;
-    document.getElementById('conflict').hidden = false;
+    document.getElementById('conflict')!.hidden = false;
   });
   await page.locator('#build-check').click();
   await expect(page.locator('#build-status')).toHaveText('Resolve the Source conflict first.');
   expect(await page.evaluate(() => window.build)).toBeUndefined();
+});
+
+test('Chunk results show under the chunk without changing the text or its undo history', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const fence = '```';
+  const text = `Før\n\n${fence}{r}\nplot(1)\nprint(2)\n${fence}\n\nEfter æøå\nSidste linje\n`;
+  const script = page.locator('#script');
+  const result = page.locator('#chunk-outputs section');
+  const selection = () => script.evaluate((e: HTMLTextAreaElement) => [e.selectionStart, e.selectionEnd]);
+  const run = async (id: number, reply: Json) => {
+    await page.locator('[data-chunk]').first().click();
+    await post({type: 'command', id, origin: 'user', text: 'x', started: '', status: 'running', submitted: true});
+    await post({type: 'chunkRun', id, version: 1, start: text.indexOf('plot'), submitted: true});
+    await post({type: 'state', phase: 'busy', session: 'fixture', label: 'R'});
+    await expect(page.locator('#chunk-bands .running')).toHaveCount(1);
+    await post({type: 'finished', id, status: reply.error ? 'error' : 'completed', durationMs: 1});
+    await post({type: 'chunkResult', id, output: '', plots: [], ...reply});
+    await post({type: 'state', phase: 'ready', session: 'fixture', label: 'R'});
+    await expect(page.locator('#chunk-bands .running')).toHaveCount(0);
+  };
+  await post({type: 'document', text, crlf: false, literate: true, version: 1});
+  await expect(script).toHaveValue(text);
+
+  // Every line arrives, in a box that scrolls.
+  const long = Array.from({length: 5000}, (_, i) => `linje ${i} æ`).join('\n');
+  await run(1, {output: long + '\n'});
+  expect(await page.evaluate(() => window.execute.chunk)).toBe(text.indexOf('plot'));
+  await expect(result.locator('pre')).toHaveText(long);
+  const painted = (line: string) =>
+    page.locator('#paint').evaluate((e, line) => {
+      const range = document.createRange();
+      const walk = document.createTreeWalker(e, NodeFilter.SHOW_TEXT);
+      while (walk.nextNode()) {
+        const at = (walk.currentNode as Text).data.indexOf(line);
+        if (at < 0) continue;
+        range.setStart(walk.currentNode, at);
+        range.setEnd(walk.currentNode, at + line.length);
+        return range.getBoundingClientRect().toJSON();
+      }
+    }, line);
+  await run(2, {output: 'kort\n', error: 'det gik galt'});
+  await expect(result.locator('.error')).toHaveText('det gik galt');
+  const box = await result.boundingBox();
+  const after = await painted('Efter');
+  expect(after.top).toBeGreaterThanOrEqual(box!.y + box!.height);
+
+  // The native field still receives the mouse where the text is painted, on both sides.
+  const middle = (rect: Json): [number, number] => [rect.left + 1, (rect.top + rect.bottom) / 2];
+  await page.mouse.click(...middle(after));
+  expect(await selection()).toEqual([text.indexOf('Efter'), text.indexOf('Efter')]);
+  await page.mouse.click(...middle(await painted('Før')));
+  expect(await selection()).toEqual([0, 0]);
+  await page.mouse.down();
+  await page.mouse.move(...middle(after), {steps: 5});
+  await page.mouse.up();
+  expect(await selection()).toEqual([0, text.indexOf('Efter')]);
+  await expect(page.locator('#selection mark').first()).toHaveText(text.slice(0, text.indexOf('\nEfter')));
+  await page.keyboard.press('Control+a');
+  expect(await selection()).toEqual([0, text.length]);
+
+  // The keyboard passes the results line by line and the painted caret follows.
+  await script.evaluate((e: HTMLTextAreaElement, at) => e.setSelectionRange(at, at), text.indexOf(`${fence}\n\nEfter`));
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowDown');
+  expect(await selection()).toEqual([text.indexOf('Efter'), text.indexOf('Efter')]);
+  await expect
+    .poll(async () => Math.abs(((await page.locator('#selection .caret').boundingBox())?.y ?? 0) - after.top))
+    .toBeLessThan(6);
+
+  // Typing above moves the results. A changed chunk says so. Undo never sees the results.
+  await page.keyboard.press('Control+Home');
+  await page.keyboard.press('Enter');
+  await expect(result.locator('[role=status]')).toHaveText('');
+  await expect.poll(async () => (await result.boundingBox())!.y).toBeGreaterThan(box!.y);
+  await script.evaluate((e: HTMLTextAreaElement, at) => e.setSelectionRange(at, at), text.indexOf('print') + 1);
+  await page.keyboard.type('Q');
+  await expect(result.locator('[role=status]')).toHaveText('Chunk changed since this run');
+  await page.keyboard.press('Control+z');
+  await expect(result.locator('[role=status]')).toHaveText('');
+  await page.keyboard.press('Control+z');
+  await expect(script).toHaveValue(text);
+
+  await page.getByRole('button', {name: 'Output', exact: true}).click();
+  await expect(result.locator('pre')).toHaveCount(0);
+  await expect.poll(async () => (await result.boundingBox())!.height).toBe(26);
+  await page.getByRole('button', {name: 'Clear output'}).click();
+  await expect(result).toHaveCount(0);
+  await expect(page.locator('#editor')).not.toHaveClass(/spaced/);
+});
+
+test('Chunk plots draw one at a time and wait for a busy R', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const png = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+    'base64'
+  );
+  const image = (id: number, plot: string) =>
+    page.evaluate(
+      ({id, plot, bytes}) =>
+        window.postMessage({type: 'chunkPlot', id, plot, png: new Uint8Array(bytes), colors: window.chunkPlot.colors}),
+      {id, plot, bytes: [...png]}
+    );
+  const request = () => page.evaluate(() => window.chunkPlot?.plot);
+  const text = '```{r}\nplot(1)\n```\n\n```{r}\n2\n```\n';
+  await post({type: 'document', text, crlf: false, literate: true, version: 1});
+  // Copilot or another view started this run.
+  await post({type: 'chunkRun', id: 7, version: 1, start: text.indexOf('plot')});
+  await post({type: 'chunkResult', id: 7, output: 'tekst\n', plots: ['p1', 'p2']});
+  await expect.poll(request).toBe('p2');
+  await expect(page.locator('.output-plot')).toHaveText('Drawing plot…');
+  await post({type: 'chunkPlot', id: 7, plot: 'p2', error: 'R is busy.', busy: true});
+  await page.evaluate(() => (window.chunkPlot = undefined));
+  await post({type: 'state', phase: 'ready', session: 'fixture', label: 'R'});
+  await expect.poll(request).toBe('p2');
+  await image(7, 'p2');
+  await expect(page.locator('img.output-plot')).toHaveAttribute('alt', 'Plot 2 of 2');
+  await expect.poll(request).toBe('p1');
+  await post({type: 'chunkPlot', id: 7, plot: 'p1', error: 'This plot is no longer available.'});
+  await page.getByRole('button', {name: 'Plot 1', exact: true}).click();
+  await expect(page.locator('.output-plot')).toHaveText('This plot is no longer available.');
+  await page.getByRole('button', {name: 'R Console', exact: true}).click();
+  await expect(page.locator('.output-text')).toHaveText('tekst');
+  await expect(page.getByRole('button', {name: 'R Console', exact: true})).toBeFocused();
+
+  // An older document version cannot place results, and a stopped run keeps the last ones.
+  await post({type: 'chunkRun', id: 8, version: 0, start: text.indexOf('2\n')});
+  await post({type: 'chunkResult', id: 8, output: 'forkert\n', plots: []});
+  await expect(page.locator('#chunk-outputs section:not([hidden])')).toHaveCount(1);
+  // Results follow the report, not the order of the runs.
+  await post({type: 'document', text: 'Ny\n```{r}\n0\n```\n' + text, crlf: false, literate: true, version: 2});
+  await post({type: 'chunkRun', id: 10, version: 2, start: 10});
+  await post({type: 'chunkResult', id: 10, output: 'øverst\n', plots: []});
+  await expect(page.locator('.output-text')).toHaveText(['øverst', 'tekst']);
+  await post({type: 'document', text, crlf: false, literate: true, version: 1});
+  await expect(page.locator('.output-text')).toHaveText(['tekst']);
+  await post({type: 'chunkRun', id: 9, version: 1, start: text.indexOf('plot')});
+  await expect(page.locator('.output-head [role=status]')).toHaveText('Running…');
+  await post({type: 'finished', id: 9, status: 'stopped', durationMs: 1});
+  await expect(page.locator('.output-text')).toHaveText('tekst');
+  await expect(page.locator('#chunk-bands .running')).toHaveCount(0);
+  // The caret's chunk names the run whose results it shows, not the one that was lost.
+  const script = page.locator('#script');
+  const caret = (at: number) =>
+    script.evaluate((e: HTMLTextAreaElement, at) => (e.focus(), e.setSelectionRange(at, at)), at);
+  const shown = () => page.evaluate(() => [window.selection.output, window.selection.stale]);
+  await caret(text.indexOf('plot'));
+  await expect.poll(shown).toEqual([7, false]);
+  // Edited, run again and refused: the earlier results stay marked after more typing.
+  await page.keyboard.type('Q');
+  await expect.poll(shown).toEqual([7, true]);
+  await page.locator('[data-chunk]').first().click();
+  await expect(page.locator('.output-head [role=status]')).toHaveText('Running…');
+  await post({type: 'rejected', session: 'fixture'});
+  await caret(0);
+  await page.keyboard.type('x');
+  await expect(page.locator('.output-head [role=status]')).toHaveText('Chunk changed since this run');
+});
+
+test('Chunk output keeps its place while plots arrive and R restarts', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const text = '```{r}\nplot(1)\n```\n\n```{r}\n2\n```\n';
+  await post({type: 'document', text, crlf: false, literate: true, version: 1});
+  const long = Array.from({length: 200}, (_, i) => `linje ${i} ${'æ'.repeat(200)}`).join('\n');
+  await post({type: 'chunkRun', id: 7, version: 1, start: 7});
+  await post({type: 'chunkResult', id: 7, output: long, error: 'fejl', plots: ['p1', 'p2']});
+  const box = page.locator('.output-text');
+  await box.evaluate(e => (e.focus(), (e.scrollTop = 300)));
+  await box.hover();
+  await page.mouse.wheel(150, 0);
+  await expect.poll(() => box.evaluate(e => e.scrollLeft)).toBeGreaterThan(0);
+  await expect.poll(() => page.evaluate(() => window.chunkPlot?.plot)).toBe('p1');
+  await post({type: 'chunkPlot', id: 7, plot: 'p1', error: 'Plottet mangler.'});
+  await expect.poll(() => page.evaluate(() => window.chunkPlot?.plot)).toBe('p2');
+  await expect(box).toBeFocused();
+  expect(await box.evaluate(e => e.scrollTop)).toBe(300);
+  // A run waiting for its turn is lost with R. It cannot take the ID of the next one.
+  await page.locator('[data-chunk]').first().click();
+  await expect(page.locator('.output-head [role=status]')).toHaveText('Running…');
+  await post({type: 'state', phase: 'restarting', session: 'fixture', label: 'R'});
+  await expect(page.locator('.output-head [role=status]')).toHaveText('');
+  await page.getByRole('button', {name: 'Plot 2', exact: true}).click();
+  await expect(page.locator('.output-plot')).toHaveText('R ended before this plot was drawn.');
+  // Cutting the first of two chunks that open alike leaves the results of the second.
+  await post({type: 'chunkRun', id: 8, version: 1, start: text.indexOf('2\n')});
+  await post({type: 'chunkResult', id: 8, output: 'to\n', plots: []});
+  await page.locator('#script').evaluate((e: HTMLTextAreaElement, end) => (e.focus(), e.setSelectionRange(0, end)), 20);
+  await page.keyboard.press('Control+x');
+  await expect(page.locator('#script')).toHaveValue(text.slice(20));
+  await expect(box).toHaveText('to');
+  await expect(page.locator('.output-head [role=status]')).toHaveText('');
 });

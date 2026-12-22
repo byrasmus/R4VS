@@ -1,10 +1,12 @@
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const {spawn, spawnSync} = require('node:child_process');
-const {once} = require('node:events');
-const fs = require('node:fs');
-const path = require('node:path');
-const build = process.env.R4VS_TEST_OUT || path.join(__dirname, '../out');
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {spawn, spawnSync} from 'node:child_process';
+import {once} from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
+import {tmpdir} from 'node:os';
+
+const build = process.env.R4VS_TEST_OUT || path.join(import.meta.dirname, '../out');
 const binary = path.join(build, process.platform === 'win32' ? 'r4vs-runtime.exe' : 'r4vs-runtime');
 
 test(
@@ -13,11 +15,11 @@ test(
     timeout: 120000
   },
   async t => {
-    const cwd = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'r4vs-report-'));
+    const cwd = fs.mkdtempSync(path.join(tmpdir(), 'r4vs-report-'));
     const child = spawn(binary, ['--preview'], {cwd, stdio: ['pipe', 'pipe', 'inherit']});
     const exited = once(child, 'close');
     // Hooks run in order: end a chunk's leftover process before waiting for the worker.
-    let pid;
+    let pid = 0;
     t.after(() => {
       try {
         if (pid) process.kill(pid);
@@ -33,10 +35,10 @@ test(
     });
     const stream = child.stdout.setEncoding('utf8')[Symbol.asyncIterator]();
     let id = 0;
-    function send(mode, text = '') {
+    function send(mode: string, text = '') {
       child.stdin.write(++id + ' ' + mode + ' ' + Buffer.byteLength(text) + '\n' + text);
     }
-    async function render(mode, text, expected) {
+    async function render(mode: string, text: string, expected: string) {
       send(mode, text);
       let response = '';
       while (!response.endsWith('\0')) {
@@ -49,9 +51,9 @@ test(
       if (header !== id + ' ' + expected) throw Error(header + ' ' + output);
       return output;
     }
-    const doc = fs.readFileSync(path.resolve(__dirname, '../../fixtures/report.qmd'), 'utf8');
+    const doc = fs.readFileSync(path.resolve(import.meta.dirname, '../../fixtures/report.qmd'), 'utf8');
     if (
-      spawnSync('pandoc', ['--version']).error?.code === 'ENOENT' &&
+      (spawnSync('pandoc', ['--version']).error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT' &&
       !process.env.QUARTO_PANDOC &&
       !process.env.RSTUDIO_PANDOC
     )

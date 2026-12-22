@@ -28,7 +28,16 @@ type Filter = {
 };
 export type Selection = {sort?: number; down: boolean; search: string; filters: Filter[]; facet?: number};
 type Window = Selection & {row: number; col: number; full?: boolean};
-type SourceRange = {version: number; start: number; end: number; chunk?: boolean; whole?: boolean};
+type SourceRange = {
+  version: number;
+  start: number;
+  end: number;
+  chunk?: boolean;
+  whole?: boolean;
+  // The command whose results show under the chunk, and whether the chunk changed since.
+  output?: number;
+  stale?: boolean;
+};
 type Feedback = {
   version: number;
   environment: boolean;
@@ -105,7 +114,8 @@ export type Query =
   | {forget: {plot: string}}
   | {export: {plot: string; format: PlotFormat; path: string} & PlotSize};
 export type ConsoleInput =
-  {owner: number; console: string; continuation?: number; sourceLine?: number} | {owner: number; cancel: number};
+  | {owner: number; console: string; continuation?: number; sourceLine?: number; chunk?: number}
+  | {owner: number; cancel: number};
 export type ConsoleResponse = {owner: number; execution: number; prompt?: number} & (
   {answer: string} | {frame: number} | {interrupt: true}
 );
@@ -423,13 +433,27 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       range.start >= 0 &&
       range.end > range.start
     ) {
-      this.sourceRanges.set(panel, {
+      const next = {
         version: range.version,
         start: range.start,
         end: range.end,
         chunk: range.chunk === true,
-        whole: range.whole === true && range.chunk === true && this.reports.has(panel)
-      });
+        whole: range.whole === true && range.chunk === true && this.reports.has(panel),
+        output: Number.isSafeInteger(range.output) ? range.output : undefined,
+        stale: range.stale === true
+      };
+      const last = this.sourceRanges.get(panel);
+      this.sourceRanges.set(panel, next);
+      // New results leave the target itself, and an approval for it, unchanged.
+      if (
+        last &&
+        last.version === next.version &&
+        last.start === next.start &&
+        last.end === next.end &&
+        last.chunk === next.chunk &&
+        last.whole === next.whole
+      )
+        return;
     } else if (!this.sourceRanges.delete(panel)) return;
     if (panel.active) this.sourceRevision++;
   }
@@ -463,10 +487,30 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       return this.sourceRevision;
   }
 
-  get currentChunk() {
+  /** The R chunk at the caret and, where Console is shared, the run whose results show under it. */
+  currentChunk(results = false) {
     const selected = this.selectedSource();
     const id = this.sourceId;
-    if (selected?.range.whole && id !== undefined) return {id, version: selected.doc.version};
+    if (!selected?.range.whole || id === undefined) return;
+    // Clear Console also removes what a run left to share.
+    const shared = results && this.entries.some(e => e.type === 'command' && e.id === selected.range.output);
+    const run = shared ? this.history.find(command => command.id === selected.range.output) : undefined;
+    return {
+      id,
+      version: selected.doc.version,
+      output: run && {command: run.id, status: run.status, plots: run.plotPages, stale: selected.range.stale}
+    };
+  }
+
+  get sourceStart() {
+    return this.selectedSource()?.range.start;
+  }
+
+  /** Tells every view of a report about a run of one of its chunks. */
+  showChunk(doc: vscode.TextDocument, message: object, sender?: vscode.WebviewPanel) {
+    for (const [panel, owner] of this.panels)
+      if (owner === doc && this.reports.has(panel))
+        void panel.webview.postMessage(panel === sender ? {...message, submitted: true} : message);
   }
 
   sourceTarget(id: number | undefined, execute = false) {
@@ -1635,6 +1679,20 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             await vscode.workspace.fs.writeFile(file, Buffer.from(message.text, 'utf8'));
             break;
           }
+          case 'chunkPlot': {
+            const {id, plot} = message;
+            try {
+              if (!report || typeof plot !== 'string') throw new Error('Invalid chunk plot.');
+              const size = checkPlotSize(message);
+              const {image, error} = await this.run({render: {plot, ...size, pane: false}}, doc, message.session);
+              if (error || !image) throw new Error(error ?? 'R returned no plot image.');
+              send({type: 'chunkPlot', id, plot, png: image, colors: size.colors});
+            } catch (error) {
+              const text = error instanceof Error ? error.message : String(error);
+              send({type: 'chunkPlot', id, plot, error: text, busy: /busy/i.test(text)});
+            }
+            break;
+          }
           case 'plot':
             if (!this.belongs(doc) || message.session !== this.state.session) return;
             if (message.action !== 'export') {
@@ -1790,7 +1848,13 @@ export class Workbench implements vscode.CustomTextEditorProvider {
                 message.cancel
               )
                 throw new Error('Source changed. Review the selection and run it again.');
-              await this.run({owner, console: code, sourceLine: message.sourceLine}, doc, message.session, panel);
+              const chunk = report && Number.isSafeInteger(message.chunk) ? message.chunk : undefined;
+              await this.run(
+                {owner, console: code, sourceLine: message.sourceLine, chunk},
+                doc,
+                message.session,
+                panel
+              );
               break;
             }
             if (continuation !== undefined && !Number.isSafeInteger(continuation)) throw new Error('Invalid prompt.');
@@ -1998,7 +2062,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}' 'strict-dynamic' 'wasm-unsafe-eval'; connect-src ${web.cspSource}; style-src ${web.cspSource}; style-src-elem ${web.cspSource} 'unsafe-inline'; img-src blob: data:; form-action 'none'; base-uri 'none'">
       ${terminal}
       <link rel="stylesheet" href="${asset('resources/workbench.css')}">
-      </head><body data-view="${view}"><script nonce="${nonce}" type="module" src="${asset('resources/host.js')}"></script></body></html>`;
+      </head><body data-view="${view}"><script nonce="${nonce}" type="module" src="${asset('out/host.mjs')}"></script></body></html>`;
   }
 
   private panelState(panel: vscode.WebviewPanel) {

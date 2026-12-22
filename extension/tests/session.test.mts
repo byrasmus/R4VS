@@ -688,6 +688,18 @@ test.suite('R sessions', {concurrency}, () => {
     assert.ifError((await render('p1')).error);
     assert.ifError((await render('p251')).error);
     assert.equal((await run('plot(1)')).plot, 'p508');
+    const plots = Array.from({length: 508}, (_, i) => 'p' + (i + 1)).filter(id => id !== 'p250');
+    assert.ifError(
+      (await run('registerS3method("anyDuplicated", "list", function(...) 0L, envir = asNamespace("base"))')).error
+    );
+    for (const invalid of [plots.slice(1), [...plots.slice(1), 'p2'], [...plots.slice(1), 'p250']])
+      assert.match((await run({forget: {plots: invalid}})).error, /history changed|no longer available/);
+    assert.ifError((await render('p1')).error);
+    assert.ifError((await render('p508')).error);
+    assert.ifError((await run({forget: {plots}})).error);
+    assert.match((await render('p1')).error, /no longer available/);
+    assert.match((await render('p508')).error, /no longer available/);
+    assert.equal((await run('plot(2)')).plot, 'p509');
     r.send('cat(length(getHook("before.plot.new")), length(getHook("before.grid.newpage")))');
     // This run adds one hook of each kind. Earlier runs left none and the user's hook stays.
     assert.equal((await r.read()).output, '2 1');
@@ -725,11 +737,13 @@ test.suite('R sessions', {concurrency}, () => {
     assert.ifError((await r.read()).result.error);
     r.send(
       `n <- n + 1L; label <- rawToChar(as.raw(255)); Encoding(label) <- "bytes"
-    bad <- list(1); names(bad) <- label; View(data.frame(y=n), title=label); rm(label)`,
+    bad <- list(1); names(bad) <- label; View(data.frame(y=n), title=label); rm(label); plot(1); plot(2)`,
       'agent'
     );
     const failed = await r.read();
     assert.match(failed.result.error, /preview/);
+    assert.deepEqual(failed.result.pages, ['p1']);
+    assert.equal(failed.result.plot, null);
     assert.equal(failed.result.table, undefined);
     assert.deepEqual(failed.result.objects, []);
     assert.equal(failed.result.count, 3);
@@ -752,6 +766,9 @@ test.suite('R sessions', {concurrency}, () => {
     assert.ok(png.length > 3 * 1024 * 1024);
     assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [2400, 2000]);
     assert.equal(png.toString('ascii', png.length - 8, png.length - 4), 'IEND');
+    // The failed preview left no hidden recording, so these are all of them.
+    r.send({forget: {plots: [...failed.result.pages, plotted.result.plot]}});
+    assert.ifError((await r.read()).result.error);
     r.send({owner: 1, console: 'cat(Sys.getpid(), n, d$x)'});
     assert.equal((await r.read()).continuation, false);
     assert.equal((await r.read()).output, r.pid + ' 0 42');

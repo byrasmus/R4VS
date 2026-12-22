@@ -153,15 +153,12 @@ export function activate(context: vscode.ExtensionContext) {
       ? vscode.workspace.getWorkspaceFolder(doc.uri)?.uri.toString() === project
       : doc.uri.scheme === 'file' && path.dirname(doc.uri.fsPath) === looseFolder;
   }
-  const shiny: Shiny = new Shiny(
-    context,
-    () => {
-      const tab = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
-      if (session && tab instanceof vscode.TabInputCustom && tab.viewType === 'r4vs.workbench' && belongsToSession(tab))
-        return tab.uri;
-    },
-    id => ui.shinyChanged(id)
-  );
+  function activeWorkbench() {
+    const tab = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+    if (session && tab instanceof vscode.TabInputCustom && tab.viewType === 'r4vs.workbench' && belongsToSession(tab))
+      return tab.uri;
+  }
+  const shiny: Shiny = new Shiny(context, activeWorkbench, id => ui.shinyChanged(id));
   let selectedR: string | undefined;
   const build = new Build(binary, message => ui.buildChanged(message));
   const probe = context.asAbsolutePath('out/' + (process.platform === 'win32' ? 'embedded.exe' : 'embedded'));
@@ -565,11 +562,7 @@ export function activate(context: vscode.ExtensionContext) {
   function toolSession() {
     if (!settings().get('agentTools') || !session || !vscode.workspace.isTrusted || project !== selectedProject())
       throw new Error('Live R tools unavailable.');
-    const tab = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
-    if (
-      !(tab instanceof vscode.TabInputCustom && tab.viewType === 'r4vs.workbench' && belongsToSession(tab)) &&
-      !ui.viewerActive
-    )
+    if (!activeWorkbench() && !ui.viewerActive)
       throw new Error('Select the R workbench or Data Viewer in the original project.');
     return session;
   }
@@ -757,6 +750,33 @@ export function activate(context: vscode.ExtensionContext) {
     checkSharing('shiny');
     return shiny.target(input.action, input.revision);
   }
+  function removalTool(scope: 'selected' | 'history'): vscode.LanguageModelTool<PlotRequest> {
+    return {
+      prepareInvocation({input}) {
+        checkPlot(input);
+        const {title, detail} = ui.plotRemoval(scope);
+        return {
+          confirmationMessages: {
+            title,
+            message: new vscode.MarkdownString().appendText(detail)
+          }
+        };
+      },
+      async invoke({input}, token) {
+        checkPlot(input);
+        if (token.isCancellationRequested) throw new Error('Cancelled.');
+        const approval = approvalRevision;
+        // After dispatch cancellation cannot undo the removal. Reconcile the UI before withholding results.
+        await ui.removePlots(scope, input.plot, 'agent', async command => (await run(command, 'agent')).result);
+        if (approval !== approvalRevision || input.session !== toolSession() || token.isCancellationRequested)
+          throw new Error('Removal dispatched. Refresh session status before taking any further action.');
+        return toolResult({
+          removed: scope === 'history' ? 'history' : input.plot,
+          verification: 'Refresh session status and check the remaining page count.'
+        });
+      }
+    };
+  }
   shutdown = async () => {
     ui.closeReports();
     await stop();
@@ -773,6 +793,19 @@ export function activate(context: vscode.ExtensionContext) {
         invalidateApprovals();
     }),
     vscode.commands.registerCommand('r4vs.setupLayout', setupLayout),
+    vscode.commands.registerCommand('r4vs.clearPlots', async () => {
+      const doc = activeWorkbench();
+      const target = session;
+      const revision = ui.plotId;
+      if (!doc || !target || !revision || busy() || ui.awaitingInput || !vscode.workspace.isTrusted)
+        throw new Error('Select an idle, trusted R workbench with plots.');
+      const {title, detail} = ui.plotRemoval('history');
+      const answer = await vscode.window.showWarningMessage(title, {modal: true, detail}, 'Clear All');
+      if (answer !== 'Clear All') return;
+      if (session !== target || doc.toString() !== activeWorkbench()?.toString() || !vscode.workspace.isTrusted)
+        throw new Error('The original R workbench is no longer active.');
+      await ui.removePlots('history', revision, 'user', async command => (await run(command, 'user')).result);
+    }),
     vscode.commands.registerCommand('r4vs.openShortcuts', async () => {
       await vscode.commands.executeCommand('workbench.action.openApplicationSettingsJson', {
         revealSetting: {key: 'r4vs.rstudioBindings', edit: true}
@@ -1014,31 +1047,8 @@ export function activate(context: vscode.ExtensionContext) {
         });
       }
     }),
-    vscode.lm.registerTool<PlotRequest>('r4vs_remove_plot', {
-      prepareInvocation({input}) {
-        checkPlot(input);
-        const {title, detail} = ui.plotRemoval();
-        return {
-          confirmationMessages: {
-            title,
-            message: new vscode.MarkdownString().appendText(detail)
-          }
-        };
-      },
-      async invoke({input}, token) {
-        checkPlot(input);
-        if (token.isCancellationRequested) throw new Error('Cancelled.');
-        const approval = approvalRevision;
-        // After dispatch cancellation cannot undo the removal. Reconcile the UI before withholding results.
-        await ui.removePlot(input.plot, 'agent', async command => (await run(command, 'agent')).result);
-        if (approval !== approvalRevision || input.session !== toolSession() || token.isCancellationRequested)
-          throw new Error('Removal dispatched. Refresh session status before taking any further action.');
-        return toolResult({
-          removed: input.plot,
-          verification: 'Refresh session status and check the remaining page count.'
-        });
-      }
-    }),
+    vscode.lm.registerTool('r4vs_remove_plot', removalTool('selected')),
+    vscode.lm.registerTool('r4vs_clear_plots', removalTool('history')),
     vscode.lm.registerTool<PlotExport>('r4vs_export_plot', {
       async prepareInvocation({input}) {
         const {target, size, file, relative} = checkPlotExport(input);

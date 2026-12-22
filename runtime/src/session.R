@@ -18,6 +18,11 @@ function(input) {
   # Older R installations without mutable hash tables still need plot replay.
   recordings <- if ("hashtab" %in% getNamespaceExports("utils")) utils::hashtab() else new.env(parent = emptyenv())
   plot_count <- 0L
+  forget_plot <- function(name) {
+    if (is.environment(recordings)) {
+      if (!is.null(recordings[[name]])) rm(list = name, envir = recordings)
+    } else utils::remhash(recordings, name)
+  }
   retain_plot <- function(drawing) {
     next_id <- plot_count + 1L
     name <- paste0("p", next_id)
@@ -687,10 +692,14 @@ function(input) {
           },
           export = exported <- export_plot(command$export),
           forget = {
-            name <- command$forget$plot
-            if (is.environment(recordings)) {
-              if (!is.null(recordings[[name]])) rm(list = name, envir = recordings)
-            } else utils::remhash(recordings, name)
+            ids <- command$forget[["plots"]]
+            if (!is.null(ids)) {
+              count <- if (is.environment(recordings)) length(recordings) else utils::numhash(recordings)
+              if (!length(ids) || length(ids) != count || base::anyDuplicated.default(ids))
+                stop("Plot history changed. Check the remaining pages.")
+              for (id in ids) recorded(id)
+              if (is.environment(recordings)) recordings <<- new.env(parent = emptyenv()) else utils::clrhash(recordings)
+            } else forget_plot(command$forget[["plot"]])
           },
           table = {
             table <- window(command$table, line)
@@ -804,6 +813,8 @@ function(input) {
         pages = pages
       ))
     }
+    # A failed preview or PNG cannot publish its last page. Keep only the IDs in the reply.
+    if (!is.null(image)) forget_plot(image)
     send(body)
   })
 

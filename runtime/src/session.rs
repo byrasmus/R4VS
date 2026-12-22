@@ -51,6 +51,16 @@ enum Command {
     Query(Query),
 }
 
+impl Command {
+    fn is_read(&self) -> bool {
+        match self {
+            Self::Query(Query::Forget(_)) => false,
+            Self::Query(_) | Self::Table { .. } => true,
+            _ => false,
+        }
+    }
+}
+
 // R answers these as they are.
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -90,9 +100,14 @@ enum Query {
         scale: f64,
         path: String,
     },
-    Forget {
-        plot: String,
-    },
+    Forget(PlotRemoval),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum PlotRemoval {
+    Selected { plot: String },
+    History { plots: Vec<String> },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -730,9 +745,7 @@ impl<W: Write> Session<'_, W> {
                     // submission waits for a turn. Code never queues.
                     let room = match command {
                         Command::Wait { wait: true } => matches!(origin, Origin::User),
-                        Command::Query(_) | Command::Table { .. } => {
-                            self.waiting.len() < READ_CAPACITY - 1
-                        }
+                        _ if command.is_read() => self.waiting.len() < READ_CAPACITY - 1,
                         _ => false,
                     };
                     if self.reading
@@ -822,7 +835,7 @@ fn supervise(
 
     let mut prompt = None;
     while let Some((request_id, origin, command)) = session.next()? {
-        session.reading = matches!(command, Command::Query(_) | Command::Table { .. });
+        session.reading = command.is_read();
         let flight = || Flight {
             request: request_id,
             origin,
@@ -830,11 +843,8 @@ fn supervise(
         };
         // A Console line must first receive its boolean parse reply. An interrupt
         // snapshot in place of that reply would break the session protocol.
-        session.flight = matches!(
-            command,
-            Command::Code { .. } | Command::Query(_) | Command::Table { .. }
-        )
-        .then(flight);
+        // A confirmed removal cannot be interrupted between releasing pages and acknowledgement.
+        session.flight = (session.reading || matches!(command, Command::Code { .. })).then(flight);
         let reply = match &command {
             Command::Console {
                 frame,
@@ -1108,8 +1118,8 @@ fn console_and_control_share_storage_and_reject_an_incomplete_reply() {
 }
 
 #[test]
-fn read_queue_is_bounded_and_never_queues_code() {
-    let (tx, rx) = sync_channel(16);
+fn read_queue_is_bounded_and_never_queues_mutations() {
+    let (tx, rx) = sync_channel(17);
     let reply = |body: &[u8]| {
         tx.send(Event::Reply {
             bytes: body.to_vec(),
@@ -1122,6 +1132,7 @@ fn read_queue_is_bounded_and_never_queues_code() {
     reply(br#"{"pid":1}"#);
     for (index, topic) in [
         "active",
+        "forget",
         "first",
         "agent turn",
         "agent",
@@ -1136,6 +1147,7 @@ fn read_queue_is_bounded_and_never_queues_code() {
     .enumerate()
     {
         let command = match *topic {
+            "forget" => json!({"forget":{"plots":["p1","p2"]}}),
             "code" => json!("stop('must not run')"),
             "turn" | "agent turn" => json!({"wait":true}),
             _ => json!({"help":{"topic":topic}}),

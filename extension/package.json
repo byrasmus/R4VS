@@ -64,6 +64,12 @@
         "category": "R4VS"
       },
       {
+        "command": "r4vs.clearPlots",
+        "title": "Clear Plot History",
+        "category": "R4VS",
+        "enablement": "activeCustomEditorId == r4vs.workbench && r4vs.active"
+      },
+      {
         "command": "r4vs.start",
         "title": "Start R",
         "category": "R4VS"
@@ -377,6 +383,33 @@
         "icon": "$(trash)",
         "userDescription": "Remove one selected plot from the live session after confirmation. Saved files stay unchanged.",
         "modelDescription": "Only for an explicit request to remove the selected plot, such as 'fjern mit plot'. Copy session and plot from idle r4vs_session_status. Removes one page from Plots permanently. No image or code is shared. Never use to clear all plots. Recheck status for the remaining page count and selection. Stop if the target changes or removal is uncertain. Never retry automatically.",
+        "when": "config.r4vs.agentTools && r4vs.active",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "session": {
+              "type": "string"
+            },
+            "plot": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "session",
+            "plot"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "r4vs_clear_plots",
+        "displayName": "Clear R Plot History",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "rPlotsClear",
+        "icon": "$(trash)",
+        "userDescription": "Remove every plot from the live session after confirmation. Saved files stay unchanged.",
+        "modelDescription": "Only for an explicit request to clear the entire plot history, such as 'ryd alle mine plots'. Copy session and plot from idle r4vs_session_status. Confirm the total and irreversible effect. Never use to remove just the selected plot. No image, code or saved file is shared or deleted from disk. Verify no plot remains in fresh status for the same session. Never retry automatically.",
         "when": "config.r4vs.agentTools && r4vs.active",
         "inputSchema": {
           "type": "object",

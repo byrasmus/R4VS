@@ -50,6 +50,7 @@ export async function run() {
     names,
     [
       'r4vs_build',
+      'r4vs_clear_plots',
       'r4vs_debug',
       'r4vs_execute',
       'r4vs_export_plot',
@@ -745,21 +746,21 @@ export async function run() {
       draw = Promise.withResolvers<Json>();
       const revision = pages.plotId;
       await assert.rejects(
-        pages.removePlot(revision, 'user', async () => {
+        pages.removePlots('selected', revision, 'user', async () => {
           throw new Error('R is busy');
         }),
         /R is busy/
       );
       assert.equal(pages.viewMessage('zoom').png.toString(), 'cached');
       const release = Promise.withResolvers<Json>();
-      const removal = pages.removePlot(revision, 'agent', (query: Json) => {
+      const removal = pages.removePlots('selected', revision, 'agent', (query: Json) => {
         assert.deepEqual(query, {forget: {plot: 't1'}});
         return release.promise;
       });
       assert.equal(pages.currentPlot().id, 't1');
       release.resolve({count: 0});
       await removal;
-      await assert.rejects(pages.removePlot(revision, 'agent', assert.fail), /plot has changed/);
+      await assert.rejects(pages.removePlots('selected', revision, 'agent', assert.fail), /plot has changed/);
       assert.equal(pages.viewMessage('zoom').png, undefined);
       late.resolve({image: Buffer.from('removed'), render: {...size, width: 8}});
       await new Promise(resolve => setImmediate(resolve));
@@ -782,7 +783,7 @@ export async function run() {
       assert.equal(pages.viewMessage('zoom').png.toString(), 'new theme');
       pages.resizePlot('zoom', undefined);
       const pendingRemoval = Promise.withResolvers<Json>();
-      const previous = pages.removePlot(pages.plotId, 'user', () => pendingRemoval.promise);
+      const previous = pages.removePlots('selected', pages.plotId, 'user', () => pendingRemoval.promise);
       await pages.plotAction({action: 'prev', id: pages.plotMessage().id}, pagePanel);
       pendingRemoval.resolve({count: 0});
       await previous;
@@ -790,7 +791,7 @@ export async function run() {
       assert.equal(pages.plotTarget().total, 6);
       // Navigation to an undrawn page can be refused while removal is pending.
       const failedRemoval = Promise.withResolvers<Json>();
-      const removing = pages.removePlot(pages.plotId, 'user', () => failedRemoval.promise);
+      const removing = pages.removePlots('selected', pages.plotId, 'user', () => failedRemoval.promise);
       draw = Promise.withResolvers<Json>();
       pages.resizePlot('zoom', size);
       draw.reject(new Error('R is busy'));
@@ -831,7 +832,9 @@ export async function run() {
       preserveFocus: true
     });
     live.panels.set(sender, script);
-    const removed = live.removePlot(pair.plot, 'user', (query: Json) => live.run(query, script, session, sender));
+    const removed = live.removePlots('selected', pair.plot, 'user', (query: Json) =>
+      live.run(query, script, session, sender)
+    );
     live.panels.delete(sender);
     sender.dispose();
     await removed;
@@ -849,7 +852,28 @@ export async function run() {
         live.run({render: {plot, width: 300, height: 200, scale: 1, pane: false}}, script, session),
         /no longer available/
       );
+    const clearPlots = (plot: number) =>
+      invoke('r4vs_clear_plots', {input: {session, plot}, toolInvocationToken: undefined});
+    const plotHistory = await live.run('plot(3); plot(4); plot(5)', script, session);
+    const beforeClear = await settledPlots();
+    assert.equal(beforeClear.total, 3);
+    assert.match(live.plotRemoval('history').detail, /all 3 plots/);
+    await assert.rejects(clearPlots(remaining.plot), /changed plot/);
+    await clearPlots(beforeClear.plot);
+    const cleared = await status();
+    assert.equal(cleared.session, session);
+    assert.equal(cleared.plot, undefined);
+    for (const plot of [...plotHistory.pages, plotHistory.plot])
+      await assert.rejects(
+        live.run({render: {plot, width: 300, height: 200, scale: 1, pane: false}}, script, session),
+        /no longer available/
+      );
+    const newPlot = await live.run('plot(6)', script, session);
+    assert.notEqual(newPlot.plot, created.pages[0]);
+    const replacement = await settledPlots();
+    assert.equal(replacement.total, 1);
     await settings.update('sharedSurfaces', [], vscode.ConfigurationTarget.Global);
+    await assert.rejects(clearPlots(replacement.plot), /Sharing disabled/);
     const current = await status();
     assert.equal(current.session, session);
     assert.equal(current.workingDirectory, undefined, 'an unshared Console keeps the folder private');

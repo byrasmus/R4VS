@@ -111,7 +111,7 @@ export type Query =
   | {table: Window}
   | {object: {name: string; limit?: number}}
   | {render: {plot: string; pane: boolean} & PlotSize}
-  | {forget: {plot: string}}
+  | {forget: {plot: string} | {plots: string[]}}
   | {export: {plot: string; format: PlotFormat; path: string} & PlotSize};
 export type ConsoleInput =
   | {owner: number; console: string; continuation?: number; sourceLine?: number; chunk?: number}
@@ -1251,39 +1251,52 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     return this.chosenFolders.get(project.toString()) ?? project;
   }
 
-  plotRemoval() {
+  plotRemoval(scope: 'selected' | 'history') {
     const {label, session} = this.state;
+    const count = this.plots.length;
+    const target = scope === 'history' ? `all ${count} ${count === 1 ? 'plot' : 'plots'}` : 'one plot';
     return {
-      title: `Remove plot ${this.plotIndex + 1} of ${this.plots.length}?`,
-      detail: `${label} · ${session}\nRemove one plot from memory. This cannot be undone. Saved files stay unchanged. No image or code is shared.`
+      title: scope === 'history' ? 'Clear plot history?' : `Remove plot ${this.plotIndex + 1} of ${count}?`,
+      detail: `${label} · ${session}\nRemove ${target} from memory. This cannot be undone. Saved files stay unchanged. No image or code is shared.`
     };
   }
 
-  async removePlot(revision: number, origin: 'user' | 'agent', run: (command: Query) => Promise<Result>) {
+  async removePlots(
+    scope: 'selected' | 'history',
+    revision: number,
+    origin: 'user' | 'agent',
+    run: (command: Query) => Promise<Result>
+  ) {
     if (!revision || revision !== this.plotId) throw new Error('The plot has changed. Select it again.');
     const plot = this.currentPlot();
-    const page = this.plotIndex + 1;
-    this.broadcast({type: 'plotStatus', text: `Removing plot ${page}…`});
+    const history = this.plots;
+    const all = scope === 'history';
+    const count = history.length;
+    const target = all ? `${count} ${count === 1 ? 'plot' : 'plots'}` : `plot ${this.plotIndex + 1}`;
+    this.broadcast({type: 'plotStatus', text: `Removing ${target}…`});
     try {
-      const {error} = await run({forget: {plot: plot.id}});
+      const {error} = await run({forget: all ? {plots: history.map(page => page.id)} : {plot: plot.id}});
       if (error) throw new Error(error);
     } catch (error) {
       if (this.plots.includes(plot)) {
-        this.broadcast({type: 'plotStatus', text: `Removal of plot ${page} not confirmed. Check R before retrying.`});
+        this.broadcast({type: 'plotStatus', text: `Removal of ${target} not confirmed. Check R before retrying.`});
         this.renderPlots();
       }
       throw error;
     }
     // A new session can reuse the same R plot ID. Only remove the original object.
     const index = this.plots.indexOf(plot);
-    if (index < 0) throw new Error('Plot history changed during removal. Refresh session status.');
-    this.plots.splice(index, 1);
+    if (history !== this.plots || index < 0)
+      throw new Error('Plot history changed during removal. Refresh session status.');
+    const start = all ? 0 : index;
+    const removed = all ? count : 1;
+    history.splice(start, removed);
     for (const [view, shown] of this.plotViews) {
-      if (shown.plot === plot) this.plotViews.delete(view);
+      if (!history.includes(shown.plot)) this.plotViews.delete(view);
     }
-    this.selectPlot(this.plotIndex > index ? this.plotIndex - 1 : this.plotIndex);
+    this.selectPlot(Math.max(0, this.plotIndex >= start + removed ? this.plotIndex - removed : this.plotIndex));
     const by = origin === 'agent' ? 'Copilot removed' : 'Removed';
-    this.broadcast({type: 'plotStatus', text: `${by} plot ${page}.`});
+    this.broadcast({type: 'plotStatus', text: `${by} ${target}.`});
   }
 
   private async plotAction(message: {action: string; id: number}, panel: vscode.WebviewPanel) {
@@ -1294,13 +1307,13 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     if (action === 'clear') {
       const revision = this.revision;
       const {session} = this.state;
-      const {title, detail} = this.plotRemoval();
+      const {title, detail} = this.plotRemoval('selected');
       const answer = await vscode.window.showWarningMessage(title, {modal: true, detail}, 'Remove');
       if (answer !== 'Remove') return;
       const doc = this.panels.get(panel);
       if (!doc || !panel.active || session !== this.state.session)
         throw new Error('The original plot or editor is no longer active.');
-      await this.removePlot(revision, 'user', command => this.run(command, doc, session, panel));
+      await this.removePlots('selected', revision, 'user', command => this.run(command, doc, session, panel));
     } else if (action === 'prev' || action === 'next') {
       this.selectPlot(this.plotTarget(action === 'prev' ? 'previous' : 'next').index);
     }

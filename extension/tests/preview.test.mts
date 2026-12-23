@@ -113,6 +113,14 @@ test(
       fs.writeFileSync(file, quits);
       assert.match(await render('html', name + '\n' + quits, 'error'), /stopped before the file was written/);
     }
+    // The code sees the report's parameters, also when inline code marks the whole report.
+    const given = '---\nparams:\n  n: 6\n  navn: Åse\n  dato: !r as.Date("2026-01-02")\n---\n\n';
+    const uses = '```{r}\ncat(params$n * 7, params$navn, format(params$dato, "%Y"))\n```\n';
+    assert.match(await render('data', given + uses, 'data'), /42 Åse 2026/);
+    assert.match(await render('data', given + 'Value `r params$n * 7`\n', 'data'), /Value 42/);
+    // Only the front matter declares parameters, not a block further down.
+    const later = 'Tekst\n\n---\nparams:\n  n: 1\n---\n\nFindes: `r exists("params")`\n';
+    assert.match(await render('data', later, 'data'), /Findes: FALSE/);
     const inline = 'Value `r 6*7`';
     assert.match(await render('data', inline, 'data'), /Value 42/);
     assert.doesNotMatch(await render('reuse', 'New ' + inline, 'changed'), /Value 42/);

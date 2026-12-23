@@ -97,6 +97,7 @@ impl Worker<'_> {
         let mut cmd = Command::new(selected_r().unwrap_or_else(|| "R".into()));
         crate::r_environment(&mut cmd, self.scratch);
         cmd.env("R4VS_DOCUMENT_DIR", std::env::current_dir()?)
+            .env("R4VS_MARKER", self.marker)
             .args(["--vanilla", "--slave", "-e", script]);
         self.convert(id, cmd, input).map(|(out, _)| out)
     }

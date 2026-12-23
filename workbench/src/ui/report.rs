@@ -319,7 +319,8 @@ pub(super) fn run_above(chunk: Option<u32>) {
         let at = chunk.map_or_else(|| caret(ui).0, |start| ui.source.byte(start));
         // The chunk holding the caret is not above it.
         let end = ui.source.code(at, at).map_or(at, |body| body.start);
-        ui.run_chunks(0..end);
+        let above: Vec<_> = ui.source.evaluated(0..end).collect();
+        ui.run_chunks(above);
     });
 }
 
@@ -329,13 +330,17 @@ pub(super) fn run_below() {
         let at = caret(ui).0;
         // The chunk holding the caret is not below it either, also from its first line.
         let from = ui.source.block(at).map_or(at, |block| block.end);
-        ui.run_chunks(from..ui.source.text.len());
+        let below: Vec<_> = ui.source.evaluated(from..ui.source.text.len()).collect();
+        ui.run_chunks(below);
     });
 }
 
 pub(super) fn run_all() {
     show("console");
-    UI.with_borrow_mut(|ui| ui.run_chunks(0..ui.source.text.len()));
+    UI.with_borrow_mut(|ui| {
+        let all: Vec<_> = ui.source.evaluated(0..ui.source.text.len()).collect();
+        ui.run_chunks(all);
+    });
 }
 
 pub(super) fn run_next() {
@@ -347,9 +352,7 @@ pub(super) fn run_next() {
             el("state").set_inner_text("No R chunks below");
             return None;
         };
-        ui.execute(RunTarget::Chunk(Some(start as u32)));
-        ui.submitted
-            .is_some()
+        ui.run_chunks([start])
             .then(|| ui.source.row(ui.source.byte(start as u32)))
     });
     if let Some(row) = row {
@@ -484,7 +487,7 @@ pub(super) fn mount() {
         if let Some(start) = row_index(&e, "data-chunk") {
             focus("script");
             show("console");
-            UI.with_borrow_mut(|ui| ui.execute(RunTarget::Chunk(Some(start as u32))));
+            UI.with_borrow_mut(|ui| ui.run_chunk(start));
         }
     });
     listen(&el("chunk-actions"), "click", |e: MouseEvent| {

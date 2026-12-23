@@ -150,9 +150,13 @@ Copilot: “skjul koden i den her chunk” resolves through `chunk.id` for R at 
 
 ## Sections, chunks below and the status line
 
-The line under Source shows the caret's line and column and the section or chunk that holds it, like RStudio's status bar. The name opens a list of every section and chunk to go to. The Rust `Source` finds the name by binary search in the index it already has and builds the list only when it opens. The Chunk menu also runs all chunks above, below or in the document through the same queue as the keys. Below leaves out the chunk that holds the caret. An error, Stop or an edit ends the run. RStudio gives this command no key, but `executeSubsequentChunks` can be bound.
+The line under Source shows the caret's line and column and the section or chunk that holds it, like RStudio's status bar. The name opens a list of every section and chunk to go to. The Rust `Source` finds the name by binary search in the index it already has and builds the list only when it opens. The Chunk menu also runs all chunks above, below or in the document through the same queue as the keys. Below leaves out the chunk that holds the caret. RStudio gives this command no key, but `executeSubsequentChunks` can be bound.
 
-Copilot runs one approved chunk at a time and reads `chunk` from status. “Kør resten” means that it asks for each one in turn. It finds the section through [the caret](#the-caret-for-copilot). It cannot queue several chunks after one approval. That gap is open.
+Like RStudio, a chunk chosen while R runs waits its turn. Its Run button turns into a clock that takes it out again. Rust owns the one queue behind the buttons, the keys and the menu, and the runtime still sees one execution at a time. The queue holds where each chunk starts and ends, so edits move it, and a chunk runs as it reads when its turn comes, once VS Code has the same text. One edit that covers its first line, or reaches across its old or new end, can have put another chunk in its place, so the chunk is left out. An error, Stop, a refused run, an unfinished expression, a conflict in Source or another session ends the queue, also when the stopped code catches the interrupt. The toolbar then says how many chunks did not run. Closing the report ends its queue without a message. Nothing is replayed.
+
+Open: a run that R4VS refuses before R sees it also ends the queue. It happens when another tab or Copilot takes R first, or when the report changes while a plot is being redrawn.
+
+Copilot runs one approved chunk at a time and reads `chunk` from status. While R is busy, `queuedChunks` names the document and header lines of the chunks the user has waiting, so it neither repeats them nor takes them for finished. Lines are shared only with Source. It cannot remove a chunk from the queue. “Kør resten” means that it asks for each one in turn. It finds the section through [the caret](#the-caret-for-copilot). It cannot queue several chunks after one approval. That gap is open.
 
 ## Find and replace in Source
 

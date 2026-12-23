@@ -42,6 +42,8 @@ struct Chunks {
     line: i32,
     gaps: super::super::Gaps,
     running: Option<usize>,
+    // The body offsets of the chunks that wait for R.
+    queued: Vec<usize>,
     blocks: Vec<std::ops::Range<usize>>,
     // The fence row and body offset of each toolbar, and whether it can run the chunks above.
     heads: Vec<(usize, usize, bool)>,
@@ -329,6 +331,10 @@ impl Ui {
             line: h,
             gaps: self.hints.gaps.clone(),
             running: self.running_chunk(),
+            queued: self
+                .queued()
+                .filter_map(|at| self.source.fenced(at))
+                .collect(),
             blocks: self
                 .source
                 .chunk_blocks(rows.clone())
@@ -375,11 +381,19 @@ impl Ui {
                 )
                 .unwrap();
             }
-            write!(
-                html,
-                "<button data-chunk='{start}' title='Run Current Chunk' \
-                 aria-label='Run chunk at line {line}'><svg><use href='#i-play'/></svg></button></span>"
-            )
+            if chunks.queued.contains(start) {
+                write!(
+                    html,
+                    "<button class='waits' data-chunk='{start}' title='Waiting for R. Click to remove from the queue' \
+                     aria-label='Remove chunk at line {line} from the queue'><svg><use href='#i-clock'/></svg></button></span>"
+                )
+            } else {
+                write!(
+                    html,
+                    "<button data-chunk='{start}' title='Run Current Chunk' \
+                     aria-label='Run chunk at line {line}'><svg><use href='#i-play'/></svg></button></span>"
+                )
+            }
             .unwrap();
         }
         actions.set_inner_html(&html);

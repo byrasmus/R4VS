@@ -74,6 +74,7 @@ test.beforeEach(async ({page}) => {
             'findInFiles',
             'selection',
             'place',
+            'queued',
             'knit',
             'browse',
             'preview',
@@ -158,7 +159,7 @@ test('Run Chunk targets only the closed R body and keeps the caret and Console d
   await page.evaluate(() => {
     window.execute = undefined;
     window.postMessage({type: 'rejected', session: 'fixture'}, location.origin);
-    window.postMessage({type: 'state', phase: 'busy', session: 'fixture', label: 'R'}, location.origin);
+    window.postMessage({type: 'state', phase: 'starting', session: 'fixture', label: 'R'}, location.origin);
   });
   await expect(action).toBeDisabled();
   await page.evaluate(() => {
@@ -1305,6 +1306,111 @@ test('A report has RStudio sections, chunk insertion and a run of the chunks abo
   await state('ready');
   await expect(page.locator('#desk')).toHaveAttribute('data-phase', 'ready');
   expect(await code()).toBe('a <- 1\n');
+  await expect(page.locator('#state')).toHaveText('1 waiting chunk did not run');
+  // Like RStudio, a chunk chosen while R runs waits. A second click takes it out again.
+  const queued = () => page.evaluate(() => window.queued?.lines);
+  await page.getByRole('button', {name: 'Run chunk at line 6'}).click();
+  await expect.poll(code).toBe('a <- 1\n');
+  await run(4);
+  await page.getByRole('button', {name: 'Run chunk at line 16'}).click();
+  await page.getByRole('button', {name: 'Run chunk at line 13'}).click();
+  expect(await queued()).toEqual([16, 13]);
+  await page.getByRole('button', {name: 'Remove chunk at line 16 from the queue'}).click();
+  expect(await queued()).toEqual([13]);
+  // The chunk runs as it reads when its turn comes, also when an edit has moved it.
+  const moved = text.replace('---\n# En', '---\n\n# En');
+  await send({type: 'document', text: moved, crlf: false, kind: 'markdown', version: 4});
+  const longer = moved.replace('b <- 2', 'b <- 3');
+  await send({type: 'document', text: longer, crlf: false, kind: 'markdown', version: 5});
+  await expect.poll(queued).toEqual([14]);
+  expect(await code()).toBe('a <- 1\n');
+  await send({type: 'finished', id: 4, status: 'completed'});
+  await state('ready');
+  await expect.poll(code).toBe('b <- 3\n');
+  expect(await queued()).toEqual([]);
+  await run(5);
+  await page.getByRole('button', {name: 'Run chunk at line 17'}).click();
+  // The chunk goes away before its turn, so nothing runs in its place.
+  const shorter = longer.slice(0, longer.lastIndexOf('```{r}'));
+  await send({type: 'document', text: shorter, crlf: false, kind: 'markdown', version: 6});
+  await expect.poll(queued).toEqual([]);
+  await send({type: 'finished', id: 5, status: 'completed'});
+  await state('ready');
+  await expect(page.locator('#state')).toHaveText('1 waiting chunk did not run');
+  expect(await code()).toBe('b <- 3\n');
+  // Two chunks change places in one edit. Neither may run in the other's place, and the one
+  // left still runs. The notice is there when it ends.
+  const three = '```{r en}\na\n```\n```{r to}\nb\n```\n```{r}\nlast\n```\n';
+  const swapped = '```{r to}\nb\n```\n```{r en}\na\n```\n```{r}\nlast\n```\n';
+  const chunk = (line: number) => page.getByRole('button', {name: `Run chunk at line ${line}`, exact: true}).click();
+  await send({type: 'document', text: three, crlf: false, kind: 'markdown', version: 7});
+  await expect(script).toHaveValue(three);
+  await chunk(7);
+  await expect.poll(code).toBe('last\n');
+  await run(6);
+  for (const line of [1, 4, 7]) await chunk(line);
+  await send({type: 'document', text: swapped, crlf: false, kind: 'markdown', version: 8});
+  await expect.poll(queued).toEqual([7]);
+  await page.evaluate(() => (window.execute = undefined));
+  await send({type: 'finished', id: 6, status: 'completed'});
+  await state('ready');
+  await expect.poll(code).toBe('last\n');
+  await run(7);
+  // Stop ends the queue, also when the code catches the interrupt and completes.
+  await chunk(1);
+  await state('interrupting');
+  await expect.poll(queued).toEqual([]);
+  await send({type: 'finished', id: 7, status: 'completed'});
+  await state('ready');
+  await expect(page.locator('#state')).toHaveText('3 waiting chunks did not run');
+  expect(await code()).toBe('last\n');
+  // A chunk chosen while R reads an unfinished Console expression must not wait forever.
+  await page.locator('#input').fill('x <- (');
+  await page.locator('#input').press('Enter');
+  await expect.poll(code).toBe('x <- (');
+  await chunk(4);
+  await expect.poll(queued).toEqual([4]);
+  await send({type: 'state', phase: 'continuation', session: 'fixture', label: 'R', continuation: 9});
+  await expect.poll(queued).toEqual([]);
+  await expect(page.getByRole('button', {name: 'Run chunk at line 4', exact: true})).toBeDisabled();
+  await state('ready');
+  await expect(page.locator('#state')).toHaveText('1 waiting chunk did not run');
+  await chunk(4);
+  await expect.poll(code).toBe('a\n');
+  // A refused run drops those behind it.
+  await chunk(7);
+  await send({type: 'rejected', session: 'fixture'});
+  await expect.poll(queued).toEqual([]);
+  await expect(page.locator('#state')).toHaveText('1 waiting chunk did not run');
+  // One edit removes the waiting chunk and changes the next. Both start alike, so the edit
+  // begins inside the first. The next must not run in its place.
+  const pair = '```{r}\na\n```\n```{r}\nb\n```\n';
+  await send({type: 'document', text: pair, crlf: false, kind: 'markdown', version: 9});
+  await expect(script).toHaveValue(pair);
+  await chunk(4);
+  await expect.poll(code).toBe('b\n');
+  await run(8);
+  await chunk(1);
+  await expect.poll(queued).toEqual([1]);
+  await send({type: 'document', text: '```{r}\nb2\n```\n', crlf: false, kind: 'markdown', version: 10});
+  await expect.poll(queued).toEqual([]);
+  await send({type: 'finished', id: 8, status: 'completed'});
+  await state('ready');
+  await expect(page.locator('#state')).toHaveText('1 waiting chunk did not run');
+  expect(await code()).toBe('b\n');
+  // A waiting chunk that is empty when its turn comes is counted too.
+  await chunk(1);
+  await expect.poll(code).toBe('b2\n');
+  await run(9);
+  await chunk(1);
+  await send({type: 'document', text: '```{r}\n```\n', crlf: false, kind: 'markdown', version: 11});
+  await expect(script).toHaveValue('```{r}\n```\n');
+  await send({type: 'finished', id: 9, status: 'completed'});
+  await state('ready');
+  await expect(page.locator('#state')).toHaveText('1 waiting chunk did not run');
+  expect(await code()).toBe('b2\n');
+  await send({type: 'document', text, crlf: false, kind: 'markdown', version: 12});
+  await expect(script).toHaveValue(text);
   await script.focus();
   await script.evaluate((s: HTMLTextAreaElement, i) => s.setSelectionRange(i, i), text.length);
   await script.press('Control+Alt+i');

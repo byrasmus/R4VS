@@ -673,6 +673,21 @@ impl Source {
             .map(|body| self.offset(body.start))
     }
 
+    /// Where the chunk with this body starts and ends, with its fences, in offsets.
+    pub fn whole(&self, body: usize) -> Option<Range<usize>> {
+        let block = self.block(self.byte(body as u32))?;
+        Some(self.offset(block.start)..self.offset(block.end))
+    }
+
+    /// The body of the chunk whose first line starts here, if it can run.
+    pub fn fenced(&self, fence: usize) -> Option<usize> {
+        let start = self.byte(fence as u32);
+        self.block(start).filter(|block| block.start == start)?;
+        let body = self.lines.get(self.row(start) + 1)?;
+        self.current_chunk(body.offset as u32, body.offset as u32)
+            .map(|_| body.offset)
+    }
+
     /// The chunk whose first line is this row, and where it starts.
     pub fn chunk_at(&self, row: usize) -> Option<(usize, &str)> {
         let start = self.lines.get(row)?.byte;
@@ -3401,6 +3416,23 @@ mod tests {
         }
         assert_eq!(s.issues.len(), 1);
         assert!(s.paint(0..10).contains("class='wave'"));
+    }
+
+    #[test]
+    fn a_waiting_chunk_is_found_by_its_first_line_and_only_while_it_can_run() {
+        let mut s = Source {
+            kind: Kind::Markdown,
+            ..Default::default()
+        };
+        s.update("Æ🧪\n```{r}\nx\n```\n```{r}\n```\n```{python}\ny\n```\n```{r}\nz".into());
+        let at = |s: &Source, text: &str| s.offset(s.text.find(text).unwrap());
+        let (fence, body) = (at(&s, "```{r}\nx"), at(&s, "x\n"));
+        assert_eq!(s.whole(body), Some(fence..at(&s, "```{r}\n```")));
+        assert_eq!(s.fenced(fence), Some(body));
+        // Not a first line, an empty chunk, another language and an open fence.
+        for start in ["x\n", "```{r}\n```", "```{python}", "```{r}\nz"] {
+            assert_eq!(s.fenced(at(&s, start)), None, "{start}");
+        }
     }
 
     #[test]

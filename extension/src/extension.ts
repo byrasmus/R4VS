@@ -920,6 +920,7 @@ export function activate(context: vscode.ExtensionContext) {
             stop: target?.stop,
             frame: actions?.includes('stack') ? target?.scope?.frame : undefined,
             actions,
+            queuedChunks: sharedSurfaces?.includes('source') ? ui.queuedChunks : undefined,
             build: packageBuild,
             preview
           });
@@ -929,6 +930,7 @@ export function activate(context: vscode.ExtensionContext) {
             session,
             busy: true,
             operations: [...pending.values()].map(({operation, origin}) => ({operation, origin})),
+            queuedChunks: sharedSurfaces?.includes('source') ? ui.queuedChunks : undefined,
             // A restart is how a user leaves code that never returns, so it stays available.
             rVersions: versions,
             build: packageBuild,

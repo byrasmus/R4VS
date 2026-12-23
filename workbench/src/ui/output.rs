@@ -353,6 +353,28 @@ impl Ui {
         let source = &self.source;
         self.hints.trail.edited(edit, |at| source.follow(at));
         self.find.edited(edit);
+        if let Some(queue) = &mut self.queue {
+            let waited = queue.left.len();
+            queue.left.retain_mut(|chunk| {
+                let moved = |at: usize| at + edit.end - edit.to;
+                if edit.from >= chunk.end {
+                    return true;
+                }
+                if edit.to <= chunk.start {
+                    *chunk = moved(chunk.start)..moved(chunk.end);
+                    return true;
+                }
+                // One edit across a chunk's border can put another chunk in its place.
+                if edit.from <= chunk.start || edit.to > chunk.end {
+                    return false;
+                }
+                chunk.end = moved(chunk.end);
+                let block = source.block(source.byte(chunk.start as u32));
+                block.is_some_and(|b| (source.offset(b.start)..source.offset(b.end)) == *chunk)
+            });
+            self.skipped += waited - queue.left.len();
+            self.tell_queue();
+        }
         let wrapped = self.wrap_edit(edit);
         if self.outputs.list.is_empty() && self.folds.is_empty() {
             if wrapped {

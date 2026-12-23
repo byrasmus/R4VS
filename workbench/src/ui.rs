@@ -193,6 +193,10 @@ enum Action<'a> {
     Popout {
         id: u32,
     },
+    // The first lines of the chunks that wait for R.
+    Queued {
+        lines: &'a [usize],
+    },
     Chunks {
         chunks: Vec<output::Kept>,
         codes: Vec<(u32, &'a str)>,
@@ -764,6 +768,11 @@ struct Ui {
     submitted: Option<String>,
     // The chunks left in a run of several and the command now running.
     queue: Option<Queue>,
+    queued_lines: Vec<usize>,
+    // Whether R can run a chunk now or after the code it runs.
+    queues: bool,
+    // How many waiting chunks an error, Stop or an edit left out.
+    skipped: usize,
     outputs: output::Outputs,
     // UTF-16 offsets of the folded lines in order.
     folds: Vec<usize>,
@@ -1024,8 +1033,9 @@ enum RunTarget {
 
 struct Queue {
     session: String,
-    version: u32,
-    left: std::collections::VecDeque<usize>,
+    // Where each chunk starts and ends. Edits move them.
+    left: std::collections::VecDeque<Range<usize>>,
+    // The command to wait for, once the host has named it, and whether it completed.
     command: Option<u32>,
     done: bool,
 }
@@ -1220,52 +1230,135 @@ impl Ui {
         }
     }
 
-    // Runs chunks one at a time so each keeps its own Console entry and source line.
-    fn run_chunks(&mut self, bytes: std::ops::Range<usize>) {
-        if self.submitted.is_some() || !self.ready {
-            return;
+    /// Runs a chunk, or lets it wait for R. A waiting chunk leaves the queue again.
+    fn run_chunk(&mut self, body: usize) {
+        let chunk = self.source.whole(body);
+        if let Some(queue) = &mut self.queue
+            && let Some(i) = queue
+                .left
+                .iter()
+                .position(|at| Some(at.start) == chunk.as_ref().map(|c| c.start))
+        {
+            queue.left.remove(i);
+            return self.show_queue();
         }
-        if self.pending {
-            el("state")
-                .set_inner_text("Waiting for edits. Run the chunks again when synchronized.");
-            return;
-        }
-        let left: std::collections::VecDeque<_> = self.source.evaluated(bytes).collect();
-        if left.is_empty() {
-            el("state").set_inner_text("No R chunks to run here");
-            return;
-        }
-        self.queue = Some(Queue {
-            session: self.session.clone(),
-            version: self.version,
-            left,
-            command: None,
-            done: true,
-        });
-        self.next_chunk();
+        self.run_chunks([body]);
     }
 
-    // An error, Stop, an edit or another session ends the run. Nothing is replayed.
+    // Runs chunks one at a time so each keeps its own Console entry and source line. Chunks
+    // chosen while R works come after those that wait already, like in RStudio.
+    fn run_chunks(&mut self, bodies: impl IntoIterator<Item = usize>) -> bool {
+        if !self.queues {
+            el("state").set_inner_text("R cannot take chunks now");
+            return false;
+        }
+        if !el("conflict").hidden() {
+            el("state").set_inner_text("Resolve the Source conflict first.");
+            return false;
+        }
+        let bodies: Vec<_> = bodies.into_iter().collect();
+        if bodies.is_empty() {
+            el("state").set_inner_text("No R chunks to run here");
+            return false;
+        }
+        if self.queue.is_none() {
+            self.skipped = 0;
+        }
+        let running = self.history.last().filter(|c| c.status == "running");
+        let queue = self.queue.get_or_insert_with(|| Queue {
+            session: self.session.clone(),
+            left: Default::default(),
+            command: running.map(|command| command.id),
+            done: running.is_none() && self.submitted.is_none(),
+        });
+        for chunk in bodies
+            .into_iter()
+            .filter_map(|body| self.source.whole(body))
+        {
+            if queue.left.iter().all(|at| at.start != chunk.start) {
+                queue.left.push_back(chunk);
+            }
+        }
+        self.next_chunk();
+        self.show_queue();
+        true
+    }
+
+    // An error, Stop or another session ends the run. Nothing is replayed. A chunk runs as it
+    // reads when its turn comes, and only once VS Code has the same text.
     fn next_chunk(&mut self) {
-        let Some(mut queue) = self.queue.take_if(|q| q.done && self.ready) else {
+        if self.pending || self.dirty.is_some() || self.submitted.is_some() || !self.ready {
+            return;
+        }
+        let Some(mut queue) = self.queue.take_if(|queue| queue.done) else {
             return;
         };
-        if self.submitted.is_some() || queue.session != self.session {
-            return;
+        if queue.session != self.session {
+            return self.show_queue();
         }
-        let Some(start) = queue.left.pop_front() else {
-            return;
-        };
-        if queue.version != self.version || self.pending {
-            el("state").set_inner_text("Report changed. The remaining chunks did not run.");
-            return;
+        while let Some(chunk) = queue.left.pop_front() {
+            let Some(body) = self.source.fenced(chunk.start) else {
+                self.skipped += 1;
+                continue;
+            };
+            self.execute(RunTarget::Chunk(Some(body as u32)));
+            if self.submitted.is_some() {
+                queue.command = None;
+                queue.done = false;
+                self.queue = Some(queue);
+                break;
+            }
         }
-        self.execute(RunTarget::Chunk(Some(start as u32)));
-        if self.submitted.is_some() {
-            queue.command = None;
-            queue.done = false;
-            self.queue = Some(queue);
+        if self.queue.is_none() && self.skipped > 0 {
+            el("state").set_inner_text(&self.skipped_text());
         }
+        self.show_queue();
+    }
+
+    /// Marks the waiting chunks and tells the host their lines, so Copilot can see them.
+    fn show_queue(&mut self) {
+        if self
+            .queue
+            .as_ref()
+            .is_some_and(|q| q.left.is_empty() && q.done)
+        {
+            self.queue = None;
+        }
+        self.tell_queue();
+        self.draw_source();
+    }
+
+    fn tell_queue(&mut self) {
+        let lines: Vec<_> = self
+            .queued()
+            .map(|at| self.source.row(self.source.byte(at as u32)) + 1)
+            .collect();
+        if lines != self.queued_lines {
+            send(Action::Queued { lines: &lines });
+            self.queued_lines = lines;
+        }
+    }
+
+    fn drop_queue(&mut self) {
+        if let Some(queue) = self.queue.take() {
+            self.skipped += queue.left.len();
+            if self.ready && self.skipped > 0 {
+                el("state").set_inner_text(&self.skipped_text());
+            }
+            self.show_queue();
+        }
+    }
+
+    fn skipped_text(&self) -> String {
+        match self.skipped {
+            1 => "1 waiting chunk did not run".into(),
+            n => format!("{n} waiting chunks did not run"),
+        }
+    }
+
+    fn queued(&self) -> impl Iterator<Item = usize> {
+        let chunks = self.queue.iter().flat_map(|queue| &queue.left);
+        chunks.map(|chunk| chunk.start)
     }
 
     fn submit(&mut self, submission: Submission) {
@@ -2676,6 +2769,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             };
             if ui.pending && text != ui.source.text {
                 el("conflict").set_hidden(false);
+                ui.drop_queue();
                 if ui.build.take().is_some() {
                     el("build-status").set_inner_text("Resolve the Source conflict first.");
                 }
@@ -2702,6 +2796,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             ui.draw_outline();
             ui.sync_edit();
             ui.feedback(true, cursor);
+            ui.next_chunk();
         }
         Message::Ack { version } => {
             if ui.pending && ui.version.checked_add(1) == Some(version) {
@@ -2711,6 +2806,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 let cursor = assistance::selection();
                 ui.publish_selection(cursor);
                 ui.feedback(true, cursor);
+                ui.next_chunk();
             }
         }
         Message::State {
@@ -2806,6 +2902,11 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 ui.reset_reference(snapshot);
             }
             ui.ready = phase == "ready";
+            // A stopped run can still complete. An unfinished expression names no command.
+            if phase == "interrupting" || continuation.is_some() {
+                ui.drop_queue();
+            }
+            let skipped = ui.skipped_text();
             if continuation.is_some() && continuation != ui.continuation {
                 if let Some(mut sent) = ui.submitted.take()
                     && sent == area("input").value()
@@ -2870,6 +2971,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 "busy" => "Running…",
                 "restarting" => "Restarting R…",
                 // Ready shows the version on its dropdown, with the status dot.
+                "ready" if ui.skipped > 0 => &skipped,
                 "ready" if started => "R is ready",
                 "ready" => "",
                 _ => "",
@@ -2904,7 +3006,12 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 }
             }
             disabled("execute", !ui.ready);
-            disabled("chunk-actions", !ui.ready);
+            // While R runs or checks a chunk, the buttons and keys let another wait.
+            ui.queues = ui.ready
+                || phase == "busy"
+                || execution.is_some()
+                || phase == "checking" && ui.queue.is_some();
+            disabled("chunk-actions", !ui.queues);
             if off || phase == "restarting" {
                 // A restart keeps the Console's lines, History and draft, like RStudio.
                 if off && !keep_console {
@@ -2950,6 +3057,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 ui.environment();
             }
             if off || phase == "restarting" {
+                ui.drop_queue();
                 ui.chunks_offline();
             }
             ui.next_chunk();
@@ -3002,7 +3110,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             if let Some(queue) = ui.queue.as_mut().filter(|q| q.command == Some(id)) {
                 queue.done = completed;
                 if !completed {
-                    ui.queue = None;
+                    ui.drop_queue();
                 }
                 ui.next_chunk();
             }
@@ -3010,7 +3118,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
         Message::Rejected { session } => {
             if ui.session == session {
                 ui.submitted = None;
-                ui.queue = None;
+                ui.drop_queue();
                 ui.chunk_ended(Some(None));
             }
         }
@@ -3022,10 +3130,10 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 el("data-size").set_inner_text("Previous results · waiting for R…");
                 disabled("export-data", true);
             }
-            if command.submitted
-                && let Some(queue) = &mut ui.queue
-            {
-                queue.command = Some(command.id);
+            match &mut ui.queue {
+                Some(queue) if command.submitted => queue.command = Some(command.id),
+                Some(_) => {}
+                None => ui.skipped = 0,
             }
             let submitted_prompt = command.submitted
                 && ui
@@ -3412,7 +3520,15 @@ fn dispatch(operation: Operation, id: &str) {
         }
         Operation::RunChunk => {
             show("console");
-            UI.with_borrow_mut(|ui| ui.execute(RunTarget::Chunk(None)));
+            UI.with_borrow_mut(|ui| {
+                let (start, end) = assistance::selection();
+                match ui.source.current_chunk(start, end) {
+                    Some(body) => {
+                        ui.run_chunks([ui.source.offset(body.start)]);
+                    }
+                    None => ui.execute(RunTarget::Chunk(None)),
+                }
+            });
         }
         Operation::RunNextChunk => report::run_next(),
         Operation::RunChunksAbove => report::run_above(None),

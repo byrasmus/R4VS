@@ -188,6 +188,15 @@ export async function run() {
   const approvedChunk = chunks.sourceTarget(chunkId, true);
   assert.equal(approvedChunk.code, reportText.slice(bodyStart, bodyEnd));
   assert.equal(approvedChunk.whole, true);
+  // Busy status names the waiting chunks and never keeps a queue that ended.
+  chunks.setQueued(caret, [3, 9]);
+  assert.deepEqual(
+    chunks.queuedChunks?.map((q: any) => q.lines),
+    [[3, 9]]
+  );
+  assert.throws(() => chunks.setQueued(caret, [0]), /Invalid chunk queue/);
+  chunks.setQueued(caret, []);
+  assert.equal(chunks.queuedChunks, undefined);
   // Results under the chunk reach every view of the report, and never expire an approval for it.
   const posted: Json[] = [];
   caret.webview = {postMessage: (message: object) => posted.push(message)};

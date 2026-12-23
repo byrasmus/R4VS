@@ -1154,6 +1154,9 @@ textarea {
   background: var(--bg);
   clip-path: inset(1px 0);
 }
+#chunk-actions .waits {
+  color: var(--dim);
+}
 #chunk-actions svg {
   width: 12px;
   height: 12px;

@@ -367,6 +367,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   private panels = new Map<vscode.WebviewPanel, vscode.TextDocument>();
   private sourceRanges = new Map<vscode.WebviewPanel, SourceRange>();
   private places = new Map<vscode.WebviewPanel, Place>();
+  private queued = new Map<vscode.WebviewPanel, number[]>();
   private applying = new WeakSet<vscode.WebviewPanel>();
   private sourceRevision = 0;
 
@@ -523,15 +524,35 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     const [panel, {version, line, part}] = shown;
     const doc = this.panels.get(panel);
     if (!doc || doc.isClosed || doc.version !== version || !this.belongs(doc) || !this.inFront(doc)) return;
-    // asRelativePath would give the whole path of a file outside the project.
-    const project = vscode.workspace.getWorkspaceFolder(doc.uri);
     return {
-      document: project ? vscode.workspace.asRelativePath(doc.uri) : path.basename(doc.uri.path),
+      document: this.documentName(doc),
       version,
       saved: !doc.isDirty,
       line,
       part: part && {firstLine: part[0], lastLine: part[1]}
     };
+  }
+
+  private documentName(doc: vscode.TextDocument) {
+    // asRelativePath would give the whole path of a file outside the project.
+    const project = vscode.workspace.getWorkspaceFolder(doc.uri);
+    return project ? vscode.workspace.asRelativePath(doc.uri) : path.basename(doc.uri.path);
+  }
+
+  private setQueued(panel: vscode.WebviewPanel, lines: unknown) {
+    if (!Array.isArray(lines) || !lines.every(line => Number.isSafeInteger(line) && line >= 1))
+      throw new Error('Invalid chunk queue.');
+    if (lines.length) this.queued.set(panel, lines);
+    else this.queued.delete(panel);
+  }
+
+  /** The chunks that wait for R, in the order they run, by the line of their header. */
+  get queuedChunks() {
+    const waiting = [...this.queued].flatMap(([panel, lines]) => {
+      const doc = this.panels.get(panel);
+      return doc && this.belongs(doc) ? [{document: this.documentName(doc), saved: !doc.isDirty, lines}] : [];
+    });
+    return waiting.length ? waiting : undefined;
   }
 
   private setPlace(panel: vscode.WebviewPanel, {version, line, part}: Place) {
@@ -1925,6 +1946,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       terminal.close(null);
       this.selectSource(panel);
       this.places.delete(panel);
+      this.queued.delete(panel);
       this.panels.delete(panel);
       releasePrompt();
       if (this.previewPanel === panel) {
@@ -1950,6 +1972,8 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             clearFeedback();
             terminal.close();
             this.selectSource(panel);
+            // A page loaded again starts without a queue.
+            this.queued.delete(panel);
             this.panels.set(panel, doc);
             shortcuts(true);
             preferences();
@@ -2348,6 +2372,9 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             }
             break;
           }
+          case 'queued':
+            if (this.chunked.has(panel)) this.setQueued(panel, message.lines);
+            break;
           case 'place':
             if (!viewer) this.setPlace(panel, message);
             break;

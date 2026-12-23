@@ -219,6 +219,27 @@ export async function run() {
   assert.deepEqual([changed.text, changed.shows], ['nu', [2, 'da']]);
   chunks.keepChunks(reportDoc, [held(2, {same: false})], []);
   assert.deepEqual(restored(), [], 'a broken fence has no place to show it');
+  // A window with a result follows its chunk to the next run, and keeps it after a clear.
+  const shown: Json[] = [];
+  const popped = {webview: {postMessage: (message: object) => shown.push(message)}};
+  chunks.resultWindows.set(popped, {
+    uri: reportDoc.uri.toString(),
+    result: {id: 2, output: 'da', plots: [], session: ''}
+  });
+  chunks.keepChunks(reportDoc, [held(2, {pending: 3})], [[3, 'nu']]);
+  gave(9);
+  assert.equal(shown.length, 0, 'another chunk ran');
+  gave(3);
+  assert.deepEqual([shown[0].type, shown[0].result.id, shown[0].result.ended], ['popout', 3, true]);
+  chunks.keepChunks(reportDoc, [held(3)], []);
+  // A fast run ends before the view has told which chunk it belongs to.
+  gave(4);
+  assert.equal(shown.length, 1);
+  chunks.keepChunks(reportDoc, [held(3, {pending: 4})], [[4, 'nu']]);
+  chunks.keepChunks(reportDoc, [held(4)], []);
+  assert.deepEqual([shown.length, shown[1].result.id], [2, 4], 'the window follows a fast run once');
+  chunks.resultWindows.clear();
+  chunks.keepChunks(reportDoc, [held(9)], [[9, 'x']]);
   chunks.keepChunks(reportDoc, [], []);
   const {results, codes} = chunks.kept.get(reportDoc.uri.toString());
   assert.deepEqual([restored(), results.size, codes.size], [[], 0, 0]);

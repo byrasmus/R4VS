@@ -189,6 +189,10 @@ enum Action<'a> {
         topic: &'a str,
         package: Option<&'a str>,
     },
+    // Shows a chunk's result in a window of its own.
+    Popout {
+        id: u32,
+    },
     Chunks {
         chunks: Vec<output::Kept>,
         codes: Vec<(u32, &'a str)>,
@@ -634,6 +638,13 @@ enum Message {
     },
     #[serde(rename = "chunkResult")]
     ChunkResult(output::Results),
+    Popout {
+        result: output::Results,
+        session: String,
+    },
+    Redraw,
+    #[serde(rename = "plotsLost")]
+    PlotsLost,
     Chunks {
         chunks: Vec<output::Restored>,
     },
@@ -2491,16 +2502,18 @@ fn close_clear(restore: bool) {
 /// Reports the device-pixel size of the pane or Zoom window so R redraws the plot to fit.
 #[wasm_bindgen]
 pub fn plot_resized(view: &str) {
-    let canvas = el(if view == "zoom" {
-        "zoom-view"
-    } else {
-        "plot-canvas"
-    });
+    // The canvas gives the size, the second element the colors.
+    let (canvas, painted) = match view {
+        "zoom" => ("zoom-view", "image"),
+        "output" => ("chunk-outputs", "chunk-outputs"),
+        _ => ("plot-canvas", "image"),
+    };
+    let canvas = el(canvas);
     let window = web_sys::window().unwrap();
     let ratio = window.device_pixel_ratio();
     // The image sits on the editor background in the editor foreground. R draws in them.
     let colors = window
-        .get_computed_style(&el("image"))
+        .get_computed_style(&el(painted))
         .ok()
         .flatten()
         .and_then(|style| {
@@ -2512,8 +2525,11 @@ pub fn plot_resized(view: &str) {
             };
             Some([color("background-color")?, color("color")?])
         });
-    if view == "pane" {
+    if view != "zoom" {
         UI.with_borrow_mut(|ui| ui.recolor_outputs(colors));
+    }
+    if view == "output" {
+        return;
     }
     let (width, height) = (canvas.client_width(), canvas.client_height());
     if width < 1 || height < 1 {
@@ -2527,6 +2543,17 @@ pub fn plot_resized(view: &str) {
         closed: false,
         colors,
     });
+}
+
+/// Show in New Window shows one chunk's whole result.
+#[wasm_bindgen]
+pub fn mount_output() {
+    let document = web_sys::window().unwrap().document().unwrap();
+    document.body().unwrap().set_inner_html(
+        "<div id=output-status role=status></div>\
+             <main id=chunk-outputs tabindex=-1 aria-label='Chunk Output'></main>",
+    );
+    output::mount_alone();
 }
 
 /// Plot Zoom shows only the selected plot, redrawn at the window's size.
@@ -2935,6 +2962,9 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             submitted,
         } => ui.chunk_run(id, version, start, submitted),
         Message::ChunkResult(result) => ui.chunk_result(result),
+        Message::Popout { result, session } => ui.popout(result, session),
+        Message::Redraw => ui.draw_next_plot(),
+        Message::PlotsLost => ui.lose_plots(),
         Message::Chunks { chunks } => ui.restore_outputs(chunks),
         Message::ChunkPlot(reply) => ui.chunk_plot(reply),
         Message::Parameters(form) => parameters::open(ui, form),

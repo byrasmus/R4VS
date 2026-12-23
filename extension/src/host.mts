@@ -6,13 +6,16 @@ import init, {
   source_settled,
   mount,
   mount_zoom,
+  mount_output,
   plot_resized,
   restyle
 } from './r4vs_ui.js';
 
 type Bytes = Uint8Array<ArrayBuffer>;
 type Send = (action: string, options?: object) => void;
-type PlotView = 'pane' | 'zoom';
+type PlotView = 'pane' | 'zoom' | 'output';
+// Zoom and a chunk's own window have no workbench around them.
+const view = (document.body.dataset.view ?? 'workbench') as 'workbench' | 'zoom' | 'output';
 // VS Code's settings under editor and terminal.integrated, with their own names.
 type Typography = {
   lineHeight: number;
@@ -96,7 +99,7 @@ const mac = /Mac/.test(navigator.platform);
 let typography: Typography | undefined;
 // VS Code's own rule: 0 follows the font size, below 8 is a factor and the rest is pixels.
 function typeset() {
-  if (!typography || document.body.dataset.view === 'zoom') return;
+  if (!typography || view !== 'workbench') return;
   const {lineHeight, letterSpacing, tabSize, lineNumbers, cursorStyle, cursorBlinking, cursorWidth} = typography;
   const {wordWrap, wordWrapColumn} = typography;
   const style = document.documentElement.style;
@@ -122,7 +125,7 @@ function typeset() {
 // The font also follows a VS Code zoom or theme change, which only shows in the computed style.
 let fonts = '';
 function refit(force = false) {
-  if (document.body.dataset.view === 'zoom') return;
+  if (view !== 'workbench') return;
   const {font} = getComputedStyle(el('script'));
   if (!force && font === fonts) return;
   fonts = font;
@@ -250,17 +253,17 @@ function onMessage({data}: MessageEvent<Message>) {
     return;
   }
   if (data.type === 'plot') {
-    const view = data.view ?? 'pane';
+    const pane = data.view ?? 'pane';
     // keep marks the image already shown as stale without sending its bytes again.
-    if (data.keep) data.png = plotUrls.get(view);
+    if (data.keep) data.png = plotUrls.get(pane);
     else {
-      const old = plotUrls.get(view);
+      const old = plotUrls.get(pane);
       if (old) URL.revokeObjectURL(old);
-      plotUrls.delete(view);
+      plotUrls.delete(pane);
     }
     if (typeof data.png === 'object') {
       data.png = imageUrl(data.png);
-      plotUrls.set(view, data.png);
+      plotUrls.set(pane, data.png);
     }
   }
   if (data.type === 'chunkPlot' && typeof data.png === 'object') data.png = imageUrl(data.png);
@@ -283,7 +286,15 @@ function onMessage({data}: MessageEvent<Message>) {
 
 try {
   await init();
-  if (document.body.dataset.view === 'zoom') {
+  if (view === 'output') {
+    mount_output();
+    let rest: number | undefined;
+    new ResizeObserver(() => {
+      clearTimeout(rest);
+      rest = window.setTimeout(() => plot_resized('output'), 150);
+    }).observe(el('chunk-outputs'));
+    plot_resized('output');
+  } else if (view === 'zoom') {
     mount_zoom();
     new ResizeObserver(() => plot_resized('zoom')).observe(el('zoom-view'));
   } else {
@@ -301,10 +312,10 @@ try {
   }
   // VS Code changes body classes and theme variables when the color theme changes.
   // Plots draw in the editor colours, so a theme change redraws them.
-  const view: PlotView = document.body.dataset.view === 'zoom' ? 'zoom' : 'pane';
+  const plots: PlotView = view === 'workbench' ? 'pane' : view;
   const recolor = new MutationObserver(() => {
     refit();
-    plot_resized(view);
+    plot_resized(plots);
   });
   for (const node of [document.documentElement, document.body])
     recolor.observe(node, {attributes: true, attributeFilter: ['class', 'style']});

@@ -328,6 +328,8 @@ type ChunkResult = {
   plots: string[];
   session: string;
 };
+// Next is the command of a new run of the same chunk.
+type ResultWindow = {uri: string; result: ChunkResult; next?: number};
 type KeptChunk = {at: number; same: boolean; text?: string; folded: boolean; shows?: number; pending?: number};
 // The code of each run is the whole chunk as it ran. The last is the newest run a view reported.
 type KeptChunks = {
@@ -568,6 +570,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     this.keptChunks(doc).results.set(result.id, {...result, session});
     // A report opened again since the run started is another document object.
     const uri = doc.uri.toString();
+    this.followRuns(uri);
     for (const [panel, owner] of this.panels)
       if (owner.uri.toString() === uri && this.chunked.has(panel))
         void panel.webview.postMessage({type: 'chunkResult', ...result});
@@ -601,12 +604,28 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       throw new Error('Invalid chunk results.');
     const kept = this.keptChunks(doc);
     kept.chunks = chunks;
+    this.followRuns(doc.uri.toString());
     for (const [id, code] of codes) kept.codes.set(id, code);
     const held = new Set(kept.chunks.flatMap(c => [c.shows, c.pending]));
     for (const id of held) kept.last = Math.max(kept.last, id ?? 0);
     // A newer result can be on its way to a view that has not reported it yet.
     for (const runs of [kept.results, kept.codes])
       for (const id of runs.keys()) if (id <= kept.last && !held.has(id)) runs.delete(id);
+  }
+
+  // A window shows the newest finished run of its chunk. The result of a fast run can come
+  // before the view tells which chunk it belongs to.
+  private followRuns(uri: string) {
+    const kept = this.kept.get(uri);
+    if (!kept) return;
+    for (const [panel, shown] of this.resultWindows) {
+      if (shown.uri !== uri) continue;
+      shown.next = kept.chunks.find(c => c.shows === shown.result.id)?.pending ?? shown.next;
+      const result = kept.results.get(shown.next ?? 0);
+      if (!result || result.id === shown.result.id) continue;
+      shown.result = result;
+      this.showResult(panel, shown);
+    }
   }
 
   /** What an editor of this report that opens now should show under its chunks. */
@@ -658,6 +677,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
 
   private entries: Entry[] = [];
   private kept = new Map<string, KeptChunks>();
+  private resultWindows = new Map<vscode.WebviewPanel, ResultWindow>();
   private history: Command[] = [];
   private state = {type: 'state', phase: 'off', label: '', session: '', keepConsole: false};
   private prompt?: {panel: vscode.WebviewPanel; id: number};
@@ -1152,12 +1172,8 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   // Like RStudio's Zoom: a separate window that redraws the selected plot at its own size.
   private async openZoom() {
     if (this.zoom) return this.zoom.reveal();
-    const panel = vscode.window.createWebviewPanel('r4vs.plotZoom', 'Plot Zoom', vscode.ViewColumn.Active, {
-      enableScripts: true,
-      localResourceRoots: ['out', 'resources'].map(dir => vscode.Uri.joinPath(this.root, dir))
-    });
+    const panel = this.viewPanel('r4vs.plotZoom', 'Plot Zoom');
     this.zoom = panel;
-    panel.iconPath = vscode.Uri.joinPath(this.root, 'resources', 'icon.png');
     panel.onDidDispose(() => {
       this.zoom = undefined;
       this.resizePlot('zoom', undefined);
@@ -1167,14 +1183,80 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       if (message?.type === 'plotSize' && message.view === 'zoom') this.resizePlot('zoom', message);
     });
     panel.webview.html = this.page(panel.webview, 'zoom');
-    // The move command takes the active editor. Wait until that is the Zoom panel.
+    await this.ownWindow(panel);
+  }
+
+  private viewPanel(type: string, title: string) {
+    const panel = vscode.window.createWebviewPanel(type, title, vscode.ViewColumn.Active, {
+      enableScripts: true,
+      localResourceRoots: ['out', 'resources'].map(dir => vscode.Uri.joinPath(this.root, dir))
+    });
+    panel.iconPath = vscode.Uri.joinPath(this.root, 'resources', 'icon.png');
+    return panel;
+  }
+
+  // The move command takes the active editor. Wait until that is this panel.
+  private async ownWindow(panel: vscode.WebviewPanel) {
+    let closed = false;
     if (!panel.active)
       await new Promise<void>(resolve => {
-        const watch = panel.onDidChangeViewState(({webviewPanel}) => {
-          if (webviewPanel.active) resolve(watch.dispose());
+        const done = () => {
+          watch.dispose();
+          end.dispose();
+          resolve();
+        };
+        const watch = panel.onDidChangeViewState(() => panel.active && done());
+        const end = panel.onDidDispose(() => {
+          closed = true;
+          done();
         });
       });
-    if (this.zoom === panel) await vscode.commands.executeCommand('workbench.action.moveEditorToNewWindow');
+    if (!closed) await vscode.commands.executeCommand('workbench.action.moveEditorToNewWindow');
+  }
+
+  // Like RStudio's Show in New Window: a chunk's whole result, which follows new runs of the chunk.
+  private async openResult(doc: vscode.TextDocument, id: number) {
+    const uri = doc.uri.toString();
+    const result = this.kept.get(uri)?.results.get(id);
+    if (!result) throw new Error('This result is no longer available. Run the chunk again.');
+    for (const [panel, shown] of this.resultWindows) if (shown.result.id === id) return panel.reveal();
+    const panel = this.viewPanel('r4vs.chunkOutput', 'Chunk Output · ' + path.basename(doc.uri.path));
+    const shown: ResultWindow = {uri, result};
+    this.resultWindows.set(panel, shown);
+    panel.onDidDispose(() => this.resultWindows.delete(panel));
+    panel.webview.onDidReceiveMessage(message => {
+      if (message?.type === 'ready') this.showResult(panel, shown);
+      if (message?.type === 'chunkPlot')
+        void this.drawChunkPlot(doc, message).then(
+          // The window may close while R draws.
+          reply => this.resultWindows.has(panel) && panel.webview.postMessage(reply)
+        );
+    });
+    this.followRuns(uri);
+    panel.webview.html = this.page(panel.webview, 'output');
+    await this.ownWindow(panel);
+  }
+
+  private showResult(panel: vscode.WebviewPanel, {result: {session, ...result}}: ResultWindow) {
+    const ended = !session || session !== this.state.session;
+    void panel.webview.postMessage({type: 'popout', result: {...result, ended}, session});
+  }
+
+  private async drawChunkPlot(
+    doc: vscode.TextDocument,
+    message: Parameters<typeof checkPlotSize>[0] & {id: number; plot: unknown; session: string}
+  ) {
+    const {id, plot} = message;
+    try {
+      if (typeof plot !== 'string') throw new Error('Invalid chunk plot.');
+      const size = checkPlotSize(message);
+      const {image, error} = await this.run({render: {plot, ...size, pane: false}}, doc, message.session);
+      if (error || !image) throw new Error(error ?? 'R returned no plot image.');
+      return {type: 'chunkPlot', id, plot, png: image, colors: size.colors};
+    } catch (error) {
+      const text = error instanceof Error ? error.message : String(error);
+      return {type: 'chunkPlot', id, plot, error: text, busy: /busy/i.test(text)};
+    }
   }
 
   // The same export runs for the dialog and for the approved Copilot tool.
@@ -1947,20 +2029,12 @@ export class Workbench implements vscode.CustomTextEditorProvider {
           case 'chunks':
             if (this.chunked.has(panel)) this.keepChunks(doc, message.chunks, message.codes);
             break;
-          case 'chunkPlot': {
-            const {id, plot} = message;
-            try {
-              if (!this.chunked.has(panel) || typeof plot !== 'string') throw new Error('Invalid chunk plot.');
-              const size = checkPlotSize(message);
-              const {image, error} = await this.run({render: {plot, ...size, pane: false}}, doc, message.session);
-              if (error || !image) throw new Error(error ?? 'R returned no plot image.');
-              send({type: 'chunkPlot', id, plot, png: image, colors: size.colors});
-            } catch (error) {
-              const text = error instanceof Error ? error.message : String(error);
-              send({type: 'chunkPlot', id, plot, error: text, busy: /busy/i.test(text)});
-            }
+          case 'chunkPlot':
+            if (this.chunked.has(panel)) send(await this.drawChunkPlot(doc, message));
             break;
-          }
+          case 'popout':
+            if (this.chunked.has(panel)) await this.openResult(doc, message.id);
+            break;
           case 'plot':
             if (!this.belongs(doc) || message.session !== this.state.session) return;
             if (message.action !== 'export') {
@@ -2330,7 +2404,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     web.html = this.page(web, 'workbench');
   }
 
-  private page(web: vscode.Webview, view: 'workbench' | 'zoom') {
+  private page(web: vscode.Webview, view: 'workbench' | 'zoom' | 'output') {
     const asset = (file: string) => web.asWebviewUri(vscode.Uri.joinPath(this.root, file));
     const nonce = randomBytes(16).toString('hex');
     const terminal =
@@ -2383,6 +2457,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       this.installs = undefined;
       this.listed = [];
       this.broadcast({type: 'directory'});
+      for (const panel of this.resultWindows.keys()) void panel.webview.postMessage({type: 'plotsLost'});
       if (this.state.session) this.resetReports();
       this.snapshot++;
       this.feedback.clear();
@@ -2394,6 +2469,9 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     this.prompt = prompt;
     if (prompt) this.invalidateApprovals();
     this.notifyPanels();
+    // A plot that found R busy draws now.
+    if (phase === 'ready')
+      for (const panel of this.resultWindows.keys()) void panel.webview.postMessage({type: 'redraw'});
   }
 
   private notifyPanels(sameOutput = false) {

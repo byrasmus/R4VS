@@ -43,13 +43,14 @@ test.beforeEach(async ({page}) => {
         --vscode-focusBorder:#0078d4; --vscode-font-family:system-ui;
         --vscode-editor-font-size:14px; --vscode-editor-font-family:monospace;
       }</style>
-      <body class="vscode-dark"><script type="module" src="/out/host.mjs"></script>`
+      <body class="vscode-dark" data-view="${url.searchParams.get('view') ?? 'workbench'}"><script type="module" src="/out/host.mjs"></script>`
     });
   });
   await page.addInitScript(() => {
     window.acquireVsCodeApi = () => ({
       postMessage(message: Json) {
         if (message.type === 'ready') {
+          if (document.body.dataset.view !== 'workbench') return;
           window.postMessage({type: 'preferences', keys: true, sharing: false, nativePipe: true}, location.origin);
           window.postMessage({type: 'state', phase: 'ready', session: 'fixture', label: 'R'}, location.origin);
         } else if (message.type === 'explorer') {
@@ -79,6 +80,7 @@ test.beforeEach(async ({page}) => {
             'execute',
             'chunkPlot',
             'chunks',
+            'popout',
             'respond',
             'detail',
             'clearEnvironment',
@@ -3430,6 +3432,82 @@ test('Chunk results return when the report opens again, only to the same code', 
   await expect(page.locator('#chunk-outputs section')).toHaveCount(2);
   await post({type: 'chunkResult', id: 7, output: 'færdig\n', plots: []});
   await expect(page.locator('.output-text')).toHaveText('færdig');
+});
+
+test('Show in New Window gives a chunk result its own page', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  await post({type: 'document', text: '```{r}\n1\n```\n', crlf: false, kind: 'markdown', version: 1});
+  await post({type: 'chunkRun', id: 7, version: 1, start: 7});
+  await post({type: 'chunkResult', id: 7, output: 'tekst\n', plots: []});
+  const buttons = page.locator('.output-head button');
+  await expect(buttons).toHaveCount(3);
+  await page.getByRole('button', {name: 'Show in new window', exact: true}).click();
+  await expect.poll(() => page.evaluate(() => window.popout?.id)).toBe(7);
+
+  await page.goto('https://r4vs.test/?view=output');
+  await expect(page.locator('#chunk-outputs')).toBeVisible();
+  const section = page.locator('#chunk-outputs section');
+  const result = {id: 7, output: 'ø adv\n', marks: [[2, 5, 1]], plots: ['p1', 'p2']};
+  await post({type: 'popout', session: 's', result});
+  await expect.poll(() => page.evaluate(() => window.chunkPlot)).toMatchObject({id: 7, plot: 'p2', session: 's'});
+  // The plot fits the window, not the width of a report.
+  const {height, scale} = await page.evaluate(() => window.chunkPlot);
+  expect(height / scale).toBeLessThanOrEqual(page.viewportSize()!.height);
+  expect(height / scale).toBeGreaterThan(480);
+  await post({type: 'chunkPlot', id: 7, plot: 'p2', error: 'R is busy.', busy: true});
+  await expect(page.locator('.output-plot')).toHaveText('Drawing plot…');
+  await page.evaluate(() => (window.chunkPlot = undefined));
+  await post({type: 'redraw'});
+  await expect.poll(() => page.evaluate(() => window.chunkPlot?.plot)).toBe('p2');
+  await expect(buttons.first()).toBeHidden();
+  await page.getByRole('button', {name: 'R Console', exact: true}).click();
+  await expect(page.locator('.warned')).toHaveText('adv');
+  // Only what is not drawn is drawn when R is ready again.
+  const image = await page.evaluate(async () => {
+    const canvas = document.createElement('canvas');
+    const png = await new Promise<Blob>(done => canvas.toBlob(blob => done(blob!)));
+    return [...new Uint8Array(await png.arrayBuffer())];
+  });
+  const drawn = (plot: string) =>
+    page.evaluate(
+      ({plot, image}) => {
+        const {colors} = window.chunkPlot;
+        window.chunkPlot = undefined;
+        window.postMessage({type: 'chunkPlot', id: 7, plot, colors, png: new Uint8Array(image)}, location.origin);
+      },
+      {plot, image}
+    );
+  const asked = () => page.evaluate(() => window.chunkPlot?.plot);
+  await drawn('p2');
+  await expect.poll(asked).toBe('p1');
+  await drawn('p1');
+  await expect(page.locator('.output-views img')).toHaveCount(2);
+  await post({type: 'redraw'});
+  await page.waitForTimeout(100);
+  expect(await asked()).toBeUndefined();
+  // A plot that failed at one size is tried again at the next.
+  await page.getByRole('button', {name: 'Plot 2', exact: true}).click();
+  await expect.poll(asked).toBe('p2');
+  await page.evaluate(() => (window.chunkPlot = undefined));
+  await post({type: 'chunkPlot', id: 7, plot: 'p2', error: 'figure margins too large'});
+  await page.setViewportSize({width: 900, height: 500});
+  await expect.poll(asked).toBe('p2');
+  await drawn('p2');
+  // R ended. The image stays and nothing is asked of the next session.
+  await post({type: 'plotsLost'});
+  await page.setViewportSize({width: 1024, height: 640});
+  await page.waitForTimeout(400);
+  expect(await asked()).toBeUndefined();
+  await expect(page.locator('img.output-plot')).toBeVisible();
+  // A new run of the chunk replaces it and keeps the focus on the page.
+  await page.getByRole('button', {name: 'Plot 2', exact: true}).focus();
+  await post({type: 'popout', session: 's', result: {id: 8, output: '', error: 'fejl', plots: []}});
+  await expect(section).toHaveCount(1);
+  await expect(page.locator('.output-text')).toHaveText('fejl');
+  await expect(page.locator('#chunk-outputs')).toBeFocused();
+  await expect(page.getByRole('status')).toHaveText('Result of command 8');
+  await post({type: 'popout', session: 's', result: {id: 9, output: '', plots: []}});
+  await expect(page.locator('#chunk-outputs')).toContainText('No output');
 });
 
 test('Chunk plots draw one at a time and wait for a busy R', async ({page}) => {

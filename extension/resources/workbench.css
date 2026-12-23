@@ -1502,6 +1502,48 @@ section > .output-text:nth-child(2) {
 #chunk-outputs .stale > :not(.output-head) {
   opacity: 0.6;
 }
+/* Show in New Window: one result fills its own page. */
+[data-view='output'] #chunk-outputs {
+  display: block;
+  position: static;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  overflow: auto;
+  background: var(--bg);
+}
+[data-view='output'] #chunk-outputs section {
+  display: block;
+  position: static;
+  box-sizing: border-box;
+  height: auto !important;
+  padding: 10px 12px;
+}
+[data-view='output'] .output-head {
+  display: none;
+}
+/* Read aloud when a new run replaces the result. */
+#output-status {
+  position: absolute;
+  clip-path: inset(50%);
+}
+/* A fixed height leaves room for the scrollbar of many thumbnails. */
+[data-view='output'] .output-views {
+  box-sizing: border-box;
+  height: 86px;
+  padding: 0;
+}
+[data-view='output'] section > .output-text {
+  max-height: none;
+  padding-right: 0;
+}
+/* The whole plot fits the window, below the thumbnails if there are any. */
+[data-view='output'] .output-plot {
+  width: min(100%, calc((100vh - 22px) * 7 / 5));
+}
+[data-view='output'] .output-views ~ .output-plot {
+  width: min(100%, calc((100vh - 108px) * 7 / 5));
+}
 /* Word wrap. The field, what is painted and the ruler must break lines at the same places. */
 #ruler {
   position: absolute;
@@ -2736,7 +2778,8 @@ select option {
 [aria-invalid='true'] {
   border-color: var(--vscode-inputValidation-errorBorder, var(--vscode-errorForeground));
 }
-body[data-view='zoom'] {
+body[data-view='zoom'],
+body[data-view='output'] {
   margin: 0;
   height: 100vh;
   display: flex;

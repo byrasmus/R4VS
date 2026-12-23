@@ -53,6 +53,24 @@ struct Output {
 }
 
 impl Output {
+    fn new(view: HtmlElement, at: usize, pending: Option<Run>) -> Self {
+        view.set_hidden(true);
+        Self {
+            pending,
+            shows: None,
+            at,
+            stale: false,
+            text: String::new(),
+            marks: Vec::new(),
+            error: None,
+            plots: Vec::new(),
+            shown: 0,
+            folded: false,
+            height: 0,
+            view,
+        }
+    }
+
     fn console(&self) -> usize {
         usize::from(!self.text.is_empty() || self.error.is_some())
     }
@@ -87,6 +105,8 @@ impl Output {
         }
         let mut html = format!(
             "<div class='output-head'><span role='status'>{}</span>\
+             <button data-output='window' title='Show in New Window' aria-label='Show in new window'>\
+             <svg><use href='#i-window'/></svg></button>\
              <button data-output='fold' aria-expanded='{}' title='Expand or Collapse Output' \
              aria-label='Output'><svg><use href='#i-chevron'/></svg></button>\
              <button data-output='clear' title='Clear Output' aria-label='Clear output'>\
@@ -202,6 +222,10 @@ pub(super) struct Outputs {
     drawing: bool,
     // The last report to the host, so an edit that changes nothing here sends nothing.
     reported: u64,
+    // This page is a window of its own with one result and no report.
+    alone: bool,
+    // The window changed while R drew, so the plot on its way has the old size.
+    again: bool,
     colors: Option<[u32; 2]>,
 }
 
@@ -231,25 +255,11 @@ impl Ui {
                 .create_element("section")
                 .unwrap()
                 .unchecked_into();
-            view.set_hidden(true);
             // Tab and screen readers meet results in the order of the report.
             let index = self.outputs.list.partition_point(|o| o.at < at);
             let next = self.outputs.list.get(index).map(|o| o.view.as_ref());
             layer.insert_before(&view, next).unwrap();
-            let output = Output {
-                pending,
-                shows: None,
-                at,
-                stale: false,
-                text: String::new(),
-                marks: Vec::new(),
-                error: None,
-                plots: Vec::new(),
-                shown: 0,
-                folded: false,
-                height: 0,
-                view,
-            };
+            let output = Output::new(view, at, pending);
             self.outputs.list.insert(index, output);
         }
         self.draw_source();
@@ -305,6 +315,14 @@ impl Ui {
 
     /// R ended with its plots. Images already drawn stay.
     pub(super) fn chunks_offline(&mut self) {
+        self.lose_plots();
+        self.chunk_ended(None);
+    }
+
+    pub(super) fn lose_plots(&mut self) {
+        if self.outputs.alone {
+            self.session.clear();
+        }
         for output in &mut self.outputs.list {
             for i in 0..output.plots.len() {
                 let plot = &mut output.plots[i];
@@ -314,7 +332,6 @@ impl Ui {
                 }
             }
         }
-        self.chunk_ended(None);
     }
 
     pub(super) fn running_chunk(&self) -> Option<usize> {
@@ -562,9 +579,75 @@ impl Ui {
         self.reveal(self.gaps().top(row, assistance::line_height()), bottom);
     }
 
+    /// Shows one result in this window, or a newer run of the same chunk.
+    pub(super) fn popout(&mut self, result: Results, session: String) {
+        // Without a session nothing draws.
+        self.session = if result.ended {
+            String::new()
+        } else {
+            session.clone()
+        };
+        self.ready = true;
+        let layer = el("chunk-outputs");
+        if !self.outputs.list.is_empty() {
+            el("output-status").set_text_content(Some(&format!("Result of command {}", result.id)));
+        }
+        let focused = layer.query_selector(":focus").unwrap().is_some();
+        layer.set_inner_html("");
+        self.outputs.list.clear();
+        self.outputs.drawing = false;
+        self.outputs.again = false;
+        let view = layer.owner_document().unwrap();
+        let view = view.create_element("section").unwrap();
+        layer.append_child(&view).unwrap();
+        let mut output = Output::new(view.unchecked_into(), 0, None);
+        output.shows = Some(Run {
+            command: Some(result.id),
+            session,
+            code: String::new(),
+            told: true,
+        });
+        output.fill(result);
+        if output.console() + output.plots.len() == 0 {
+            layer.set_inner_html(
+                "<div class=empty><strong>No output</strong>\
+                 <span>The last run of this chunk printed nothing.</span></div>",
+            );
+        }
+        output.draw();
+        self.outputs.list.push(output);
+        if focused {
+            layer.focus().unwrap();
+        }
+        self.draw_next_plot();
+    }
+
+    // Draws the plot in view again after a new size. The last image stays.
+    fn redraw_alone(&mut self) {
+        self.outputs.again = self.outputs.drawing;
+        for output in &mut self.outputs.list {
+            let live = output
+                .shows
+                .as_ref()
+                .is_some_and(|run| run.session == self.session);
+            if live && let Some(i) = output.shown.checked_sub(output.console()) {
+                output.plots[i].colors = None;
+                // It may fit now.
+                if output.plots[i].error.take().is_some() {
+                    output.redraw(i);
+                }
+            }
+        }
+        self.draw_next_plot();
+    }
+
     pub(super) fn recolor_outputs(&mut self, colors: Option<[u32; 2]>) {
         self.outputs.colors = colors;
-        self.draw_next_plot();
+        if self.outputs.alone {
+            self.redraw_alone();
+        } else {
+            self.draw_next_plot();
+        }
     }
 
     // The visible plot of each chunk first, then the thumbnails.
@@ -597,7 +680,16 @@ impl Ui {
         };
         let ratio = web_sys::window().unwrap().device_pixel_ratio();
         // knitr's default figure is 7 × 5 inches.
-        let width = f64::from((el("chunk-outputs").client_width() - 24).clamp(140, 672));
+        let layer = el("chunk-outputs");
+        let shown = layer
+            .query_selector(".output-plot")
+            .unwrap()
+            .filter(|_| self.outputs.alone);
+        let width = match shown {
+            // The styles fit it to the window. R cannot draw its margins in a very small one.
+            Some(plot) => f64::from(plot.client_width()).max(280.0),
+            None => f64::from(layer.client_width() - 24).clamp(140.0, 672.0),
+        };
         send(Action::ChunkPlot {
             id,
             plot,
@@ -630,15 +722,22 @@ impl Ui {
             }
             if !reply.busy {
                 output.redraw(i);
-                self.place_rows();
+                if !self.outputs.alone {
+                    self.place_rows();
+                }
             }
         }
         if let Some(url) = url {
             let _ = web_sys::Url::revoke_object_url(&url);
         }
+        let again = std::mem::take(&mut self.outputs.again);
         // A busy R draws again when it is ready.
         if !reply.busy {
-            self.draw_next_plot();
+            if again {
+                self.redraw_alone();
+            } else {
+                self.draw_next_plot();
+            }
         }
     }
 
@@ -695,6 +794,21 @@ impl Ui {
             return;
         };
         let output = &mut self.outputs.list[index];
+        if self.outputs.alone {
+            if let Ok(shown) = action.parse() {
+                output.shown = shown;
+                output.draw();
+                output.focus(action);
+                self.redraw_alone();
+            }
+            return;
+        }
+        if action == "window" {
+            if let Some(id) = output.shows.as_ref().and_then(|run| run.command) {
+                send(Action::Popout { id });
+            }
+            return;
+        }
         if action == "clear" {
             if output.pending.is_some() {
                 return;
@@ -803,7 +917,13 @@ pub(super) struct Drawn {
     busy: bool,
 }
 
-pub(super) fn mount() {
+/// A window with one result has no report around it.
+pub(super) fn mount_alone() {
+    UI.with_borrow_mut(|ui| ui.outputs.alone = true);
+    listen_buttons();
+}
+
+fn listen_buttons() {
     let layer = el("chunk-outputs");
     listen(&layer, "click", |e: MouseEvent| {
         let target = e.target().unwrap().unchecked_into::<web_sys::Element>();
@@ -814,6 +934,11 @@ pub(super) fn mount() {
         let view: HtmlElement = button.closest("section").unwrap().unwrap().unchecked_into();
         UI.with_borrow_mut(|ui| ui.output_action(&view, &action));
     });
+}
+
+pub(super) fn mount() {
+    listen_buttons();
+    let layer = el("chunk-outputs");
     // Results lie above the text field. Scroll the report once their own text is at its end.
     listen(&layer, "wheel", |e: web_sys::WheelEvent| {
         let target = e.target().unwrap().unchecked_into::<web_sys::Element>();

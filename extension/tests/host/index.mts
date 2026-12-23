@@ -128,6 +128,7 @@ export async function run() {
   const editor = vscode.window.activeTextEditor;
   assert.equal(editor?.document.languageId, 'jsonc');
   assert.equal(path.basename(editor.document.uri.path), 'settings.json');
+  const userSettings = editor.document.uri;
   if (editor.document.isDirty) await editor.document.save();
   await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
   const inspect = (input: Json) => invoke('r4vs_inspect', {input: {session, ...input}, toolInvocationToken: undefined});
@@ -1396,6 +1397,25 @@ export async function run() {
     toolInvocationToken: undefined
   });
   assert.match(kept.content[0].value, /stopped/);
+  // VS Code saves no setting while settings.json has unsaved changes. The switch is refused and R runs on.
+  const currentR = fresh.rVersions.find((r: Json) => r.current).path;
+  // Selecting the default R clears this value, so there is something to save.
+  await settings.update('rPath', currentR, vscode.ConfigurationTarget.Global);
+  const settingsFile = await vscode.workspace.openTextDocument(userSettings);
+  const unsaved = async (change: (edit: vscode.WorkspaceEdit) => void) => {
+    const edit = new vscode.WorkspaceEdit();
+    change(edit);
+    assert.ok(await vscode.workspace.applyEdit(edit));
+  };
+  await unsaved(edit => edit.insert(userSettings, new vscode.Position(0, 0), ' '));
+  try {
+    await assert.rejects(restartTool({session: fresh.session, path: currentR}), /could not save[^]*not restarted/);
+    assert.equal((await status()).session, fresh.session, 'a refused switch keeps the session');
+  } finally {
+    await unsaved(edit => edit.delete(userSettings, new vscode.Range(0, 0, 0, 1)));
+    await settingsFile.save();
+    await settings.update('rPath', undefined, vscode.ConfigurationTarget.Global);
+  }
   // An R that cannot start leaves R stopped and retries nothing. Start R recovers.
   try {
     await settings.update('rPath', fixture + '.missing', vscode.ConfigurationTarget.Global);

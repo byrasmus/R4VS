@@ -240,21 +240,41 @@ export function activate(context: vscode.ExtensionContext) {
   // confirmation. rPath selects the R to start from now on, null the default R, undefined the same.
   let restarting = false;
   async function restart(rPath?: string | null) {
+    if (restarting) throw new Error('R is already restarting.');
     if (!runtime || !session) throw new Error('R is not running. Nothing was restarted.');
+    const target = session;
     const previous = settings().inspect<string>('rPath')?.globalValue;
-    await stop('restart');
+    const select = (value?: string) => settings().update('rPath', value, vscode.ConfigurationTarget.Global);
+    const text = (error: unknown) => (error instanceof Error ? error.message : String(error));
     restarting = true;
     try {
-      if (rPath !== undefined) await settings().update('rPath', rPath ?? undefined, vscode.ConfigurationTarget.Global);
-      await start(undefined, true);
-    } catch (error) {
-      // R stays stopped with the R that worked selected again, so Start R continues from here.
-      if (rPath !== undefined) await settings().update('rPath', previous, vscode.ConfigurationTarget.Global);
-      if (!runtime) ui.reset('failed');
-      const reason = error instanceof Error ? error.message : String(error);
-      const back = rPath === undefined ? '' : ` R4VS selected ${previous ?? 'the default R'} again.`;
-      ui.log({type: 'error', text: `${reason}${back} Start R to continue.`});
-      throw new Error(`R did not restart.${back} ${reason}`);
+      // VS Code can refuse to save, for example when settings.json has an error. R still runs then.
+      if (rPath !== undefined) {
+        try {
+          await select(rPath ?? undefined);
+        } catch (error) {
+          throw new Error('VS Code could not save r4vs.rPath. R was not restarted. ' + text(error));
+        }
+        if (session !== target) {
+          await select(previous);
+          throw new Error('The R session changed. R was not restarted.');
+        }
+      }
+      try {
+        await stop('restart');
+        await start(undefined, true);
+      } catch (error) {
+        // R stays stopped with the R that worked selected again, so Start R continues from here.
+        let back = '';
+        if (rPath !== undefined)
+          back = await select(previous).then(
+            () => ` R4VS selected ${previous ?? 'the default R'} again.`,
+            () => ' VS Code could not save r4vs.rPath, so check it first.'
+          );
+        if (!runtime) ui.reset('failed');
+        ui.log({type: 'error', text: `${text(error)}${back} Start R to continue.`});
+        throw new Error(`R did not restart.${back} ${text(error)}`);
+      }
     } finally {
       restarting = false;
     }
@@ -263,6 +283,8 @@ export function activate(context: vscode.ExtensionContext) {
   // A restart starts R again in the same project or loose folder, whichever editor is active.
   async function start(file?: vscode.Uri, same = false) {
     if (!vscode.workspace.isTrusted) throw new Error('R requires a trusted workspace.');
+    // The active editor must not decide where a confirmed restart starts R.
+    if (restarting && !same) throw new Error('R is restarting.');
     if (runtime && !session) return starting;
     if (runtime) throw new Error('An R session is already running. Check the selected project.');
     if (closed) throw new Error('The previous R session is still closing. Wait for it to finish.');

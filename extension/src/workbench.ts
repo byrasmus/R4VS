@@ -954,7 +954,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     const install = this.listed.find(install => install.path === message.path);
     if (!install) throw new Error('That R installation is no longer listed. R was not restarted.');
     // Choosing the default R clears r4vs.rPath, so R4VS follows PATH and the registry again.
-    return {rPath: install.default ? null : install.path, version: install.version || 'R'};
+    return {rPath: install.default ? null : install.path, version: install.version || 'at ' + install.path};
   }
 
   get objectCount() {

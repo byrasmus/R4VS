@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": "..",
+    "typeRoots": ["node_modules/@types"],
+    "types": ["node", "vscode"],
+    "allowImportingTsExtensions": true
+  },
+  "include": ["*.mts", "tests", "../runtime", "../benchmarks"]
+}

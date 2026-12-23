@@ -2,8 +2,11 @@
 #![cfg(any(test, target_arch = "wasm32"))]
 
 mod commands;
+mod find;
 #[cfg(target_arch = "wasm32")]
 mod help;
+mod languages;
+mod options;
 mod shortcuts;
 mod source;
 #[cfg(target_arch = "wasm32")]
@@ -309,10 +312,10 @@ fn statement(text: &str, position: usize) -> Range<usize> {
     }
 }
 
-fn execution(text: &str, start: u32, end: u32, advance: bool) -> (&str, Option<u32>) {
+fn execution(text: &str, start: u32, end: u32, advance: bool) -> (Range<usize>, Option<u32>) {
     let cursor = byte_at_utf16(text, start);
     if start != end {
-        return (&text[cursor..byte_at_utf16(text, end)], None);
+        return (cursor..byte_at_utf16(text, end), None);
     }
     let blank = |line: &str| line.trim().is_empty() || line.trim_start().starts_with('#');
     let above = text[..cursor].rfind('\n').map_or(0, |i| i + 1);
@@ -332,9 +335,148 @@ fn execution(text: &str, start: u32, end: u32, advance: bool) -> (&str, Option<u
         next += line.len();
     }
     (
-        &text[first..last],
+        first..last,
         (advance && last < text.len()).then(|| text[..next].encode_utf16().count() as u32),
     )
+}
+
+/// An opaque computed CSS colour, `rgb(30, 30, 30)`, as 0xRRGGBB.
+fn css_rgb(text: &str) -> Option<u32> {
+    let inner = text
+        .trim()
+        .strip_prefix("rgb(")
+        .or_else(|| text.trim().strip_prefix("rgba("))?
+        .strip_suffix(')')?;
+    let mut parts = inner.split([',', ' ', '/']).filter(|p| !p.is_empty());
+    let mut rgb = 0;
+    for _ in 0..3 {
+        rgb = rgb << 8 | u32::from(parts.next()?.parse::<u8>().ok()?);
+    }
+    match parts.next() {
+        None => Some(rgb),
+        Some(alpha) if alpha.parse::<f64>().ok()? >= 1.0 => Some(rgb),
+        Some(_) => None,
+    }
+}
+
+/// The export dialog's size unit. Pixels are what the file gets.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Unit {
+    Px,
+    In,
+    Cm,
+}
+
+impl Unit {
+    pub(crate) fn parse(value: &str) -> Self {
+        match value {
+            "in" => Unit::In,
+            "cm" => Unit::Cm,
+            _ => Unit::Px,
+        }
+    }
+    pub(crate) fn per_unit(self, dpi: u32) -> f64 {
+        match self {
+            Unit::Px => 1.0,
+            Unit::In => f64::from(dpi),
+            Unit::Cm => f64::from(dpi) / 2.54,
+        }
+    }
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Unit::Px => "px",
+            Unit::In => "in",
+            Unit::Cm => "cm",
+        }
+    }
+}
+
+// A size field in the chosen unit. Whole pixels, or up to two decimals.
+pub(crate) fn show(pixels: u32, unit: Unit, dpi: u32) -> String {
+    if unit == Unit::Px {
+        return pixels.to_string();
+    }
+    let text = format!("{:.2}", f64::from(pixels) / unit.per_unit(dpi));
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+// A typed size in pixels. Danish keyboards type a decimal comma.
+pub(crate) fn pixels(text: &str, unit: Unit, dpi: u32) -> Option<u32> {
+    let value = text.trim().replace(',', ".").parse::<f64>().ok()?;
+    let pixels = (value * unit.per_unit(dpi)).round();
+    (value.is_finite() && (1.0..=100_000.0).contains(&pixels)).then_some(pixels as u32)
+}
+
+pub(crate) fn other_side(value: u32, ratio: f64, width: bool) -> u32 {
+    let size = if width {
+        f64::from(value) / ratio
+    } else {
+        f64::from(value) * ratio
+    };
+    size.round().clamp(1.0, 100_000.0) as u32
+}
+
+fn extension(format: &str) -> &str {
+    match format {
+        "jpeg" => "jpg",
+        "tiff" => "tif",
+        other => other,
+    }
+}
+
+// Keep the typed name and give it the extension of the chosen format.
+pub(crate) fn rename(name: &str, format: &str) -> String {
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let stem = if stem.trim().is_empty() {
+        "Rplot"
+    } else {
+        stem
+    };
+    format!("{stem}.{}", extension(format))
+}
+
+/// R's `~` shorthand, as RStudio shows the working directory.
+fn short_path(wd: &str, home: Option<&str>) -> String {
+    let home = home.unwrap_or_default().trim_end_matches('/');
+    // A Windows drive letter comes in either case: VS Code starts R in `c:/…` and R reports `C:/…` as home.
+    let drive = home.as_bytes().get(1) == Some(&b':');
+    let same = |head: &[u8]| {
+        head == home.as_bytes()
+            || drive
+                && head[0].eq_ignore_ascii_case(&home.as_bytes()[0])
+                && head[1..] == home.as_bytes()[1..]
+    };
+    let rest = wd
+        .as_bytes()
+        .get(..home.len())
+        .filter(|head| !home.is_empty() && same(head))
+        .and_then(|_| wd.get(home.len()..));
+    match rest {
+        Some("") => "~".to_owned(),
+        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+        _ => wd.to_owned(),
+    }
+}
+
+/// The type and length part of RStudio's one-line value: `int [1:100]`, `chr`, `num(0)`, `List of 5`.
+/// `length` is `None` where the row already names it, as in a data frame's `str()` rows.
+fn r_type(kind: &str, length: Option<u64>) -> String {
+    let short = match kind {
+        "integer" => "int",
+        "double" => "num",
+        "character" => "chr",
+        "logical" => "logi",
+        "complex" => "cplx",
+        "factor" => "fct",
+        "ordered" => "ord",
+        other => other,
+    };
+    match length {
+        Some(n) if kind == "list" => format!("List of {n}"),
+        Some(0) => format!("{short}(0)"),
+        Some(n) if n > 1 => format!("{short} [1:{n}]"),
+        _ => short.to_owned(),
+    }
 }
 
 fn view_call(name: &str) -> String {
@@ -350,25 +492,111 @@ fn view_call(name: &str) -> String {
     }
 }
 
+// Keep native scroll coordinates below browser layout limits and within the
+// exact integer range of single-precision CSS pixels, even at 200% zoom.
+const TRACK_PIXELS: usize = 8_000_000;
+
+#[derive(Default)]
+struct ScrollTrack {
+    // Whole rows or columns preceding the native scroll area.
+    origin: usize,
+    previous: usize,
+}
+
+impl ScrollTrack {
+    // A scroll event may combine multiple wheel ticks or page movements.
+    // Keep at least a screen of native motion even in a collapsed pane.
+    fn native_step(viewport: usize) -> usize {
+        (3 * viewport).max(1024)
+    }
+
+    fn extent(total: usize, unit: usize) -> usize {
+        total.min(TRACK_PIXELS / unit) * unit
+    }
+
+    // Keep room for native wheel and page movement on either side of the
+    // target. The logical pixel distance can exceed Wasm's 32-bit usize.
+    fn seek(&mut self, item: usize, viewport: usize, unit: usize, total: usize) -> usize {
+        let last = total.saturating_sub(viewport.div_ceil(unit));
+        let item = item.min(last);
+        let extra = total.saturating_sub(TRACK_PIXELS / unit);
+        if item == last {
+            self.origin = extra;
+            self.previous = Self::extent(total, unit).saturating_sub(viewport);
+            return self.previous;
+        }
+        let travel = last - extra;
+        let guard = (2 * Self::native_step(viewport))
+            .div_ceil(unit)
+            .min(travel / 2);
+        let offset = (item as u64 * travel as u64 / last.max(1) as u64) as usize;
+        let offset = offset.clamp(guard, travel - guard);
+        self.origin = item.saturating_sub(offset).min(extra);
+        self.previous = (item - self.origin) * unit;
+        self.previous
+    }
+
+    fn follow(&mut self, pos: usize, viewport: usize, unit: usize, total: usize) -> usize {
+        let end = Self::extent(total, unit).saturating_sub(viewport);
+        // CSSOM rounds the client size and truncates fractional offsets at zoom.
+        let pos = if pos > 0 && end.saturating_sub(pos) <= 2 {
+            end
+        } else {
+            pos
+        };
+        let extra = total.saturating_sub(TRACK_PIXELS / unit);
+        if extra == 0 || pos == 0 || pos == end {
+            self.origin = (pos as u64 * extra as u64 / end.max(1) as u64) as usize;
+        } else {
+            self.origin = self.origin.min(extra);
+            // A thumb jump traverses the remaining logical range in that direction.
+            let step = Self::native_step(viewport);
+            if pos.abs_diff(self.previous) > step {
+                if pos > self.previous {
+                    self.origin += ((extra - self.origin) as u64 * (pos - self.previous) as u64
+                        / (end - self.previous) as u64) as usize;
+                } else {
+                    self.origin = (self.origin as u64 * pos as u64 / self.previous as u64) as usize;
+                }
+            }
+            if (pos < step && self.origin > 0) || (end - pos < step && self.origin < extra) {
+                let top = self.seek(self.origin + pos / unit, viewport, unit, total);
+                self.previous = (top + pos % unit).min(end);
+                return self.previous;
+            }
+        }
+        self.previous = pos;
+        pos
+    }
+}
+
 // Picks the start of the next loaded window, or None while the loaded one still covers
 // the visible range and a margin. All values count rows or columns.
 fn next_window(
     visible: Range<usize>,
-    margin: usize,
     loaded: Range<usize>,
     size: usize,
     total: usize,
 ) -> Option<usize> {
     let end = visible.end.min(total);
+    // Start the read with a third of the spare window still ahead.
+    let spare = size.saturating_sub(end.saturating_sub(visible.start));
+    let margin = spare / 3;
     let first = visible.start.saturating_sub(margin);
     let last = (end + margin).min(total);
     if loaded.start <= first && last <= loaded.end {
         return None;
     }
-    let spare = size.saturating_sub(end.saturating_sub(visible.start));
+    // Allow two steps back without immediately reloading the previous window.
+    let trail = (margin + 2).min(spare / 2);
+    let before = if first < loaded.start {
+        spare - trail
+    } else {
+        trail
+    };
     let start = visible
         .start
-        .saturating_sub(spare / 2)
+        .saturating_sub(before)
         .min(total.saturating_sub(size));
     // A viewport larger than one window cannot be covered. Never load the same window twice.
     (loaded.is_empty() || start != loaded.start).then_some(start)
@@ -581,9 +809,8 @@ fn in_ggplot_chain(code: &str) -> bool {
     }
 }
 
-// The operator for Insert Pipe with the selection starting at byte `position`.
-fn pipe_operator(text: &str, position: usize, native: bool) -> &'static str {
-    if in_ggplot_chain(&text[..position]) {
+fn pipe_operator(prefix: &str, native: bool) -> &'static str {
+    if in_ggplot_chain(prefix) {
         "+"
     } else if native {
         "|>"
@@ -678,9 +905,447 @@ fn toggle_comment(text: &str, start: usize, end: usize) -> (Range<usize>, String
     (first..last, replaced, selection)
 }
 
+// Where the caret was before each jump, like RStudio's source history. Offsets move with edits.
+#[derive(Default)]
+struct Trail {
+    back: Vec<usize>,
+    forward: Vec<usize>,
+}
+
+impl Trail {
+    fn leave(&mut self, from: usize) {
+        self.forward.clear();
+        if self.back.last() != Some(&from) {
+            self.back.push(from);
+        }
+    }
+
+    // Goes one step from here and remembers here in the other direction.
+    fn step(&mut self, back: bool, here: usize) -> Option<usize> {
+        let (from, to) = match back {
+            true => (&mut self.back, &mut self.forward),
+            false => (&mut self.forward, &mut self.back),
+        };
+        while let Some(at) = from.pop() {
+            if at != here {
+                to.push(here);
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    fn edited(&mut self, edit: source::Edit, follow: impl Fn(usize) -> Option<usize>) {
+        for at in self.back.iter_mut().chain(&mut self.forward) {
+            if *at >= edit.to {
+                *at = *at + edit.end - edit.to;
+            } else if *at > edit.from {
+                *at = follow(*at).unwrap_or(edit.from);
+            }
+        }
+    }
+}
+
+/// VS Code's editor.lineNumbers.
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+enum Numbers {
+    #[default]
+    On,
+    Relative,
+    Interval,
+}
+
+impl Numbers {
+    fn named(name: &str) -> Self {
+        match name {
+            "relative" => Self::Relative,
+            "interval" => Self::Interval,
+            _ => Self::On,
+        }
+    }
+
+    /// What stands beside a row. Folded rows do not count as distance.
+    fn label(self, row: usize, caret: usize, rows: usize, gaps: &Gaps) -> String {
+        let shown = |row: usize| row - gaps.skipped(row);
+        match self {
+            Self::Relative if row != caret => shown(row).abs_diff(shown(caret)).to_string(),
+            Self::Interval if row != caret && !(row + 1).is_multiple_of(10) && row + 1 != rows => {
+                String::new()
+            }
+            _ => (row + 1).to_string(),
+        }
+    }
+}
+
+/// Where Source rows are drawn. Chunk results make space below a row, folds hide rows and
+/// word wrap gives a row more than one line.
+#[derive(Default, Clone, PartialEq, Debug)]
+struct Gaps {
+    /// The visible row above each space and its height in pixels.
+    spaces: Vec<(usize, i32)>,
+    /// Separate runs of hidden rows in order.
+    hidden: Vec<std::ops::Range<usize>>,
+    tall: std::rc::Rc<Tall>,
+}
+
+fn latin(c: char) -> bool {
+    matches!(c, 'À'..='Ö' | 'Ø'..='ö' | 'ø'..='ÿ')
+}
+
+/// Whether Chromium may break a line between two characters inside a word. The one before
+/// them decides only for a hyphen, as in 2020-12 and -5.
+fn breaks(earlier: char, before: char, after: char) -> bool {
+    match (before, after) {
+        ('-', '0'..='9') => earlier.is_ascii_alphanumeric(),
+        ('-', c) if latin(c) => earlier != ' ',
+        ('-', c) => !"!$),./:;?]}".contains(c),
+        ('?', c) => !"!\"'),./:;?]}".contains(c),
+        ('!' | '|' | '}' | '/', c) if latin(c) => true,
+        (_, '(' | '<' | '[' | '{') => "!|}\"#%&)*+,.:;=>\\]~".contains(before),
+        _ => false,
+    }
+}
+
+/// The lines a text takes when it wraps at a number of equally wide columns, like the browser
+/// breaks it. None when the text holds a character whose width or breaks this does not know,
+/// such as a tab or an emoji.
+fn wrapped_lines(text: &str, columns: usize) -> Option<i32> {
+    let (mut lines, mut column, mut part) = (1, 0, 0);
+    let mut place = |part: usize, column: &mut usize| {
+        if part > 0 && *column + part > columns {
+            lines += usize::from(*column > 0) + (part - 1) / columns;
+            *column = (part - 1) % columns + 1;
+        } else {
+            *column += part;
+        }
+    };
+    let (mut earlier, mut before) = (' ', ' ');
+    for c in text.chars() {
+        if c == ' ' {
+            place(part, &mut column);
+            part = 0;
+            // Spaces hang at the end of a line and never start the next one.
+            column += 1;
+        } else {
+            let dash = c == '–' && before == ' ';
+            if !c.is_ascii_graphic() && !latin(c) && !dash || before == '–' {
+                return None;
+            }
+            if before != ' ' && breaks(earlier, before, c) {
+                place(part, &mut column);
+                // A long part can leave its hyphen first on a line, where it may hold on to the next.
+                if before == '-' && part > columns && column == 1 {
+                    return None;
+                }
+                part = 0;
+            }
+            part += 1;
+        }
+        (earlier, before) = (before, c);
+    }
+    place(part, &mut column);
+    lines.try_into().ok()
+}
+
+/// The wrapped rows in order, each with the extra lines down to and including it.
+#[derive(Default, PartialEq, Eq, Debug)]
+struct Tall(Vec<(usize, i32)>);
+
+impl Tall {
+    /// The extra lines above a row.
+    fn above(&self, row: usize) -> i32 {
+        let next = self.0.partition_point(|(tall, _)| *tall < row);
+        next.checked_sub(1).map_or(0, |i| self.0[i].1)
+    }
+
+    /// Replaces the extra lines of the rows in `old`, which became `new` rows.
+    fn replace(&self, old: std::ops::Range<usize>, new: usize, measured: &[(usize, i32)]) -> Self {
+        let mut tall = self.0[..self.0.partition_point(|(row, _)| *row < old.start)].to_vec();
+        let mut lines = tall.last().map_or(0, |(_, lines)| *lines);
+        for (row, extra) in measured {
+            lines += extra;
+            tall.push((*row, lines));
+        }
+        let moved = lines - self.above(old.end);
+        let rest = &self.0[self.0.partition_point(|(row, _)| *row < old.end)..];
+        tall.extend(
+            rest.iter()
+                .map(|(row, lines)| (row - old.len() + new, lines + moved)),
+        );
+        Self(tall)
+    }
+}
+
+impl Gaps {
+    /// Whether every row is drawn where the field has it.
+    fn is_empty(&self) -> bool {
+        self.spaces.is_empty() && self.hidden.is_empty()
+    }
+
+    /// The space above a row.
+    fn before(&self, row: usize) -> i32 {
+        let above = self.spaces.iter().take_while(|(above, _)| *above < row);
+        above.map(|(_, height)| height).sum()
+    }
+
+    /// The hidden rows above a row.
+    fn skipped(&self, row: usize) -> usize {
+        let above = self.hidden.iter().take_while(|run| run.start < row);
+        above.map(|run| run.end.min(row) - run.start).sum()
+    }
+
+    /// The hidden run holding a row.
+    fn hides(&self, row: usize) -> Option<&std::ops::Range<usize>> {
+        self.hidden.iter().find(|run| run.contains(&row))
+    }
+
+    /// The lines above a row in the field, which knows nothing of folds.
+    fn field_lines(&self, row: usize) -> i32 {
+        row as i32 + self.tall.above(row)
+    }
+
+    /// The visible lines above a row.
+    fn lines(&self, row: usize) -> i32 {
+        let above = self.hidden.iter().take_while(|run| run.start < row);
+        let hidden =
+            above.map(|run| self.field_lines(run.end.min(row)) - self.field_lines(run.start));
+        self.field_lines(row) - hidden.sum::<i32>()
+    }
+
+    /// The lines a row takes when it is visible.
+    fn height(&self, row: usize) -> i32 {
+        self.field_lines(row + 1) - self.field_lines(row)
+    }
+
+    fn top(&self, row: usize, line: i32) -> i32 {
+        self.lines(row) * line + self.before(row)
+    }
+
+    /// The visible row at a height. A point in a space belongs to the nearer row.
+    fn row_at(&self, y: i32, line: i32) -> usize {
+        let y = y.max(0);
+        let hidden: usize = self.hidden.iter().map(|run| run.len()).sum();
+        // No row at the end can start higher than this.
+        let (mut row, mut end) = (0, (y / line) as usize + hidden + 1);
+        while end - row > 1 {
+            let middle = row + (end - row) / 2;
+            if self.top(middle, line) <= y {
+                row = middle;
+            } else {
+                end = middle;
+            }
+        }
+        let bottom = self.top(row, line) + self.height(row) * line;
+        if y < bottom + (self.top(row + 1, line) - bottom) / 2 || y < bottom {
+            return row;
+        }
+        self.hides(row + 1).map_or(row + 1, |run| run.end)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_trail_goes_both_ways_and_follows_edits() {
+        let mut trail = Trail::default();
+        trail.leave(5);
+        trail.leave(40);
+        assert_eq!(trail.step(true, 90), Some(40));
+        assert_eq!(trail.step(true, 40), Some(5));
+        assert_eq!(trail.step(true, 5), None);
+        // Three characters replace 10..20. A place inside them moves to their start.
+        let edit = source::Edit {
+            from: 10,
+            to: 20,
+            end: 13,
+        };
+        trail.edited(edit, |_| None);
+        assert_eq!(trail.step(false, 5), Some(33));
+        trail.leave(33);
+        assert_eq!(trail.step(false, 60), None);
+    }
+
+    #[test]
+    fn line_numbers_count_from_the_caret_or_show_every_tenth() {
+        let gaps = Gaps {
+            hidden: Vec::from([2..5; 1]),
+            ..Default::default()
+        };
+        let label = |numbers: Numbers, row| numbers.label(row, 6, 13, &gaps);
+        assert_eq!(
+            [0, 1, 5, 6, 7].map(|r| label(Numbers::Relative, r)),
+            ["3", "2", "1", "7", "1"]
+        );
+        assert_eq!(
+            [0, 6, 9, 12].map(|r| label(Numbers::Interval, r)),
+            ["", "7", "10", "13"]
+        );
+        assert_eq!(label(Numbers::named("on"), 3), "4");
+    }
+
+    #[test]
+    fn plain_text_wraps_like_the_browser() {
+        let lines = |text| wrapped_lines(text, 10);
+        assert_eq!(lines(""), Some(1));
+        assert_eq!(lines("ærø: x, (y)"), Some(2));
+        assert_eq!(lines("tibogstave   nu"), Some(2));
+        // A long word starts on its own line and fills the lines after it.
+        assert_eq!(lines("og enogtyvebogstaverlang"), Some(4));
+        assert_eq!(lines("tyvebogstaverialt.kk"), Some(2));
+        // A hyphen ends a part, but a sign before a number stays with it.
+        assert_eq!(
+            [lines("enogtyve-to"), lines("12345678 -5")],
+            [Some(2), Some(2)]
+        );
+        assert_eq!(
+            [lines("abc 2020-12"), lines("mean(x)[1:2]")],
+            [Some(2), Some(2)]
+        );
+        assert_eq!(lines("ti tegn – ja"), Some(2));
+        assert_eq!(lines("-ærøognogle"), Some(2));
+        for text in ["\tx", "🌊", "1–2", "漢", "tibogstave-x"] {
+            assert_eq!(lines(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn wrapped_rows_keep_rows_and_heights_consistent() {
+        // Row 1 has 3 lines, row 4 has 2 and row 6, which is folded, has 5.
+        let tall = Tall(vec![(1, 2), (4, 3), (6, 7)]);
+        let gaps = Gaps {
+            spaces: vec![(4, 100)],
+            hidden: Vec::from([6..8; 1]),
+            tall: tall.into(),
+        };
+        let visible = [0, 1, 2, 3, 4, 5, 8, 9];
+        assert_eq!(
+            visible.map(|row| gaps.top(row, 20)),
+            [0, 20, 80, 100, 120, 260, 280, 300]
+        );
+        assert_eq!([1, 2, 4].map(|row| gaps.height(row)), [3, 1, 2]);
+        assert_eq!((gaps.field_lines(8), gaps.lines(8)), (15, 9));
+        for row in visible {
+            let top = gaps.top(row, 20);
+            let bottom = top + gaps.height(row) * 20 - 1;
+            assert_eq!([top, bottom].map(|y| gaps.row_at(y, 20)), [row, row]);
+        }
+        assert_eq!([170, 230].map(|y| gaps.row_at(y, 20)), [4, 5]);
+        // Rows 1 and 2 become one wrapped row, then two rows without any.
+        let one = gaps.tall.replace(1..3, 1, &[(1, 4)]);
+        assert_eq!(one, Tall(vec![(1, 4), (3, 5), (5, 9)]));
+        assert_eq!(one.replace(1..2, 2, &[]), Tall(vec![(4, 1), (6, 5)]));
+    }
+
+    #[test]
+    fn gaps_keep_rows_and_heights_consistent() {
+        let gaps = Gaps {
+            spaces: vec![(2, 100), (4, 30)],
+            ..Default::default()
+        };
+        assert_eq!(
+            [0, 2, 3, 4, 5].map(|row| gaps.before(row)),
+            [0, 0, 100, 100, 130]
+        );
+        for row in 0..9 {
+            let top = row as i32 * 20 + gaps.before(row);
+            assert_eq!(
+                (gaps.row_at(top, 20), gaps.row_at(top + 19, 20)),
+                (row, row)
+            );
+        }
+        assert_eq!((gaps.row_at(60, 20), gaps.row_at(110, 20)), (2, 3));
+        assert_eq!(
+            (gaps.row_at(-5, 20), Gaps::default().row_at(45, 20)),
+            (0, 2)
+        );
+        let folded = Gaps {
+            spaces: vec![(2, 100), (9, 30)],
+            hidden: vec![1..2, 5..8],
+            ..Default::default()
+        };
+        let visible = [0, 2, 3, 4, 8, 9, 10, 11];
+        assert_eq!(
+            visible.map(|row| folded.top(row, 20)),
+            [0, 20, 140, 160, 180, 200, 250, 270]
+        );
+        for row in visible {
+            let top = folded.top(row, 20);
+            assert_eq!([top, top + 19].map(|y| folded.row_at(y, 20)), [row, row]);
+        }
+        assert_eq!(
+            (folded.is_empty(), Gaps::default().is_empty()),
+            (false, true)
+        );
+        assert_eq!((folded.hides(6), folded.hides(8)), (Some(&(5..8)), None));
+        // Hidden rows lie where the next visible one does.
+        assert_eq!(folded.top(6, 20), folded.top(8, 20));
+    }
+    #[test]
+    fn sizes_convert_between_units_at_the_resolution() {
+        for unit in ["px", "in", "cm"] {
+            assert_eq!(Unit::parse(unit).name(), unit);
+        }
+        assert_eq!(show(1200, Unit::In, 150), "8");
+        assert_eq!(show(800, Unit::In, 150), "5.33");
+        assert_eq!(show(2480, Unit::Cm, 300), "21");
+        assert_eq!(pixels("5,33", Unit::In, 150), Some(800));
+        assert_eq!(pixels("21", Unit::Cm, 300), Some(2480));
+        assert_eq!(pixels("0", Unit::Px, 96), None);
+        assert_eq!(pixels("1e9", Unit::Px, 96), None);
+        assert_eq!(other_side(1200, 1.5, true), 800);
+        assert_eq!(other_side(800, 1.5, false), 1200);
+    }
+
+    #[test]
+    fn a_new_format_keeps_the_typed_name() {
+        assert_eq!(rename("residuals.png", "pdf"), "residuals.pdf");
+        assert_eq!(rename("figur.1", "jpeg"), "figur.jpg");
+        assert_eq!(rename("", "tiff"), "Rplot.tif");
+        assert_eq!(rename(".png", "svg"), "Rplot.svg");
+    }
+    #[test]
+    fn plot_theme_reads_only_opaque_computed_colours() {
+        assert_eq!(css_rgb("rgb(30, 30, 30)"), Some(0x1e1e1e));
+        assert_eq!(css_rgb("rgba(255, 0, 16, 1)"), Some(0xff0010));
+        assert_eq!(css_rgb("rgba(0, 0, 0, 0)"), None);
+        assert_eq!(css_rgb("color(srgb 0.1 0.1 0.1)"), None);
+    }
+    #[test]
+    fn working_directory_uses_r_home_shorthand() {
+        let home = Some("C:/Users/Ana/Documents");
+        assert_eq!(short_path("C:/Users/Ana/Documents", home), "~");
+        assert_eq!(
+            short_path("C:/Users/Ana/Documents/motor trends", home),
+            "~/motor trends"
+        );
+        assert_eq!(
+            short_path("C:/Users/Ana/Documents2", home),
+            "C:/Users/Ana/Documents2"
+        );
+        assert_eq!(short_path("c:/Users/Ana/Documents/x", home), "~/x");
+        assert_eq!(
+            short_path("d:/Users/Ana/Documents", home),
+            "d:/Users/Ana/Documents"
+        );
+        assert_eq!(short_path("/home/Ana", Some("/home/ana")), "/home/Ana");
+        assert_eq!(short_path("/home/ana", Some("/home/ana/")), "~");
+        assert_eq!(short_path("/home/ana/æøå", Some("/home/ana/")), "~/æøå");
+        assert_eq!(short_path("/srv", None), "/srv");
+        assert_eq!(short_path("/", Some("/")), "/");
+    }
+    #[test]
+    fn values_use_rstudio_type_abbreviations() {
+        assert_eq!(r_type("integer", Some(100)), "int [1:100]");
+        assert_eq!(r_type("character", Some(1)), "chr");
+        assert_eq!(r_type("double", Some(0)), "num(0)");
+        assert_eq!(r_type("factor", None), "fct");
+        assert_eq!(r_type("Date", None), "Date");
+        assert_eq!(r_type("list", Some(5)), "List of 5");
+        assert_eq!(r_type("list", Some(0)), "List of 0");
+        assert_eq!(r_type("list", None), "list");
+    }
     #[test]
     fn new_commands_keep_the_recalled_position_until_prompt_submission() {
         assert_eq!(history_cursor(2, 3, false), 2);
@@ -693,19 +1358,22 @@ mod tests {
     fn matches_observed_rstudio_cursor_and_utf16_selection() {
         let text = include_str!("../../fixtures/muscle.R").replace("\r\n", "\n");
         let (first, next) = execution(&text, 0, 0, true);
-        assert_eq!(first, "x <- 1:4");
+        assert_eq!(&text[first], "x <- 1:4");
         assert_eq!(next, Some(10));
         let (second, next) = execution(&text, 10, 10, true);
-        assert!(second.ends_with("mean(x)"));
+        assert!(text[second].ends_with("mean(x)"));
         let plot = next.unwrap();
-        assert_eq!(execution(&text, plot, plot, false), ("plot(x)", None));
-        assert_eq!(execution("🐧 ø <- 1", 3, 4, true), ("ø", None));
+        let (range, next) = execution(&text, plot, plot, false);
+        assert_eq!((&text[range], next), ("plot(x)", None));
+        let unicode = "🐧 ø <- 1";
+        let (range, next) = execution(unicode, 3, 4, true);
+        assert_eq!((&unicode[range], next), ("ø", None));
     }
     #[test]
     fn run_takes_the_whole_statement_at_the_cursor() {
         let run = |text: &str, at: &str| {
             let at = text.find(at).unwrap() as u32;
-            execution(text, at, at, true).0.to_owned()
+            text[execution(text, at, at, true).0].to_owned()
         };
         let call = "df <- data.frame(\n  x = 1:3, # )\n\n  y = \"(\"\n)";
         let text = format!("a\n{call}\nb");
@@ -732,14 +1400,45 @@ mod tests {
         assert!(!html.contains("<script>"));
     }
     #[test]
+    fn scroll_tracks_preserve_native_steps_and_reach_the_last_item() {
+        let total = i32::MAX as usize;
+        for unit in [22, 88] {
+            let mut track = ScrollTrack::default();
+            assert_eq!(track.follow(44, 24, unit, total), 44);
+            assert_eq!(track.follow(944, 24, unit, total), 944);
+            assert_eq!(track.origin, 0);
+            let height = 317;
+            let end = ScrollTrack::extent(total, unit) - height;
+            for pos in (0..30_000).step_by(44) {
+                assert_eq!(track.follow(pos, height, unit, total), pos);
+                assert_eq!(track.origin, 0);
+            }
+            let middle = track.follow(end / 2, height, unit, total);
+            let first = track.origin + middle / unit;
+            assert!((total / 3..2 * (total / 3)).contains(&first));
+            let next = track.follow(middle + unit, height, unit, total);
+            assert_eq!(track.origin + next / unit, first + 1);
+            let top = track.seek(1_234_567, height, unit, total);
+            let offset = track.follow(top, height, unit, total);
+            assert_eq!(track.origin + offset / unit, 1_234_567);
+            let bottom = track.follow(end - 1, height, unit, total);
+            assert_eq!(track.origin + (bottom + height) / unit, total);
+            assert_eq!(track.follow(0, height, unit, total), 0);
+            assert_eq!(track.origin, 0);
+        }
+    }
+
+    #[test]
     fn table_windows_follow_scrolling_and_stop_at_the_edges() {
-        assert_eq!(next_window(0..20, 10, 0..100, 100, 1000), None);
-        assert_eq!(next_window(75..95, 10, 0..100, 100, 1000), Some(35));
-        assert_eq!(next_window(980..1000, 10, 35..135, 100, 1000), Some(900));
-        assert_eq!(next_window(985..1005, 10, 900..1000, 100, 1000), None);
-        assert_eq!(next_window(0..20, 10, 0..4, 100, 4), None);
-        assert_eq!(next_window(0..20, 10, 0..0, 100, 0), None);
-        assert_eq!(next_window(0..150, 10, 0..100, 100, 1000), None);
+        assert_eq!(next_window(0..20, 0..100, 100, 1000), None);
+        assert_eq!(next_window(55..75, 0..100, 100, 1000), Some(27));
+        assert_eq!(next_window(53..73, 27..127, 100, 1000), None);
+        assert_eq!(next_window(52..72, 27..127, 100, 1000), Some(0));
+        assert_eq!(next_window(980..1000, 35..135, 100, 1000), Some(900));
+        assert_eq!(next_window(985..1005, 900..1000, 100, 1000), None);
+        assert_eq!(next_window(0..20, 0..4, 100, 4), None);
+        assert_eq!(next_window(0..20, 0..0, 100, 0), None);
+        assert_eq!(next_window(0..150, 0..100, 100, 1000), None);
     }
     #[test]
     fn viewed_names_cannot_escape_the_call() {
@@ -783,7 +1482,7 @@ mod tests {
     }
     #[test]
     fn pipes_become_plus_inside_a_ggplot_chain_only() {
-        let pipe = |text: &str| pipe_operator(text, text.len(), true);
+        let pipe = |text: &str| pipe_operator(text, true);
         assert_eq!(pipe("ggplot(df, aes(x, y))"), "+");
         assert_eq!(
             pipe("ggplot(df) +\n  geom_point() +\n  # note\n  labs(x = \"(\")"),
@@ -808,12 +1507,8 @@ mod tests {
         assert_eq!(pipe("list(\n  ggplot(df),\n  x)"), "|>");
         assert_eq!(pipe("x <- \"ggplot(\n\"; y"), "|>");
         assert_eq!(pipe(""), "|>");
-        assert_eq!(pipe_operator("mtcars", 6, false), "%>%");
-        // Only code before the cursor or selection counts.
-        let text = "ggplot(df) + geom_point()";
-        assert_eq!(pipe_operator(text, 0, true), "|>");
-        assert_eq!(pipe_operator(text, 13, true), "+");
-        assert_eq!(pipe_operator("ø <- ggplot(df)", 16, true), "+");
+        assert_eq!(pipe_operator("mtcars", false), "%>%");
+        assert_eq!(pipe("ø <- ggplot(df)"), "+");
     }
     #[test]
     fn comment_lines_toggle_like_rstudio() {

@@ -7,6 +7,6 @@ title: "Opgørelse"
 $\frac{a}{b}$
 
 ```{r sample}
-print(6*7)
+print(6 * 7)
 plot(1:3)
 ```

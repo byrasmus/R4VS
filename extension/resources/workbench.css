@@ -10,35 +10,40 @@
   --fg: var(--vscode-editor-foreground);
   --dim: var(--vscode-descriptionForeground);
   --line: color-mix(in srgb, var(--fg) 11%, var(--bg));
-  --mint: #6edbc3;
-  --blue: #92bcff;
-  --purple: #c3a5ff;
-  --gold: #f3be82;
+  --accent: var(--vscode-focusBorder);
+  --link: var(--vscode-textLink-foreground, var(--accent));
+  /* Charts and distributions use the theme's chart color, inactive data at reduced opacity. */
+  --chart: var(--vscode-charts-blue, var(--link));
+  --warn: var(--vscode-editorWarning-foreground, var(--fg));
   --surface: var(--bg);
   --raised: color-mix(in srgb, var(--fg) 5%, var(--bg));
-  --tint: color-mix(in srgb, var(--blue) 12%, var(--bg));
+  --tint: color-mix(in srgb, var(--accent) 14%, var(--bg));
   --subline: color-mix(in srgb, var(--fg) 7%, var(--bg));
   --bar: var(--vscode-sideBar-background, var(--bg));
-  --code-size: max(11px, calc(var(--vscode-editor-font-size) - 2px));
+  --code-size: var(--vscode-editor-font-size, 14px);
+  /* host.mts sets these from the editor settings that VS Code does not give a webview. */
+  --line-ratio: 1.35;
+  --line-height: max(8px, round(nearest, calc(var(--code-size) * var(--line-ratio)), 1px));
   --code:
-    var(--code-size) / round(nearest, calc(var(--code-size) * 1.4), 1px) var(--vscode-editor-font-family), monospace;
+    var(--vscode-editor-font-weight, normal) var(--code-size) / var(--line-height) var(--vscode-editor-font-family),
+    monospace;
 }
+body {
+  --error: var(--vscode-errorForeground);
+}
+/* Some themes have an error color that is hard to read as text. Keep its hue and move only its lightness. */
 body.vscode-light {
-  --mint: #007464;
-  --blue: #1856a7;
-  --purple: #7840a3;
-  --gold: #954e07;
+  --error: oklch(from var(--vscode-errorForeground) min(l, 0.55) c h);
+}
+body.vscode-dark {
+  --error: oklch(from var(--vscode-errorForeground) max(l, 0.7) c h);
 }
 body.vscode-high-contrast,
 body.vscode-high-contrast-light {
   --line: var(--vscode-contrastBorder);
-  --mint: var(--fg);
-  --blue: var(--fg);
-  --purple: var(--fg);
-  --gold: var(--fg);
 }
 body {
-  font-size: 11px;
+  font-size: var(--vscode-font-size, 13px);
   font-family: var(--vscode-font-family);
   margin: 0;
   padding: 0;
@@ -46,6 +51,8 @@ body {
   background: var(--bg);
   overflow: hidden;
 }
+/* Never anchor :has() on main or #editor. Every painted source line would restyle the whole
+   text field, one element per line. */
 main {
   display: grid;
   height: 100vh;
@@ -54,7 +61,7 @@ main {
   background: var(--bg);
   grid-template-rows: repeat(100, minmax(0, 1fr));
 }
-main:has(#data:not([hidden])) {
+main.grid {
   --default-left: 71;
 }
 #source {
@@ -88,7 +95,7 @@ main:has(#data:not([hidden])) {
   position: relative;
 }
 .split::after {
-  content: "";
+  content: '';
   position: absolute;
   inset: 50% 0 auto;
   height: 1px;
@@ -102,11 +109,11 @@ main:has(#data:not([hidden])) {
 .split:is(:hover, :active, :focus-visible)::after {
   background: var(--vscode-focusBorder);
 }
-main:has(#expand-data[aria-pressed="true"]) #source {
+main.expanded #source {
   grid-area: 1 / 1 / -1 / -1;
   z-index: 2;
 }
-main:has(#expand-data[aria-pressed="true"]) > :not(#source) {
+main.expanded > :not(#source) {
   visibility: hidden;
 }
 section {
@@ -117,9 +124,6 @@ section {
   overflow: hidden;
   background: var(--surface);
 }
-section:focus-within .tabs button[aria-selected="true"] {
-  color: var(--vscode-panelTitle-activeForeground, var(--fg));
-}
 header,
 .bar,
 .tabs,
@@ -129,7 +133,6 @@ header,
   align-items: center;
   white-space: nowrap;
   overflow: hidden;
-  font-size: 11px;
 }
 header,
 .bar,
@@ -138,13 +141,19 @@ header,
   background: var(--bar);
   border-bottom: 1px solid var(--line);
 }
+/* Tab strips match VS Code's own panel titles (design.md). */
+.bar,
+section > .tabs {
+  height: 32px;
+}
 header {
   color: var(--dim);
   gap: 6px;
   padding: 0 6px 0 10px;
 }
 .tabs {
-  padding: 0 6px;
+  gap: 2px;
+  padding: 0 8px;
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -161,31 +170,32 @@ header {
   position: relative;
   height: 100%;
   flex: none;
-  padding: 0 6px;
+  padding: 0 8px;
   border-radius: 0;
   text-transform: uppercase;
-  font-weight: 500;
-  font-size: 10px;
-  letter-spacing: 0.25px;
+  font-weight: 400;
+  font-size: 11px;
+  letter-spacing: 0.3px;
+  color: var(--vscode-panelTitle-inactiveForeground, var(--dim));
 }
-.tabs button[aria-selected="true"] {
-  color: var(--fg);
+.tabs button[aria-selected='true'] {
+  color: var(--vscode-panelTitle-activeForeground, var(--fg));
 }
 .tabs button::after {
-  content: "";
+  content: '';
   position: absolute;
-  inset: auto 6px 0;
-  height: 1px;
-  background: var(--vscode-focusBorder);
+  inset: auto 8px 0;
+  height: 1.5px;
+  background: var(--vscode-panelTitle-activeBorder, var(--accent));
   opacity: 0;
   transform: scaleX(0.65);
 }
-.tabs button[aria-selected="true"]::after {
+.tabs button[aria-selected='true']::after {
   opacity: 1;
   transform: none;
 }
 @media (forced-colors: active) {
-  .tabs button[aria-selected="true"]::after {
+  .tabs button[aria-selected='true']::after {
     border-bottom: 2px solid Highlight;
   }
 }
@@ -233,7 +243,7 @@ svg {
   stroke-linejoin: round;
 }
 .toolbar > svg {
-  color: var(--blue);
+  color: var(--dim);
 }
 .space {
   flex: 1;
@@ -260,7 +270,8 @@ button:hover:enabled {
 .tabs button:hover:enabled {
   background: transparent;
 }
-button:disabled {
+button:disabled,
+button[aria-disabled='true'] {
   opacity: 0.4;
   cursor: default;
 }
@@ -274,7 +285,7 @@ button:disabled {
   transform: rotate(180deg);
 }
 #execute {
-  color: var(--mint);
+  color: var(--accent);
   font-weight: 600;
   padding: 0 9px;
 }
@@ -283,17 +294,18 @@ button:disabled {
   margin-top: 6px;
   padding: 0 14px;
   font-weight: 600;
-  background: var(--mint);
-  color: var(--bg);
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+  border: 1px solid var(--vscode-button-border, transparent);
 }
 .primary:hover:enabled {
-  background: var(--mint);
-  color: var(--bg);
-  filter: brightness(0.92);
+  background: var(--vscode-button-hoverBackground, var(--vscode-button-background));
 }
 .badge {
-  color: var(--blue);
-  background: color-mix(in srgb, var(--blue) 12%, transparent);
+  color: var(--vscode-badge-foreground, var(--fg));
+  background: var(--vscode-badge-background, var(--raised));
+  outline: 1px solid var(--vscode-contrastBorder, transparent);
+  outline-offset: -1px;
   padding: 1px 6px;
   border-radius: 8px;
 }
@@ -309,11 +321,12 @@ button:disabled {
 }
 pre,
 textarea,
-#log {
+#log,
+#folds code {
   font: var(--code);
-  tab-size: 2;
-  font-variant-ligatures: none;
-  letter-spacing: 0;
+  tab-size: var(--tab-size, 2);
+  font-feature-settings: var(--vscode-editor-font-feature-settings, 'liga' 0, 'calt' 0);
+  letter-spacing: var(--letter-spacing, 0);
   margin: 0;
 }
 textarea {
@@ -324,6 +337,54 @@ textarea {
   padding: 0;
   outline: none;
 }
+/* A file in its own tab, on the checkerboard of the export preview so transparency shows. */
+#file .toolbar {
+  height: 42px;
+  padding: 0 10px;
+  gap: 6px;
+  border: 0;
+}
+#file .toolbar > svg {
+  width: 16px;
+  height: 16px;
+}
+#file-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#file-stage {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: grid;
+  place-items: safe center;
+  padding: 24px;
+  background: repeating-conic-gradient(var(--raised) 0 25%, var(--bg) 0 50%) 0 0 / 16px 16px;
+}
+#file-stage > * {
+  grid-area: 1 / 1;
+}
+#file-image {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  box-shadow: 0 2px 8px var(--vscode-widget-shadow, transparent);
+}
+#file-stage[aria-busy='true'] #file-image,
+#file-stage.stale #file-image {
+  opacity: 0.5;
+}
+#file-state {
+  margin: 0;
+  padding: 4px 8px;
+  border-radius: 4px;
+  color: var(--fg);
+  background: var(--raised);
+}
+#file-state:empty {
+  display: none;
+}
 #editor {
   position: relative;
   flex: 1;
@@ -333,7 +394,6 @@ textarea {
 #data {
   container-type: size;
   overflow: auto;
-  font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
 #data .toolbar {
@@ -348,8 +408,7 @@ textarea {
 #pager > :not(.space) {
   flex: none;
 }
-#data .toolbar button,
-#data select {
+#data .toolbar button {
   border: 1px solid var(--line);
   background: var(--raised);
   height: 22px;
@@ -359,12 +418,12 @@ textarea {
   font: inherit;
 }
 #data .toolbar button:hover:enabled,
-#data button[aria-pressed="true"],
-#data button[aria-expanded="true"],
+#data button[aria-pressed='true'],
+#data button[aria-expanded='true'],
 #data #chips button {
-  color: var(--blue);
+  color: var(--link);
   background: var(--tint);
-  border-color: color-mix(in srgb, var(--blue) 32%, var(--line));
+  border-color: color-mix(in srgb, var(--link) 32%, var(--line));
 }
 #data .toolbar svg {
   width: 13px;
@@ -432,8 +491,8 @@ textarea {
   border-color: transparent;
   padding: 0 3px;
 }
-#expand-data[aria-pressed="true"] svg {
-  color: var(--blue);
+#expand-data[aria-pressed='true'] svg {
+  color: var(--link);
 }
 #chips:empty {
   display: none;
@@ -458,7 +517,7 @@ textarea {
   padding: 0 6px;
   border-radius: 3px;
 }
-#data .modes button[aria-pressed="true"] {
+#data .modes button[aria-pressed='true'] {
   color: var(--fg);
   background: color-mix(in srgb, var(--fg) 12%, var(--bar));
 }
@@ -476,9 +535,7 @@ textarea {
   gap: 5px;
 }
 #data select {
-  background: var(--bg);
   max-width: 140px;
-  padding: 0 4px;
 }
 #column-tools input {
   flex: 1 1 62px;
@@ -486,12 +543,12 @@ textarea {
   height: 22px;
   background: var(--bg);
 }
-#column-tools input:is([type="date"], [type="datetime-local"]) {
+#column-tools input:is([type='date'], [type='datetime-local']) {
   flex-basis: 160px;
 }
 #data #apply-filter {
   color: var(--vscode-button-foreground, var(--bg));
-  background: var(--vscode-button-background, var(--blue));
+  background: var(--vscode-button-background, var(--link));
 }
 #data #close-column,
 #data #pager button {
@@ -516,7 +573,7 @@ textarea {
   min-width: 5px;
   max-width: 32px;
   padding: 0;
-  color: var(--blue);
+  color: var(--chart);
   opacity: 0.8;
 }
 .bin svg {
@@ -525,8 +582,7 @@ textarea {
   fill: currentColor;
   stroke: none;
 }
-#distribution .bin:hover {
-  color: var(--mint);
+#distribution .bin:is(:hover, :focus-visible) {
   opacity: 1;
 }
 #cards {
@@ -546,7 +602,7 @@ textarea {
   overflow-wrap: anywhere;
 }
 #cards strong {
-  color: var(--blue);
+  color: var(--link);
 }
 #cards dl {
   display: grid;
@@ -568,12 +624,9 @@ textarea {
   gap: 5px;
   background: var(--bar);
 }
-#data #step {
-  height: 20px;
-}
 #data-error {
   padding: 6px 12px;
-  color: var(--vscode-errorForeground);
+  color: var(--error);
   max-height: 25%;
   overflow: auto;
 }
@@ -581,14 +634,16 @@ textarea {
   flex: 1;
   min-height: 76px;
   overflow: auto;
+  overflow-anchor: none;
   scrollbar-width: thin;
 }
-#grid[aria-busy="true"] {
+#grid[aria-busy='true'] {
   cursor: progress;
 }
 #sheet {
   position: relative;
   min-width: 100%;
+  overflow: clip;
 }
 #cells {
   position: absolute;
@@ -615,7 +670,7 @@ textarea {
   border-bottom: 1px solid var(--subline);
   background: var(--bg);
 }
-#cells tbody tr:nth-child(even) td {
+#cells tbody tr.even td {
   background: color-mix(in srgb, var(--fg) 2.5%, var(--bg));
 }
 #cells tr > :first-child {
@@ -660,7 +715,7 @@ textarea {
   color: var(--fg);
 }
 #cells thead button:hover {
-  color: var(--blue);
+  color: var(--link);
 }
 #cells thead button svg {
   width: 11px;
@@ -680,11 +735,11 @@ textarea {
   font-size: 10px;
   line-height: 12px;
 }
-#cells th[aria-sort]:not([aria-sort="none"]) {
-  box-shadow: inset 0 2px var(--blue);
+#cells th[aria-sort]:not([aria-sort='none']) {
+  box-shadow: inset 0 2px var(--link);
 }
-#cells th[aria-sort]:not([aria-sort="none"]) [data-index] {
-  color: var(--blue);
+#cells th[aria-sort]:not([aria-sort='none']) [data-index] {
+  color: var(--link);
 }
 #cells thead [data-filter-col] {
   margin: 0 4px 3px;
@@ -706,8 +761,8 @@ textarea {
   order: 1;
   color: inherit;
 }
-#cells thead [data-filter-col][aria-pressed="true"] {
-  color: var(--blue);
+#cells thead [data-filter-col][aria-pressed='true'] {
+  color: var(--link);
   background: var(--tint);
   border-color: currentColor;
 }
@@ -718,7 +773,7 @@ textarea {
   text-align: right;
 }
 #cells .missing {
-  color: var(--gold);
+  color: var(--warn);
   font-style: italic;
 }
 .category {
@@ -727,8 +782,8 @@ textarea {
   vertical-align: middle;
   overflow: hidden;
   text-overflow: ellipsis;
-  color: var(--mint);
-  background: color-mix(in srgb, var(--mint) 9%, transparent);
+  color: var(--fg);
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
   padding: 1px 5px;
   border-radius: 4px;
 }
@@ -786,11 +841,27 @@ textarea {
     padding-bottom: 3px;
   }
 }
+#source-sheet {
+  position: absolute;
+  inset: 0 var(--outline) 0 var(--text);
+  overflow: auto;
+  overflow-anchor: none;
+}
+#source-page {
+  position: relative;
+  width: max-content;
+  min-width: 100%;
+  min-height: 100%;
+  overflow: clip;
+}
 #paint,
 #script,
+#selection,
+#matches,
+#find-scope,
 #gutter {
   position: absolute;
-  inset: 0 0 0 38px;
+  inset: 0 0 0 var(--text);
   padding: 6px 8px 12px 2px;
   overflow: hidden;
   white-space: pre;
@@ -805,19 +876,737 @@ textarea {
 #script {
   color: transparent;
   caret-color: var(--vscode-editorCursor-foreground, var(--fg));
-  overflow: auto;
+  /* The page takes its width from the longest line, the sheet scrolls. */
+  position: relative;
+  inset: 0 auto auto 0;
+  display: block;
+  width: auto;
+  min-width: 100%;
+  field-sizing: content;
   outline: none;
 }
 #script::selection {
   color: transparent;
-  background: color-mix(in srgb, var(--blue) 25%, transparent);
+  background: color-mix(in srgb, var(--link) 25%, transparent);
 }
 #paint,
+#selection,
+#matches,
+#find-scope,
 #gutter {
   inset-block-end: auto;
   width: max-content;
   overflow: visible;
   pointer-events: none;
+}
+#editor {
+  --outline: 0px;
+  /* Where the text starts, after the line numbers and a report's fold arrows. */
+  --text: 50px;
+  isolation: isolate;
+}
+#chunk-bands,
+#find-scope,
+#matches,
+#selection {
+  z-index: -1;
+}
+#editor.outlined {
+  --outline: clamp(110px, 26%, 220px);
+}
+#outline {
+  position: absolute;
+  z-index: 1;
+  inset: 0 0 0 auto;
+  width: var(--outline);
+  padding: 6px 4px;
+  overflow: auto;
+  border-left: 1px solid var(--line);
+  background: var(--bg);
+}
+#outline button {
+  display: block;
+  width: 100%;
+  height: 22px;
+  padding: 0 6px;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg);
+}
+#outline .function {
+  color: var(--dim);
+}
+#outline .level-2 {
+  padding-left: 16px;
+}
+#outline .level-3 {
+  padding-left: 26px;
+}
+#outline :is(.level-4, .level-5, .level-6, .level-7) {
+  padding-left: 36px;
+}
+#source-foot {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 22px;
+  padding: 0 6px 0 12px;
+  border-top: 1px solid var(--line);
+  color: var(--dim);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+#editor[hidden] ~ #source-foot {
+  display: none;
+}
+#caret-section {
+  min-width: 0;
+  height: 20px;
+  gap: 4px;
+  padding: 0 6px;
+  color: var(--dim);
+  font-size: 11px;
+}
+#caret-section span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#caret-section svg {
+  width: 10px;
+  height: 10px;
+}
+#source > #section-menu {
+  top: auto;
+  bottom: 24px;
+  max-height: calc(100% - 64px);
+  overflow: auto;
+}
+#section-menu button {
+  flex: none;
+}
+#section-menu .level-2 {
+  padding-left: 20px;
+}
+#section-menu .level-3 {
+  padding-left: 32px;
+}
+#section-menu :is(.level-4, .level-5, .level-6, .level-7) {
+  padding-left: 44px;
+}
+#section-menu [aria-current] {
+  background: var(--tint);
+}
+#outline p {
+  margin: 0;
+  padding: 4px 6px;
+  color: var(--dim);
+}
+#chunk-bands {
+  position: absolute;
+  inset: 6px var(--outline) auto var(--text);
+  pointer-events: none;
+}
+#chunk-bands div {
+  position: absolute;
+  inset-inline: 0;
+  background: var(--raised);
+}
+:is(.vscode-high-contrast, .vscode-high-contrast-light) #chunk-bands div {
+  background: none;
+  border-block: 1px solid var(--line);
+}
+#paint .fence {
+  color: var(--dim);
+}
+#paint .mark {
+  color: var(--link);
+}
+#paint .soft {
+  color: color-mix(in srgb, var(--link) 70%, var(--fg));
+}
+#paint .url {
+  text-decoration: underline;
+}
+#chunk-gears {
+  position: absolute;
+  inset: 6px calc(var(--outline) + 16px) auto auto;
+}
+#chunk-gears button {
+  position: absolute;
+  right: 0;
+  width: 24px;
+  color: var(--dim);
+  background: var(--raised);
+}
+#chunk-gears .beside-1 {
+  right: 24px;
+}
+#chunk-gears .beside-2 {
+  right: 48px;
+}
+#chunk-gears svg {
+  width: 13px;
+  height: 13px;
+}
+#chunk-gears button:hover {
+  color: var(--fg);
+  background: linear-gradient(var(--vscode-toolbar-hoverBackground) 0 0) var(--raised);
+}
+#chunk-options {
+  right: calc(var(--outline, 0px) + 16px);
+}
+#parameters {
+  top: 34px;
+  max-height: calc(100% - 42px);
+  overflow: hidden auto;
+}
+#parameters > * {
+  flex-shrink: 0;
+}
+#parameter-fields {
+  display: contents;
+}
+#source .fields {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: center;
+  gap: 8px 12px;
+}
+#source .fields :is(input, select) {
+  width: 100%;
+  min-width: 0;
+  height: 24px;
+}
+#source .fields textarea {
+  width: 100%;
+  min-width: 0;
+  resize: vertical;
+  outline: revert;
+}
+#source .fields output {
+  min-width: 3ch;
+  text-align: right;
+}
+#source .fields .size > code {
+  flex: none;
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--dim);
+}
+#source .fields .size > code:empty {
+  display: none;
+}
+#source .fields .size > button {
+  flex: none;
+  height: 24px;
+  padding: 0 10px;
+}
+#source .fields input[type='checkbox'] {
+  width: 16px;
+  height: 16px;
+}
+#source .fields select[multiple] {
+  height: auto;
+}
+#source .fields .size {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+#chunk-head {
+  margin: 0;
+  padding: 6px 8px;
+  font: var(--code);
+  color: var(--dim);
+  background: var(--raised);
+  border-radius: 4px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#chunk-options-error,
+#parameters-error {
+  color: var(--error);
+}
+#chunk-actions {
+  position: absolute;
+  inset: 6px calc(var(--outline) + 16px) auto auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+#chunk-actions span {
+  position: absolute;
+  right: 0;
+  display: flex;
+}
+#chunk-actions button {
+  height: 100%;
+  width: 24px;
+  color: var(--accent);
+  background: var(--raised);
+}
+:is(.vscode-high-contrast, .vscode-high-contrast-light) :is(#chunk-actions, #chunk-gears) button:not(:hover) {
+  background: var(--bg);
+  clip-path: inset(1px 0);
+}
+#chunk-actions .waits {
+  color: var(--dim);
+}
+#chunk-actions svg {
+  width: 12px;
+  height: 12px;
+}
+#chunk-actions button:hover:enabled {
+  color: var(--accent);
+  background: linear-gradient(var(--vscode-toolbar-hoverBackground) 0 0) var(--raised);
+}
+#chunk-bands .running {
+  border-left: 2px solid var(--accent);
+}
+:is(#selection, #matches, #find-scope) {
+  color: transparent;
+}
+#find-scope mark {
+  color: transparent;
+  background: var(--vscode-editor-findRangeHighlightBackground, color-mix(in srgb, var(--fg) 12%, transparent));
+}
+#matches mark {
+  border-radius: 2px;
+  color: transparent;
+  background: var(--vscode-editor-findMatchHighlightBackground, color-mix(in srgb, var(--link) 30%, transparent));
+}
+#matches .current {
+  background: var(--vscode-editor-findMatchBackground, color-mix(in srgb, var(--link) 55%, transparent));
+}
+:is(.vscode-high-contrast, .vscode-high-contrast-light) #matches mark {
+  background: none;
+  outline: 1px dashed var(--vscode-contrastActiveBorder, currentColor);
+  outline-offset: -1px;
+}
+:is(.vscode-high-contrast, .vscode-high-contrast-light) #matches .current {
+  outline: 2px solid var(--vscode-contrastActiveBorder, currentColor);
+}
+/* Positron's and VS Code's find widget, but above the text, so it never covers a match. */
+#find-bar {
+  flex: none;
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  gap: 4px;
+  padding: 4px 6px;
+  color: var(--vscode-editorWidget-foreground, var(--fg));
+  background: var(--vscode-editorWidget-background, var(--bar));
+  border-bottom: 1px solid var(--vscode-widget-border, var(--line));
+  &[hidden] {
+    display: none;
+  }
+  & button {
+    flex: none;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    color: inherit;
+    border-radius: 5px;
+  }
+  & #replace-toggle {
+    grid-row: 1 / span 2;
+    width: 18px;
+    height: auto;
+    min-height: 25px;
+    border-radius: 4px;
+    & svg {
+      rotate: -90deg;
+    }
+    &[aria-expanded='true'] svg {
+      rotate: none;
+    }
+  }
+  & .line {
+    grid-column: 2;
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    min-width: 0;
+    &[hidden] {
+      display: none;
+    }
+  }
+  & .entry {
+    flex: 0 1 300px;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+    height: 25px;
+    padding-right: 2px;
+    color: var(--vscode-input-foreground, var(--fg));
+    background: var(--vscode-input-background, var(--raised));
+    border: 1px solid var(--vscode-input-border, var(--line));
+    border-radius: 4px;
+    &:has(input:focus) {
+      border-color: var(--vscode-focusBorder);
+    }
+    & button {
+      width: 20px;
+      height: 20px;
+      font-size: 11px;
+      border-radius: 3px;
+    }
+  }
+  & input {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    background: none;
+    border: 0;
+    outline: 0;
+  }
+  & button[aria-pressed='true'] {
+    color: var(--vscode-inputOption-activeForeground, var(--fg));
+    background: var(--vscode-inputOption-activeBackground, var(--tint));
+    box-shadow: inset 0 0 0 1px var(--vscode-inputOption-activeBorder, var(--accent));
+  }
+  & #find-count {
+    flex: none;
+    min-width: 66px;
+    padding-left: 5px;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    &.none {
+      color: var(--error);
+    }
+  }
+  & :is(#replace, #replace-all) svg {
+    width: 18px;
+    height: 16px;
+    stroke-width: 1;
+  }
+  & #find-previous {
+    margin-left: auto;
+  }
+  & #find-next svg {
+    rotate: 180deg;
+  }
+  & #find-regex {
+    font-size: 14px;
+    font-weight: 600;
+  }
+}
+:is(.vscode-high-contrast, .vscode-high-contrast-light) #find-bar button[aria-pressed='true'] {
+  outline: 1px solid var(--vscode-contrastActiveBorder, currentColor);
+  outline-offset: -1px;
+}
+#selection mark {
+  color: transparent;
+  background: color-mix(in srgb, var(--link) 25%, transparent);
+}
+#selection .caret {
+  display: inline-block;
+  width: 0;
+  height: 1em;
+  vertical-align: text-bottom;
+  box-shadow: 0 0 0 0.5px var(--vscode-editorCursor-foreground, var(--fg));
+  animation: caret 1s step-end infinite;
+}
+#editor[data-blink='solid'] .caret {
+  animation: none;
+}
+#editor[data-caret^='line'] .caret {
+  box-shadow: none;
+  width: var(--caret-width, 2px);
+  margin-right: calc(-1 * var(--caret-width, 2px));
+  background: var(--vscode-editorCursor-foreground, var(--fg));
+}
+#editor:is([data-caret^='block'], [data-caret^='underline']) .caret {
+  box-shadow: none;
+  width: 1ch;
+  margin-right: -1ch;
+}
+#editor[data-caret='block'] .caret {
+  background: color-mix(in srgb, var(--vscode-editorCursor-foreground, var(--fg)) 50%, transparent);
+}
+#editor[data-caret='block-outline'] .caret {
+  outline: 1px solid var(--vscode-editorCursor-foreground, var(--fg));
+  outline-offset: -1px;
+}
+#editor[data-caret^='underline'] .caret {
+  border-bottom: 2px solid var(--vscode-editorCursor-foreground, var(--fg));
+  box-sizing: border-box;
+}
+#editor[data-caret='underline-thin'] .caret {
+  border-bottom-width: 1px;
+}
+#source-sheet:not(:focus-within) ~ #selection .caret {
+  display: none;
+}
+/* Animating opacity would put everything above the caret on its own GPU layer. */
+@keyframes caret {
+  50% {
+    visibility: hidden;
+  }
+}
+/* Results between lines. The field keeps the selection, #selection shows it. */
+#editor:is(.spaced, .drawn, .lagging) #script {
+  caret-color: transparent;
+}
+#editor:is(.spaced, .drawn, .lagging) #script::selection {
+  background: transparent;
+}
+#editor .space {
+  display: block;
+}
+#editor[data-numbers='off'] {
+  --text: 18px;
+  & #gutter {
+    display: none;
+  }
+  & #folds {
+    left: 1px;
+  }
+}
+#folds {
+  position: absolute;
+  inset: 6px calc(var(--outline) + 80px) auto 35px;
+  pointer-events: none;
+}
+#folds span {
+  position: absolute;
+  inset-inline: 0;
+}
+#folds button {
+  height: 100%;
+  color: var(--dim);
+  pointer-events: auto;
+}
+#folds span > button {
+  position: absolute;
+  width: 15px;
+  padding: 0;
+}
+#folds svg {
+  width: 11px;
+  height: 11px;
+}
+#folds [aria-expanded='false'] svg {
+  transform: rotate(-90deg);
+}
+#folds button:hover {
+  color: var(--fg);
+}
+/* The folded line again, unseen, to place the marker where its text ends. */
+#folds code {
+  position: absolute;
+  inset: 0 0 0 17px;
+  overflow: hidden;
+  font: var(--code);
+  white-space: pre;
+  color: var(--dim);
+  background: none;
+}
+#folds i {
+  margin-left: var(--left);
+  font-style: normal;
+  color: transparent;
+}
+#folds code button {
+  height: 14px;
+  margin: 0 4px;
+  padding: 0 6px;
+  line-height: 12px;
+  vertical-align: middle;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: var(--raised);
+}
+#chunk-outputs {
+  position: absolute;
+  inset: 6px calc(var(--outline) + 14px) auto var(--text);
+}
+#chunk-outputs section {
+  position: absolute;
+  inset-inline: 0;
+  padding: 4px 10px 10px 2px;
+}
+.output-head {
+  position: absolute;
+  z-index: 1;
+  inset: 2px 0 auto auto;
+  display: flex;
+  align-items: center;
+  height: 22px;
+  color: var(--dim);
+  background: var(--bg);
+}
+.output-head button {
+  width: 24px;
+  height: 100%;
+}
+.output-head svg {
+  width: 12px;
+  height: 12px;
+}
+.output-head [aria-expanded='true'] svg {
+  transform: rotate(180deg);
+}
+#chunk-outputs section:not(:has(.output-text, .output-plot)) {
+  height: 26px;
+}
+.output-views {
+  display: flex;
+  gap: 8px;
+  padding: 4px 140px 8px 0;
+  overflow: auto hidden;
+}
+.output-views button {
+  flex: none;
+  width: 98px;
+  height: 70px;
+  padding: 2px;
+  font-size: 11px;
+  border: 1px solid var(--line);
+}
+.output-views button[aria-pressed='true'] {
+  border-color: var(--accent);
+}
+.output-views img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.output-text {
+  max-height: 400px;
+  overflow: auto;
+}
+.output-text pre {
+  margin: 0;
+  font: var(--code);
+}
+section > .output-text:nth-child(2) {
+  padding-right: 60px;
+}
+.output-text .error {
+  margin-top: 6px;
+  padding: 4px 8px;
+  border-left: 2px solid currentColor;
+  background: var(--raised);
+}
+.output-plot {
+  display: grid;
+  place-items: center;
+  width: min(100%, 672px);
+  aspect-ratio: 7 / 5;
+  color: var(--dim);
+}
+#chunk-outputs .stale > :not(.output-head) {
+  opacity: 0.6;
+}
+/* Show in New Window: one result fills its own page. */
+[data-view='output'] #chunk-outputs {
+  display: block;
+  position: static;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  overflow: auto;
+  background: var(--bg);
+}
+[data-view='output'] #chunk-outputs section {
+  display: block;
+  position: static;
+  box-sizing: border-box;
+  height: auto !important;
+  padding: 10px 12px;
+}
+[data-view='output'] .output-head {
+  display: none;
+}
+/* Read aloud when a new run replaces the result. */
+#output-status {
+  position: absolute;
+  clip-path: inset(50%);
+}
+/* A fixed height leaves room for the scrollbar of many thumbnails. */
+[data-view='output'] .output-views {
+  box-sizing: border-box;
+  height: 86px;
+  padding: 0;
+}
+[data-view='output'] section > .output-text {
+  max-height: none;
+  padding-right: 0;
+}
+/* The whole plot fits the window, below the thumbnails if there are any. */
+[data-view='output'] .output-plot {
+  width: min(100%, calc((100vh - 22px) * 7 / 5));
+}
+[data-view='output'] .output-views ~ .output-plot {
+  width: min(100%, calc((100vh - 108px) * 7 / 5));
+}
+/* Word wrap. The field, what is painted and the ruler must break lines at the same places. */
+#ruler {
+  position: absolute;
+  visibility: hidden;
+  contain: layout style;
+  width: var(--wrap-width);
+}
+#ruler i {
+  font-style: normal;
+}
+#ruler span {
+  white-space: pre;
+}
+#editor.wrapped {
+  & #source-sheet {
+    scrollbar-gutter: stable;
+  }
+  & #source-page {
+    width: 100%;
+  }
+  & :is(#script, #paint, #selection, #matches, #find-scope, #ruler, #folds code) {
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+  }
+  /* Rust gives the field this width. */
+  & #script {
+    field-sizing: fixed;
+    min-width: 0;
+  }
+  & #field-width {
+    position: absolute;
+    top: 0;
+    width: 100%;
+    font: var(--code);
+  }
+  & :is(#paint, #selection, #matches, #find-scope) {
+    box-sizing: content-box;
+    width: var(--wrap-width);
+  }
+  & #folds code {
+    inset: 0 auto auto 17px;
+    width: var(--wrap-width);
+    overflow: visible;
+  }
+  /* A caret in the text would let the line break there. */
+  & .caret {
+    position: absolute;
+    margin-top: calc((1lh - 1em) / 2);
+  }
+}
+#editor[data-wrap='bounded'] #field-width {
+  max-width: calc(var(--wrap-column) * (1ch + var(--letter-spacing, 0px)) + 10px);
+}
+#editor[data-wrap='wordWrapColumn'] {
+  & #source-page {
+    width: max-content;
+  }
+  & #field-width {
+    width: calc(var(--wrap-column) * (1ch + var(--letter-spacing, 0px)) + 10px);
+  }
 }
 #measure {
   position: absolute;
@@ -833,7 +1622,7 @@ textarea {
   text-underline-offset: 2px;
 }
 #paint .suspect {
-  text-decoration: underline dotted var(--vscode-editorWarning-foreground, var(--gold)) 2px;
+  text-decoration: underline dotted var(--warn) 2px;
   text-underline-offset: 2px;
 }
 #editor.composing #paint :is(.wave, .suspect) {
@@ -880,7 +1669,7 @@ textarea {
 }
 #hints .hint-head > button {
   margin-left: auto;
-  color: var(--blue);
+  color: var(--link);
 }
 #hints summary {
   cursor: pointer;
@@ -902,14 +1691,14 @@ textarea {
   margin-top: 4px;
 }
 #hints strong {
-  color: var(--blue);
+  color: var(--link);
 }
 #hints .warning {
-  color: var(--vscode-editorWarning-foreground, var(--gold));
+  color: var(--warn);
 }
 #hints mark,
 #hints .signature b {
-  color: var(--blue);
+  color: var(--link);
   background: var(--tint);
   font-weight: bold;
   border-radius: 3px;
@@ -925,7 +1714,7 @@ textarea {
   padding: 7px 9px;
   background: var(--bg);
   border-radius: 4px;
-  color: var(--mint);
+  color: var(--fg);
   user-select: text;
 }
 #hints .example span {
@@ -947,9 +1736,9 @@ textarea {
   text-align: left;
   color: var(--fg);
 }
-#hints .choices button[aria-current="true"] {
+#hints .choices button[aria-current='true'] {
   background: var(--tint);
-  outline: 1px solid var(--blue);
+  outline: 1px solid var(--link);
   outline-offset: -1px;
 }
 #hints .choices span {
@@ -962,27 +1751,33 @@ textarea {
 #hints .choices code {
   flex-shrink: 0;
   max-width: 65%;
-  color: var(--blue);
+  color: var(--link);
 }
 #conflict,
 .error {
-  color: var(--vscode-errorForeground);
+  color: var(--error);
+}
+.warned {
+  color: var(--warn);
+}
+.said {
+  color: var(--dim);
 }
 .c {
-  color: var(--vscode-descriptionForeground);
+  color: var(--dim);
   font-style: italic;
 }
 .n {
-  color: var(--gold);
+  color: var(--vscode-debugTokenExpression-number, var(--fg));
 }
 .s {
-  color: var(--mint);
+  color: var(--vscode-debugTokenExpression-string, var(--fg));
 }
 .f {
-  color: var(--blue);
+  color: var(--vscode-symbolIcon-functionForeground, var(--fg));
 }
 .k {
-  color: var(--purple);
+  color: var(--vscode-symbolIcon-keywordForeground, var(--fg));
 }
 #state {
   display: flex;
@@ -992,11 +1787,11 @@ textarea {
   gap: 6px;
   margin: 0 4px;
 }
-#lower:has(#console[hidden]) :is(#erase, #cancel-input, #interrupt) {
+#lower:has(#console[hidden]) :is(#erase, #cancel-input, #interrupt, #restart, #r-version) {
   display: none;
 }
 #interrupt {
-  color: var(--gold);
+  color: var(--warn);
 }
 #response {
   display: grid;
@@ -1007,6 +1802,33 @@ textarea {
   overflow: auto;
   flex: none;
   max-height: 100%;
+}
+#debug-output {
+  font: var(--code);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#debug-actions {
+  display: flex;
+  flex-wrap: wrap;
+  grid-column: 1 / -1;
+}
+#debug-actions button {
+  color: var(--link);
+  min-height: 22px;
+}
+#response:has(#debug-actions:not([hidden])) {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  max-height: 70%;
+}
+#debug-actions:not([hidden]) ~ #question {
+  grid-column: 1;
+  align-self: center;
+  color: var(--warn);
+}
+#debug-actions:not([hidden]) ~ #warning {
+  grid-row: 3;
+  color: var(--dim);
 }
 #question,
 #warning {
@@ -1020,7 +1842,7 @@ textarea {
   overflow: auto;
 }
 #warning {
-  color: var(--gold);
+  color: var(--warn);
 }
 #answer {
   min-width: 0;
@@ -1042,18 +1864,36 @@ textarea {
   color: var(--dim);
 }
 #restart-terminal {
-  color: var(--blue);
+  color: var(--link);
   margin-left: 6px;
 }
-#state:not(:empty)::before {
-  content: "";
+/* Only a screen reader hears that R is ready. The dropdown shows it. */
+#state.announce {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+/* The R version dropdown carries the session's status dot (design.md). */
+#r-version {
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+#r-version::before {
+  content: '';
+  flex: none;
   border-radius: 50%;
   width: 6px;
   height: 6px;
-  background: var(--gold);
+  background: var(--warn);
 }
-[data-phase="ready"] #state::before {
-  background: var(--mint);
+[data-phase='ready'] #r-version::before {
+  background: var(--vscode-testing-iconPassed, var(--accent));
+}
+#r-version .chevron {
+  width: 12px;
+  height: 12px;
 }
 #session,
 #commands,
@@ -1100,16 +1940,16 @@ textarea {
 }
 #prompt label,
 .command::before {
-  color: var(--blue);
+  color: var(--link);
   font-weight: 600;
 }
 .command::before {
-  content: ">";
+  content: '>';
 }
 .agent::before {
-  content: "AI";
+  content: 'AI';
   font: 600 10px system-ui;
-  color: var(--purple);
+  color: var(--dim);
 }
 #input {
   display: block;
@@ -1165,12 +2005,12 @@ textarea {
   font-variant-numeric: tabular-nums;
 }
 #commands b {
-  color: var(--blue);
+  color: var(--link);
 }
-#commands [id^="outcome-"] {
+#commands [id^='outcome-'] {
   margin-left: auto;
 }
-#commands [id^="outcome-"]::first-letter {
+#commands [id^='outcome-']::first-letter {
   text-transform: uppercase;
 }
 #commands code {
@@ -1215,24 +2055,24 @@ textarea {
   color: var(--fg);
 }
 .package [data-index]:hover {
-  color: var(--blue);
+  color: var(--link);
   background: none;
   text-decoration: underline;
 }
-.package [role="checkbox"] {
+.package [role='checkbox'] {
   width: 16px;
   height: 16px;
   padding: 0;
   border: 1px solid var(--dim);
   border-radius: 4px;
 }
-.package [aria-checked="true"] {
-  border-color: var(--mint);
-  background: var(--mint);
-  color: var(--bg);
+.package [aria-checked='true'] {
+  border-color: var(--vscode-button-background);
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
 }
-.package [aria-checked="true"]::before {
-  content: "✓";
+.package [aria-checked='true']::before {
+  content: '✓';
   font: 700 11px system-ui;
 }
 #article {
@@ -1242,7 +2082,7 @@ textarea {
   overflow-wrap: anywhere;
 }
 #article a[href] {
-  color: var(--vscode-textLink-foreground, var(--blue));
+  color: var(--link);
 }
 #article h2 {
   font-size: 18px;
@@ -1251,7 +2091,6 @@ textarea {
 #article h3 {
   font-size: 12px;
   margin: 18px 0 4px;
-  color: var(--mint);
 }
 #article p,
 #article dd {
@@ -1278,7 +2117,6 @@ textarea {
 }
 #objects {
   padding: 0 0 8px;
-  font-size: 11.5px;
   font-variant-numeric: tabular-nums;
 }
 #objects h3 {
@@ -1289,7 +2127,7 @@ textarea {
   margin: 0;
   padding: 0 9px;
   color: var(--fg);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.55px;
@@ -1302,7 +2140,8 @@ textarea {
   align-items: center;
   gap: 0;
   width: 100%;
-  height: 23px;
+  height: auto;
+  min-height: 23px;
   padding: 0;
   border-radius: 0;
   color: var(--fg);
@@ -1315,8 +2154,8 @@ textarea {
 #objects .binding button:hover {
   background: var(--raised);
 }
-.binding:has([aria-expanded="true"]),
-.binding[aria-expanded="true"] {
+.binding:has([aria-expanded='true']),
+.binding[aria-expanded='true'] {
   background: var(--tint);
 }
 #objects [data-detail] > svg {
@@ -1327,8 +2166,8 @@ textarea {
   transform: rotate(180deg);
   stroke-width: 2.5;
 }
-#objects [aria-expanded="true"] > svg {
-  color: var(--blue);
+#objects [aria-expanded='true'] > svg {
+  color: var(--link);
   transform: rotate(-90deg);
 }
 .row {
@@ -1348,10 +2187,14 @@ textarea {
   text-overflow: ellipsis;
 }
 .row code,
+.member code,
+.row > .values,
+.member span {
+  font-family: var(--vscode-editor-font-family), monospace;
+  font-size: var(--code-size);
+}
+.row code,
 .member code {
-  font:
-    11.5px var(--vscode-editor-font-family),
-    monospace;
   padding: 0;
   color: inherit;
   background: none;
@@ -1365,8 +2208,8 @@ textarea {
   flex: 1;
   color: var(--fg);
 }
-.row > span:not(:empty)::before {
-  content: "\00b7  ";
+.row > span:not(:empty, .values)::before {
+  content: '\00b7  ';
   color: var(--dim);
 }
 .row small {
@@ -1375,12 +2218,12 @@ textarea {
   font-size: 11px;
 }
 .row svg {
-  color: var(--blue);
+  color: var(--link);
   width: 13px;
   height: 13px;
 }
 button.row:hover code {
-  color: var(--blue);
+  color: var(--link);
 }
 .members {
   padding: 3px 8px 4px 12px;
@@ -1393,7 +2236,7 @@ button.row:hover code {
 .member {
   display: grid;
   align-items: center;
-  grid-template-columns: minmax(0, 28%) minmax(0, 20%) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 28%) minmax(0, 7ch) minmax(0, 1fr);
   gap: 6px;
   min-height: 21px;
 }
@@ -1401,13 +2244,159 @@ button.row:hover code {
   color: var(--fg);
 }
 .member small {
-  color: var(--blue);
+  color: var(--dim);
   font-size: 11px;
 }
+/* One line like str(). The title holds the whole preview. */
 .member span {
   color: var(--fg);
-  white-space: normal;
   user-select: text;
+}
+#debug-frame {
+  min-width: 0;
+  max-width: 68%;
+}
+#frame-status {
+  color: var(--warn);
+}
+#environment {
+  position: relative;
+}
+/* Anchored to its control. One primary action, Cancel beside it. */
+.popover {
+  position: absolute;
+  z-index: 5;
+  top: 30px;
+  right: 8px;
+  width: min(340px, calc(100% - 16px));
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: var(--fg);
+  background: var(--vscode-editorWidget-background, var(--bg));
+  border: 1px solid var(--vscode-editorWidget-border, var(--vscode-widget-border, var(--line)));
+  border-radius: 6px;
+  box-shadow: 0 5px 16px var(--vscode-widget-shadow, #0003);
+}
+.popover p {
+  margin: 0;
+  color: var(--dim);
+  line-height: 1.45;
+}
+.popover label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.popover .actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.popover .actions button {
+  height: 24px;
+  margin: 0;
+  padding: 0 10px;
+}
+.popover .primary svg {
+  width: 14px;
+  height: 14px;
+}
+/* The working directory is a dropdown in the Console bar (design.md). The bar truncates a long
+   path without moving, and the full path is in the title and the menu. */
+#lower {
+  position: relative;
+}
+#wd {
+  min-width: 0;
+  max-width: 40%;
+  flex: 0 1 auto;
+  font: var(--code);
+}
+#wd-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#wd.stale {
+  color: var(--dim);
+  font-style: italic;
+}
+#wd .chevron {
+  width: 12px;
+  height: 12px;
+}
+#lower:has(#console[hidden]) #wd {
+  display: none;
+}
+.popover.menu {
+  top: 34px;
+  width: min(360px, calc(100% - 16px));
+  padding: 6px;
+  gap: 2px;
+}
+/* A long menu scrolls inside a low Source pane. */
+#source > .menu {
+  max-height: calc(100% - 42px);
+  overflow: hidden auto;
+}
+.menu > * {
+  flex-shrink: 0;
+}
+.popover.menu > :is(strong, code, p) {
+  padding: 2px 8px;
+}
+#wd-path {
+  color: var(--dim);
+  font: var(--code);
+  background: none;
+  overflow-wrap: anywhere;
+}
+.popover.menu [role^='menuitem'] {
+  justify-content: flex-start;
+  min-height: 24px;
+  height: auto;
+  padding: 0 8px;
+  color: var(--fg);
+}
+.popover.menu [role^='menuitem']:is(:hover, :focus-visible) {
+  background: var(--vscode-list-hoverBackground);
+}
+.popover.menu p {
+  font-size: 11px;
+}
+/* Each installed R: a check for the running one, its version and Current badge, then its path. */
+#r-list {
+  display: contents;
+}
+#r-list [role='menuitemradio'] {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 4px;
+  padding: 3px 8px;
+  text-align: left;
+}
+#r-list svg {
+  width: 14px;
+  height: 14px;
+  visibility: hidden;
+}
+#r-list [aria-checked='true'] svg {
+  visibility: visible;
+}
+#r-list code {
+  grid-column: 2 / -1;
+  min-width: 0;
+  white-space: normal;
+  color: var(--dim);
+  font: var(--code);
+  font-size: 11px;
+  background: none;
+  overflow-wrap: anywhere;
+}
+#r-status {
+  color: var(--dim);
 }
 #environment .search {
   max-width: 150px;
@@ -1454,13 +2443,42 @@ button.row:hover code {
   min-width: 0;
   height: 20px;
 }
-input {
+input,
+#source .fields textarea {
   font: inherit;
   border-radius: 4px;
   background: var(--vscode-input-background, var(--raised));
-  color: var(--fg);
-  border: 1px solid var(--line);
+  color: var(--vscode-input-foreground, var(--fg));
+  border: 1px solid var(--vscode-input-border, var(--line));
   padding: 2px 6px;
+}
+/* Numbers are typed or chosen from presets, never spun (design.md). */
+input[type='number'] {
+  appearance: textfield;
+}
+input[type='number']::-webkit-inner-spin-button,
+input[type='number']::-webkit-outer-spin-button {
+  appearance: none;
+  margin: 0;
+}
+/* One themed dropdown everywhere; the caret is drawn in the text color. */
+select {
+  appearance: none;
+  height: 22px;
+  padding: 0 20px 0 6px;
+  font: inherit;
+  color: var(--vscode-dropdown-foreground, var(--fg));
+  border: 1px solid var(--vscode-dropdown-border, var(--line));
+  border-radius: 4px;
+  background:
+    linear-gradient(45deg, transparent 50%, currentColor 50%) right 10px center / 4px 4px no-repeat,
+    linear-gradient(135deg, currentColor 50%, transparent 50%) right 6px center / 4px 4px no-repeat,
+    var(--vscode-dropdown-background, var(--bg));
+  cursor: pointer;
+}
+select option {
+  color: var(--vscode-dropdown-foreground, var(--fg));
+  background: var(--vscode-dropdown-listBackground, var(--vscode-dropdown-background, var(--bg)));
 }
 #plots {
   container-type: inline-size;
@@ -1478,15 +2496,31 @@ input {
 #plots #page {
   margin: 0 5px;
 }
+#plots .divider {
+  flex: none;
+  height: 14px;
+  margin: 0 4px;
+  border-left: 1px solid var(--line);
+}
 #sharing {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 11px;
   padding: 0 4px;
 }
 #sharing.shared {
-  color: var(--mint);
+  color: var(--accent);
+}
+@container (max-width: 400px) {
+  #plots :is(#prev, #next) span {
+    display: none;
+  }
+}
+/* A save or export result outranks the Prev/Next labels where the toolbar runs out of room. */
+@container (max-width: 520px) {
+  #plots .toolbar:has(#plot-status:not(:empty)) :is(#prev span, #next span, .divider) {
+    display: none;
+  }
 }
 @container (max-width: 390px) {
   #plots #clear-plot span {
@@ -1513,8 +2547,7 @@ input {
   grid-template-rows: minmax(0, 1fr);
   grid-template-columns: minmax(0, 1fr);
 }
-#image,
-#plot-preview {
+#image {
   width: 100%;
   height: 100%;
   object-fit: contain;
@@ -1531,37 +2564,225 @@ input {
   text-overflow: ellipsis;
   min-width: 0;
 }
-#plot-export {
+/* Save Plot as Image. The one dialog in the workbench (design.md). */
+#export-dialog {
+  width: min(960px, calc(100vw - 48px));
+  height: min(640px, calc(100vh - 48px));
+  padding: 0;
+  color: var(--fg);
+  background: var(--vscode-editorWidget-background, var(--bg));
+  border: 1px solid var(--vscode-editorWidget-border, var(--vscode-widget-border, var(--line)));
+  border-radius: 8px;
+  box-shadow: 0 8px 28px var(--vscode-widget-shadow, #0005);
+}
+#export-dialog[open] {
   display: flex;
   flex-direction: column;
-  flex: 1;
-  min-height: 0;
 }
-#plot-export .fields {
+#export-dialog::backdrop {
+  background: color-mix(in srgb, var(--vscode-editor-background, #000) 40%, #0008);
+}
+#export-dialog header,
+#export-dialog footer {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 6px 12px;
-  padding: 6px 8px;
+  gap: 10px;
+  padding: 10px 14px;
+}
+#export-dialog header {
   border-bottom: 1px solid var(--line);
 }
-#plot-export label {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
+#export-dialog header strong {
+  font-size: 13px;
+}
+#export-dialog footer {
+  border-top: 1px solid var(--line);
+}
+#export-dialog footer button {
+  height: 26px;
+  margin: 0;
+  padding: 0 12px;
+}
+#export-dialog footer #export-copy {
+  color: var(--fg);
+}
+#export-status {
+  color: var(--dim);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.export-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(260px, 340px);
+}
+/* A faint checkerboard shows where the image ends. */
+#export-stage {
+  position: relative;
+  overflow: auto;
+  display: grid;
+  place-items: safe center;
+  padding: 56px 24px 32px;
+  background: repeating-conic-gradient(var(--raised) 0 25%, var(--bg) 0 50%) 0 0 / 16px 16px;
+  border-right: 1px solid var(--line);
+}
+.zoom-switch {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  display: flex;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+}
+.zoom-switch button[aria-pressed='true'] {
+  color: var(--fg);
+  background: var(--vscode-toolbar-activeBackground, var(--raised));
+}
+#export-frame {
+  position: relative;
+  outline: 1px solid var(--line);
+}
+#export-size {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  right: 0;
+  text-align: center;
+  color: var(--dim);
   font-size: 12px;
+  white-space: nowrap;
 }
-#plot-export input[type="number"] {
-  width: 72px;
-  flex: none;
+#export-frame #plot-preview {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  background: #fff;
 }
-#plot-export .primary {
-  margin-top: 0;
+#export-handle {
+  position: absolute;
+  right: -5px;
+  bottom: -5px;
+  width: 10px;
+  height: 10px;
+  background: var(--accent);
+  cursor: nwse-resize;
+  touch-action: none;
 }
-#plot-export .canvas {
-  padding: 8px;
+/* A narrow editor stacks the preview over the settings and scrolls them together. */
+@media (max-width: 720px) {
+  .export-body {
+    overflow: auto;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(260px, 1fr) auto;
+  }
+  #export-stage {
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
 }
-body[data-view="zoom"] {
+.export-settings {
+  overflow: auto;
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: center;
+  align-content: start;
+  gap: 12px 14px;
+  padding: 18px 16px;
+}
+.export-settings input:not([type]) {
+  height: 24px;
+  min-width: 0;
+}
+.export-settings .row-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.export-settings .row-controls input {
+  flex: 1;
+  min-width: 0;
+}
+.export-settings .row-controls :is(#export-width, #export-height, #export-dpi) {
+  flex: 0 1 72px;
+}
+.export-settings select {
+  height: 24px;
+}
+.export-settings .check {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.segmented {
+  display: flex;
+  width: max-content;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.segmented label {
+  display: flex;
+}
+.segmented input {
+  position: absolute;
+  opacity: 0;
+}
+.segmented span {
+  padding: 3px 9px;
+  color: var(--dim);
+  cursor: pointer;
+}
+.segmented label + label span {
+  border-left: 1px solid var(--line);
+}
+.segmented input:checked + span {
+  color: var(--vscode-button-foreground);
+  background: var(--vscode-button-background);
+  /* High Contrast themes draw the button on the background colour. */
+  outline: 1px solid var(--vscode-contrastActiveBorder, transparent);
+  outline-offset: -1px;
+}
+.segmented input:focus-visible + span {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.chips button {
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+}
+.chips button[aria-pressed='true'],
+#export-lock[aria-pressed='true'] {
+  color: var(--fg);
+  border-color: var(--accent);
+  background: var(--tint);
+}
+#export-lock {
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--line);
+}
+#export-lock svg {
+  width: 14px;
+  height: 14px;
+}
+[aria-invalid='true'] {
+  border-color: var(--vscode-inputValidation-errorBorder, var(--vscode-errorForeground));
+}
+body[data-view='zoom'],
+body[data-view='output'] {
   margin: 0;
   height: 100vh;
   display: flex;
@@ -1606,7 +2827,7 @@ main.literate {
   --width: 48%;
 }
 @media (min-width: 561px) {
-  .literate:has(#viewer:not([hidden])) {
+  .literate.viewing {
     & #inspect,
     & #split-z {
       display: none;
@@ -1622,26 +2843,139 @@ main.literate {
   overflow-x: auto;
   scrollbar-width: thin;
 }
+#report-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+#section-previous svg {
+  transform: rotate(180deg);
+}
+#source-forward svg {
+  transform: scaleX(-1);
+}
+#source {
+  position: relative;
+}
+#source-header {
+  container: source-header / inline-size;
+  gap: 6px;
+  padding: 0 6px;
+}
+/* One small accent in each icon that adds or shows something. */
+.tint {
+  stroke: var(--tint, currentColor);
+}
+#source-header button:enabled {
+  --tint: var(--vscode-textLink-foreground);
+}
+:is(.vscode-high-contrast, .vscode-high-contrast-light) #source-header button:enabled {
+  --tint: currentColor;
+}
+#source-save:enabled svg,
+#preview-refresh:enabled svg {
+  color: var(--tint);
+}
+#source-header button {
+  height: 24px;
+  min-width: 24px;
+  gap: 5px;
+}
+#source-header svg {
+  width: 16px;
+  height: 16px;
+}
+#source-header [aria-haspopup] svg {
+  width: 12px;
+  height: 12px;
+}
+#report-controls::before,
+.literate #outline-toggle::before {
+  content: '';
+  align-self: center;
+  height: 16px;
+  border-left: 1px solid var(--line);
+}
+.literate #outline-toggle::before {
+  margin-right: 4px;
+}
+/* A button and the menu with its other choices. */
+.pair {
+  display: flex;
+  border-radius: 4px;
+}
+.pair > button:first-child {
+  border-start-end-radius: 0;
+  border-end-end-radius: 0;
+}
+.pair > button[aria-haspopup] {
+  min-width: 18px;
+  padding: 0 3px;
+}
+.pair > button:last-child {
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+}
+/* The parts show as one control under the pointer. */
+.pair:hover {
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+#source > .popover.menu {
+  right: auto;
+  width: max-content;
+  min-width: 140px;
+  max-width: min(320px, calc(100% - 16px));
+}
+.popover.menu hr {
+  width: 100%;
+  margin: 4px 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+#render-menu [role^='menuitem'] {
+  gap: 8px;
+}
+#render-menu svg {
+  width: 14px;
+  height: 14px;
+}
+#render-menu [aria-checked='false'] svg {
+  visibility: hidden;
+}
+@container source-header (max-width: 530px) {
+  #auto-label {
+    display: none;
+  }
+}
+@container source-header (max-width: 610px) {
+  #insert-chunk span,
+  #outline-toggle span {
+    display: none;
+  }
+}
+#outline-toggle[aria-pressed='true'] {
+  background: var(--vscode-toolbar-activeBackground, var(--raised));
+}
 #report-controls,
 #report-controls label {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 6px;
 }
 #report-controls label {
-  gap: 6px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 4px;
   cursor: pointer;
+  color: var(--dim);
+}
+#report-controls label:hover,
+#report-controls label:has(:checked) {
   color: var(--fg);
 }
 #preview-refresh {
-  background: var(--vscode-button-background);
-  color: var(--vscode-button-foreground);
-  padding: 0 9px;
-  gap: 5px;
-  font-weight: 600;
-}
-#preview-refresh:hover {
-  background: var(--vscode-button-hoverBackground);
+  padding: 0 6px;
+  color: var(--fg);
 }
 #preview-auto {
   appearance: none;
@@ -1656,20 +2990,24 @@ main.literate {
   cursor: pointer;
 }
 #preview-auto::before {
-  content: "";
+  content: '';
   display: block;
   width: 8px;
   height: 8px;
   background: currentColor;
   border-radius: 50%;
 }
+@media (prefers-reduced-motion: no-preference) {
+  body:not(.vscode-reduce-motion) #preview-auto::before {
+    transition: margin 120ms ease-out;
+  }
+}
 #preview-auto:checked {
-  color: var(--bg);
-  background: var(--mint);
-  border-color: var(--mint);
+  color: var(--vscode-textLink-foreground);
+  background: color-mix(in srgb, currentColor 18%, transparent);
 }
 #preview-auto:checked::before {
-  margin-left: auto;
+  margin-left: 10px;
 }
 #preview-auto:focus-visible {
   outline: 1px solid var(--vscode-focusBorder);
@@ -1681,17 +3019,6 @@ main.literate {
   flex: 1;
   min-height: 0;
 }
-#preview-data {
-  color: var(--mint);
-}
-#preview-mode {
-  background: var(--raised);
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  padding: 2px 6px;
-  color: var(--fg);
-  font: inherit;
-}
 #preview-less,
 #preview-more {
   font-size: 15px;
@@ -1700,16 +3027,17 @@ main.literate {
 }
 #preview-cancel,
 #preview-state.stale {
-  color: var(--gold);
+  color: var(--warn);
 }
 #preview-size {
   min-width: 42px;
 }
 #preview-state {
-  color: var(--mint);
-  padding: 5px 10px;
-  border-bottom: 1px solid var(--line);
-  background: var(--bar);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--dim);
 }
 #preview-error {
   white-space: pre-wrap;
@@ -1717,8 +3045,11 @@ main.literate {
   max-height: 30%;
   overflow: auto;
   padding: 8px 12px;
-  color: var(--vscode-errorForeground);
+  color: var(--error);
   font: var(--code);
+}
+#page-zoom:not([hidden]) {
+  display: contents;
 }
 #paper-scroll {
   overflow: auto;
@@ -1737,7 +3068,7 @@ main.literate {
   padding: 8% 9% 12%;
   font:
     15px / 1.6 Georgia,
-    "Times New Roman",
+    'Times New Roman',
     serif;
   box-shadow: 0 2px 10px #0002;
   overflow-wrap: anywhere;
@@ -1800,15 +3131,23 @@ main.literate {
   font-family: var(--vscode-editor-font-family), monospace;
   font-size: 0.86em;
   color: #115554;
+  /* The page is always light. VS Code's own style for code and quotes follows the theme. */
+  background: #f3f6f7;
+}
+#paper pre code {
+  background: none;
 }
 #paper pre {
+  scrollbar-color: #8fa3aa #f3f6f7;
+  font-feature-settings: normal;
+  letter-spacing: normal;
   background: #f3f6f7;
   border-left: 2px solid #91b9b5;
   padding: 0.6em 1em;
   line-height: 1.4;
   overflow: auto;
 }
-#paper math[display="block"] {
+#paper math[display='block'] {
   display: block math;
   margin: 1.4em auto;
 }
@@ -1825,7 +3164,11 @@ main.literate {
 #paper th {
   border-top: 1px solid #607c84;
 }
+#paper a {
+  color: #1f5fa8;
+}
 #paper blockquote {
+  background: none;
   margin: 1em 0;
   border-left: 2px solid #91b9b5;
   padding-left: 1em;
@@ -1843,7 +3186,7 @@ main.literate {
     gap: 1px;
     background: var(--line);
   }
-  main:has(#data:not([hidden])) {
+  main.grid {
     grid-template-rows: 60fr 18fr 22fr;
   }
   #source {
@@ -1858,7 +3201,7 @@ main.literate {
   #output {
     grid-area: 3 / 2 / 4 / 3;
   }
-  .literate:has(#viewer:not([hidden])) {
+  .literate.viewing {
     grid-template-rows: 40fr 15fr 45fr;
     & #inspect {
       display: none;

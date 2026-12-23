@@ -1,120 +1,632 @@
-<svg width="0" height="0" aria-hidden="true" class="icons"><defs>
-  <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4 20 12 7 20Z" fill="currentColor"/></symbol>
-  <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 6 6 6-6 6m9 0h7"/></symbol>
-  <symbol id="i-box" viewBox="0 0 24 24"><path d="m3 7 9-5 9 5v10l-9 5-9-5zm0 0 9 5 9-5m-9 5v10M8 5l9 5"/></symbol>
-  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
-  <symbol id="i-filter" viewBox="0 0 24 24"><path d="M3 5h18l-7 8v5l-4 2v-7z"/></symbol>
-  <symbol id="i-chart" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l4-5 4 3 6-8"/></symbol>
-  <symbol id="i-clear" viewBox="0 0 24 24"><path d="m3 14 11-11 7 7-11 11H8zm5-5 7 7m-6 5h12"/></symbol>
-  <symbol id="i-expand" viewBox="0 0 24 24"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></symbol>
-  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="m14 5-7 7 7 7"/></symbol>
-  <symbol id="i-table" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M10 10v10"/></symbol>
-  <symbol id="i-sort" viewBox="0 0 24 24"><path d="m7 9 5-5 5 5m-10 6 5 5 5-5"/></symbol>
-  <symbol id="i-cards" viewBox="0 0 24 24"><rect x="3" y="4" width="7" height="16" rx="1"/><rect x="14" y="4" width="7" height="16" rx="1"/></symbol>
-  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></symbol>
-  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
-  <symbol id="i-jobs" viewBox="0 0 24 24"><path d="M12 3v4m0 10v4M3 12h4m10 0h4M5.6 5.6l2.9 2.9m7 7 2.9 2.9m0-12.8-2.9 2.9m-7 7-2.9 2.9"/></symbol>
-  <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"/></symbol>
-  <symbol id="i-build" viewBox="0 0 24 24"><path d="m4 20 9-9m-2-6 8 8 2-2-8-8z"/></symbol>
-  <symbol id="i-package" viewBox="0 0 24 24"><path d="M4 8h16v12H4zm0 0 2-4h12l2 4M10 12h4"/></symbol>
-  <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5c0-3.5 5-3.3 5 0 0 2-2.5 2-2.5 4m0 3v.1"/></symbol>
-  <symbol id="i-viewer" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M6 6.5h.1m2.9 0h.1"/></symbol>
-  <symbol id="i-export" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
-  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M15 5H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h2v4l5-4h7a2 2 0 0 0 2-2v-5M19 2v6m-3-3h6"/></symbol>
-</defs></svg>
+<svg width="0" height="0" aria-hidden="true" class="icons">
+  <defs>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4 20 12 7 20Z" fill="currentColor" /></symbol>
+    <symbol id="i-above" viewBox="0 0 24 24">
+      <path d="M5 4h14l-7 9z" fill="currentColor" opacity="0.55" />
+      <path d="M5 16h14v4H5z" fill="currentColor" />
+    </symbol>
+    <symbol id="i-outline" viewBox="0 0 24 24">
+      <path d="M9 6h11M12 12h8M12 18h8" />
+      <path class="tint" d="M4 6h1M7 12h1M7 18h1" />
+    </symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 6 6 6-6 6m9 0h7" /></symbol>
+    <symbol id="i-box" viewBox="0 0 24 24"><path d="m3 7 9-5 9 5v10l-9 5-9-5zm0 0 9 5 9-5m-9 5v10M8 5l9 5" /></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24">
+      <circle cx="10" cy="10" r="7" />
+      <path d="m15 15 6 6" />
+    </symbol>
+    <symbol id="i-filter" viewBox="0 0 24 24"><path d="M3 5h18l-7 8v5l-4 2v-7z" /></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path d="M3 3v18h18M7 15l4-5 4 3 6-8" /></symbol>
+    <symbol id="i-clear" viewBox="0 0 24 24"><path d="m3 14 11-11 7 7-11 11H8zm5-5 7 7m-6 5h12" /></symbol>
+    <symbol id="i-expand" viewBox="0 0 24 24"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6" /></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="m14 5-7 7 7 7" /></symbol>
+    <symbol id="i-table" viewBox="0 0 24 24">
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M3 10h18M3 15h18M10 10v10" />
+    </symbol>
+    <symbol id="i-sort" viewBox="0 0 24 24"><path d="m7 9 5-5 5 5m-10 6 5 5 5-5" /></symbol>
+    <symbol id="i-cards" viewBox="0 0 24 24">
+      <rect x="3" y="4" width="7" height="16" rx="1" />
+      <rect x="14" y="4" width="7" height="16" rx="1" />
+    </symbol>
+    <symbol id="i-lines" viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h16" /></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7" /></symbol>
+    <symbol id="i-replace" viewBox="0 0 16 16">
+      <path d="M5.500 2.500h-2a1 1 0 0 0-1 1v4M.8 6l1.700 1.700L4.200 6M6.500 8.500h7v6h-7z" />
+      <g fill="currentColor" stroke="none" font-size="7.500" font-weight="600">
+        <text x="7.500" y="6.500">b</text>
+        <text x="8" y="13.500">c</text>
+      </g>
+    </symbol>
+    <symbol id="i-replace-all" viewBox="0 0 18 16">
+      <path d="M5 2.500H3.500a1 1 0 0 0-1 1v4M.8 6l1.700 1.700L4.200 6M5.500 8.500h11v6h-11z" />
+      <g fill="currentColor" stroke="none" font-size="7.500" font-weight="600">
+        <text x="7" y="6.500">ab</text>
+        <text x="7" y="13.500">ac</text>
+      </g>
+    </symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6" /></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24">
+      <rect x="8" y="8" width="12" height="12" rx="2" />
+      <path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3" />
+    </symbol>
+    <symbol id="i-link" viewBox="0 0 24 24">
+      <path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1" />
+    </symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3" /></symbol>
+    <symbol id="i-jobs" viewBox="0 0 24 24">
+      <path d="M12 3v4m0 10v4M3 12h4m10 0h4M5.6 5.6l2.9 2.9m7 7 2.9 2.9m0-12.8-2.9 2.9m-7 7-2.9 2.9" />
+    </symbol>
+    <symbol id="i-database" viewBox="0 0 24 24">
+      <ellipse cx="12" cy="5" rx="8" ry="3" />
+      <path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0" />
+    </symbol>
+    <symbol id="i-build" viewBox="0 0 24 24"><path d="m4 20 9-9m-2-6 8 8 2-2-8-8z" /></symbol>
+    <symbol id="i-viewer" viewBox="0 0 24 24">
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M3 9h18M6 6.5h.1m2.9 0h.1" />
+    </symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M20 12H5m6-6-6 6 6 6" /></symbol>
+    <symbol id="i-save" viewBox="0 0 24 24">
+      <path d="M5 4h11l4 4v11a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM8 4v5h7V4M7 20v-7h10v7" />
+    </symbol>
+    <symbol id="i-knit" viewBox="0 0 24 24">
+      <path
+        d="M19 13a8 8 0 1 1-16 0 8 8 0 0 1 16 0zM4 9.5c5-.5 10 3 11.500 9.500M7.500 6.200c5 .5 9 4.300 10.800 9.500M3.500 15.500c3 .2 5 2 6 5M16 7l5-5"
+      />
+    </symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24">
+      <path d="M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0zM3 12h18M12 3c5 5 5 13 0 18-5-5-5-13 0-18" />
+    </symbol>
+    <symbol id="i-pdf" viewBox="0 0 24 24">
+      <path d="M19 21H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h8l5 5zM14 3v5h5M9 17v-5h2a1.5 1.5 0 0 1 0 3H9" />
+    </symbol>
+    <symbol id="i-word" viewBox="0 0 24 24">
+      <path d="M19 21H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h8l5 5zM14 3v5h5M8.5 12l1.7 5 1.8-4 1.8 4 1.7-5" />
+    </symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24">
+      <path
+        d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0zM10.500 3h3l.5 2.600 1.900 1.100 2.500-.9 1.500 2.600-2 1.700v2.200l2 1.700-1.500 2.600-2.500-.9-1.900 1.100-.5 2.600h-3l-.5-2.600-1.900-1.100-2.500.9-1.500-2.600 2-1.700v-2.200l-2-1.700 1.500-2.600 2.500.9L10 5.600z"
+      />
+    </symbol>
+    <symbol id="i-chunk" viewBox="0 0 24 24">
+      <path d="M20 11V6a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h8M7 9l3 2.5L7 14" />
+      <path class="tint" d="M18 14v7m-3.5-3.5h7" />
+    </symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24">
+      <path d="M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z" />
+    </symbol>
+    <symbol id="i-window" viewBox="0 0 24 24">
+      <path d="M10 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-5M14 4h6v6m0-6-9 9" />
+    </symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 7v5l3.5 2" />
+    </symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+    <symbol id="i-restart" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5" /></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 5 5 9-10" /></symbol>
+    <symbol id="i-export" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5" /></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24">
+      <path d="M15 5H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h2v4l5-4h7a2 2 0 0 0 2-2v-5M19 2v6m-3-3h6" />
+    </symbol>
+  </defs>
+</svg>
 <main id="desk" data-phase="starting">
   <section id="source" aria-label="Source">
     <header id="source-header" role="toolbar" aria-label="Source toolbar">
-      <div id="report-controls" hidden>
-        <button id="preview-refresh" title="Save and update Viewer without executing code"><svg><use href="#i-viewer"/></svg><span id="render-label">Render</span></button>
-        <label title="Automatically update Viewer when this document is saved. Never runs code."><input type="checkbox" role="switch" id="preview-auto" checked>Render on save</label>
+      <div class="pair">
+        <button id="source-back" title="Go back to the previous source location (Ctrl+F9)" aria-label="Go back" disabled
+          ><svg><use href="#i-back" /></svg
+        ></button>
+        <button
+          id="source-forward"
+          title="Go forward to the next source location (Ctrl+F10)"
+          aria-label="Go forward"
+          disabled
+          ><svg><use href="#i-back" /></svg
+        ></button>
       </div>
+      <div id="report-controls" hidden>
+        <button id="source-save" title="Save (Ctrl+S)" aria-label="Save" disabled
+          ><svg><use href="#i-save" /></svg
+        ></button>
+        <div class="pair">
+          <button id="preview-refresh" title="Save and update Viewer without running code (Ctrl+Shift+K)"
+            ><svg><use id="render-icon" href="#i-knit" /></svg><span id="render-label">Render</span></button
+          ><button
+            id="render-more"
+            title="Render options"
+            aria-label="Render options"
+            aria-haspopup="menu"
+            aria-expanded="false"
+            aria-controls="render-menu"
+            ><svg><use href="#i-chevron" /></svg
+          ></button>
+        </div>
+        <label id="auto-choice" title="Automatically update Viewer when this document is saved. Never runs code."
+          ><input type="checkbox" role="switch" id="preview-auto" aria-labelledby="auto-label" checked /><span
+            id="auto-label"
+            >Render on save</span
+          ></label
+        >
+      </div>
+      <button
+        id="find-toggle"
+        title="Find and Replace (Ctrl+F)"
+        aria-label="Find and Replace"
+        aria-pressed="false"
+        aria-controls="find-bar"
+        ><svg><use href="#i-search" /></svg
+      ></button>
       <span class="space"></span>
-      <button id="execute" title="Execute line or selection" aria-label="Execute line or selection" disabled><svg><use href="#i-play"/></svg>Run</button>
+      <div id="report-tools">
+        <div id="chunk-tools" class="pair" hidden>
+          <button id="insert-chunk" title="Insert Chunk (Ctrl+Alt+I)" aria-label="Insert Chunk"
+            ><svg><use href="#i-chunk" /></svg><span>Chunk</span></button
+          ><button
+            id="chunk-more"
+            title="Insert another language or run several chunks"
+            aria-label="Chunk menu"
+            aria-haspopup="menu"
+            aria-expanded="false"
+            aria-controls="chunk-menu"
+            ><svg><use href="#i-chevron" /></svg
+          ></button>
+        </div>
+        <div id="section-tools" class="pair" hidden>
+          <button
+            id="section-previous"
+            title="Go to Previous Section or Chunk (Ctrl+PageUp)"
+            aria-label="Go to previous section or chunk"
+            ><svg><use href="#i-chevron" /></svg
+          ></button>
+          <button
+            id="section-next"
+            title="Go to Next Section or Chunk (Ctrl+PageDown)"
+            aria-label="Go to next section or chunk"
+            ><svg><use href="#i-chevron" /></svg
+          ></button>
+        </div>
+        <button
+          id="outline-toggle"
+          title="Show document outline (Ctrl+Shift+O)"
+          aria-label="Outline"
+          aria-pressed="false"
+          ><svg><use href="#i-outline" /></svg><span>Outline</span></button
+        >
+      </div>
+      <button id="execute" title="Execute line or selection" aria-label="Execute line or selection" disabled
+        ><svg><use href="#i-play" /></svg>Run</button
+      >
     </header>
+    <div id="render-menu" class="popover menu" role="menu" aria-label="Render options" hidden>
+      <strong role="presentation">Preview shows</strong>
+      <button id="preview-draft" role="menuitemradio" aria-checked="true"
+        ><svg><use href="#i-check" /></svg>Text and code, nothing run</button
+      >
+      <button id="preview-reuse" role="menuitemradio" aria-checked="false"
+        ><svg><use href="#i-check" /></svg>Results from the last run</button
+      >
+      <hr role="presentation" />
+      <button id="preview-data" role="menuitem"
+        ><svg><use href="#i-play" /></svg>Run all code in clean R…</button
+      >
+      <hr role="presentation" />
+      <strong id="format-title" role="presentation">Render to a file</strong>
+      <button id="preview-html" role="menuitem" aria-describedby="format-note"
+        ><svg><use href="#i-globe" /></svg>HTML</button
+      >
+      <button id="preview-pdf" role="menuitem" aria-describedby="format-note"
+        ><svg><use href="#i-pdf" /></svg>PDF</button
+      >
+      <button id="preview-word" role="menuitem" aria-describedby="format-note"
+        ><svg><use href="#i-word" /></svg>Word</button
+      >
+      <button id="preview-parameters" role="menuitem" aria-describedby="format-note"
+        ><svg><use href="#i-gear" /></svg><span id="parameters-label">Knit with Parameters…</span></button
+      >
+      <p id="format-note" role="presentation"
+        >A file runs all code in a clean process, replaces an earlier file and opens when it is done. Saving updates the
+        preview and never runs code.</p
+      >
+    </div>
+    <div id="chunk-menu" class="popover menu" role="menu" aria-label="Chunk menu" hidden>
+      <strong role="presentation">Insert</strong>
+      <button role="menuitem" data-language="r">R</button>
+      <button role="menuitem" data-language="python">Python</button>
+      <button role="menuitem" data-language="bash">Bash</button>
+      <button role="menuitem" data-language="sql">SQL</button>
+      <button role="menuitem" data-language="julia">Julia</button>
+      <button role="menuitem" data-language="stan">Stan</button>
+      <button role="menuitem" data-language="Rcpp">Rcpp</button>
+      <hr role="presentation" />
+      <strong role="presentation">Run</strong>
+      <button id="chunks-above" role="menuitem">All Chunks Above</button>
+      <button id="chunks-below" role="menuitem">All Chunks Below</button>
+      <button id="chunks-all" role="menuitem">All Chunks</button>
+      <hr role="presentation" />
+      <strong role="presentation">Output</strong>
+      <button role="menuitem" data-outputs="expand">Expand All Output</button>
+      <button role="menuitem" data-outputs="collapse">Collapse All Output</button>
+      <button role="menuitem" data-outputs="clear">Clear Output</button>
+      <button role="menuitem" data-outputs="clear-all">Clear All Output</button>
+    </div>
+    <div id="parameters" class="popover" role="dialog" aria-labelledby="parameters-title" hidden>
+      <strong id="parameters-title">Knit with Parameters</strong>
+      <p id="parameters-none"
+        >This report declares no parameters. Add them under <code>params:</code> at the top of the document.</p
+      >
+      <div id="parameters-form" class="fields">
+        <div id="parameter-fields"></div>
+        <label for="parameters-format">Output</label>
+        <select id="parameters-format"
+          ><option value="html">HTML</option
+          ><option value="pdf">PDF</option
+          ><option value="word">Word</option></select
+        >
+      </div>
+      <p id="parameters-note"
+        >Runs all code in a clean process with these values, replaces an earlier file and opens it. The report itself
+        stays unchanged.</p
+      >
+      <p id="parameters-error" role="alert" hidden></p>
+      <div class="actions">
+        <button id="parameters-cancel">Cancel</button>
+        <button id="parameters-knit" class="primary">Knit</button>
+      </div>
+    </div>
+    <div id="chunk-options" class="popover" role="dialog" aria-labelledby="chunk-options-title" hidden>
+      <strong id="chunk-options-title">Chunk Options</strong>
+      <div class="fields">
+        <label for="chunk-name">Name</label>
+        <input
+          id="chunk-name"
+          aria-describedby="chunk-options-error"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="No name"
+        />
+        <label for="chunk-output">Output</label>
+        <select id="chunk-output"
+          ><option value="default">Document default</option
+          ><option value="only">Show output only</option
+          ><option value="both">Show code and output</option
+          ><option value="hidden">Show nothing (run code)</option
+          ><option value="skipped">Show nothing (don't run code)</option></select
+        >
+        <label for="chunk-warning">Warnings</label>
+        <select id="chunk-warning"
+          ><option value="">Document default</option
+          ><option value="TRUE">Show</option
+          ><option value="FALSE">Hide</option></select
+        >
+        <label for="chunk-message">Messages</label>
+        <select id="chunk-message"
+          ><option value="">Document default</option
+          ><option value="TRUE">Show</option
+          ><option value="FALSE">Hide</option></select
+        >
+        <label for="chunk-paged">Data frames</label>
+        <select id="chunk-paged"
+          ><option value="">Document default</option
+          ><option value="TRUE">Paged table</option
+          ><option value="FALSE">Plain table</option></select
+        >
+        <label for="chunk-width">Figure size</label>
+        <div class="size"
+          ><input
+            id="chunk-width"
+            aria-describedby="chunk-options-error"
+            inputmode="decimal"
+            placeholder="Width"
+            aria-label="Figure width in inches"
+          /><span>×</span
+          ><input
+            id="chunk-height"
+            aria-describedby="chunk-options-error"
+            inputmode="decimal"
+            placeholder="Height"
+            aria-label="Figure height in inches"
+          /><span>in</span></div
+        >
+      </div>
+      <pre id="chunk-head" aria-label="Resulting chunk header"></pre>
+      <p id="chunk-options-error" role="alert" hidden></p>
+      <div class="actions">
+        <button id="chunk-options-cancel">Cancel</button>
+        <button id="chunk-options-apply" class="primary">Apply</button>
+      </div>
+    </div>
+    <div id="find-bar" role="search" aria-label="Find and replace in Source" hidden>
+      <button
+        id="replace-toggle"
+        title="Toggle Replace"
+        aria-label="Toggle Replace"
+        aria-expanded="false"
+        aria-controls="replace-row"
+        ><svg><use href="#i-chevron" /></svg
+      ></button>
+      <div class="line">
+        <div class="entry"
+          ><input
+            id="find-text"
+            type="text"
+            aria-label="Find"
+            placeholder="Find"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button id="find-case" title="Match Case" aria-label="Match Case" aria-pressed="false">Aa</button
+          ><button id="find-word" title="Match Whole Word" aria-label="Match Whole Word" aria-pressed="false"
+            ><u>ab</u></button
+          ><button
+            id="find-regex"
+            title="Use Regular Expression"
+            aria-label="Use Regular Expression"
+            aria-pressed="false"
+            >.*</button
+          ></div
+        >
+        <span id="find-count" role="status"></span>
+        <button id="find-previous" title="Previous Match (Shift+F3)" aria-label="Previous Match" disabled
+          ><svg><use href="#i-up" /></svg></button
+        ><button id="find-next" title="Next Match (F3)" aria-label="Next Match" disabled
+          ><svg><use href="#i-up" /></svg
+        ></button>
+        <button id="find-selection" title="Find in Selection" aria-label="Find in Selection" aria-pressed="false"
+          ><svg><use href="#i-lines" /></svg
+        ></button>
+        <button id="find-close" title="Close (Escape)" aria-label="Close"
+          ><svg><use href="#i-close" /></svg
+        ></button>
+      </div>
+      <div id="replace-row" class="line" hidden>
+        <div class="entry"
+          ><input
+            id="replace-text"
+            type="text"
+            aria-label="Replace"
+            placeholder="Replace"
+            autocomplete="off"
+            spellcheck="false"
+        /></div>
+        <button id="replace" title="Replace and Find (Ctrl+Shift+J)" aria-label="Replace" disabled
+          ><svg><use href="#i-replace" /></svg></button
+        ><button id="replace-all" title="Replace All" aria-label="Replace All" disabled
+          ><svg><use href="#i-replace-all" /></svg
+        ></button>
+      </div>
+    </div>
     <div id="editor">
+      <div id="chunk-bands" aria-hidden="true"></div>
       <pre id="gutter" aria-hidden="true"></pre><pre id="paint" aria-hidden="true"></pre>
-      <textarea id="script" aria-label="R source" aria-controls="hints" aria-describedby="hint-description" spellcheck="false" wrap="off" autocomplete="off" autocapitalize="off"></textarea>
+      <div id="source-sheet"
+        ><div id="source-page">
+          <textarea
+            id="script"
+            aria-label="R source"
+            aria-controls="hints"
+            aria-describedby="hint-description"
+            spellcheck="false"
+            wrap="off"
+            autocomplete="off"
+            autocapitalize="off"
+          ></textarea
+          ><div id="field-width"></div></div
+      ></div>
+      <pre id="find-scope" aria-hidden="true"></pre>
+      <pre id="matches" aria-hidden="true"></pre>
+      <pre id="selection" aria-hidden="true"></pre>
+      <div id="chunk-gears" role="group" aria-label="Chunk options"></div>
+      <fieldset id="chunk-actions" aria-label="R chunks" disabled></fieldset>
+      <div id="folds" role="group" aria-label="Sections and chunks"></div>
+      <div id="chunk-outputs" role="group" aria-label="Chunk output"></div>
+      <nav id="outline" aria-label="Document outline" hidden></nav>
       <pre id="measure" aria-hidden="true"></pre>
+      <pre id="ruler" aria-hidden="true"></pre>
       <aside id="hints" aria-label="R code assistance" hidden></aside>
+    </div>
+    <footer id="source-foot"
+      ><span id="caret-place" title="Line and column"></span
+      ><button
+        id="caret-section"
+        title="Go to a section, chunk or function"
+        aria-haspopup="menu"
+        aria-expanded="false"
+        aria-controls="section-menu"
+        hidden
+        ><span id="caret-title"></span><svg><use href="#i-chevron" /></svg></button
+    ></footer>
+    <div id="section-menu" class="popover menu" role="menu" aria-label="Sections, chunks and functions" hidden></div>
+    <div id="file" class="panel" aria-labelledby="file-title" hidden>
+      <div class="toolbar dataset">
+        <svg><use href="#i-chart" /></svg>
+        <div class="dataset-title"><strong id="file-title"></strong> <span id="file-detail" class="subtle"></span></div>
+      </div>
+      <div id="file-stage" tabindex="0" aria-labelledby="file-title" aria-describedby="file-state">
+        <img id="file-image" alt="" hidden />
+        <p id="file-state" role="status"></p>
+      </div>
     </div>
     <div id="data" class="panel" aria-labelledby="data-title" hidden>
       <div class="toolbar dataset">
-        <svg><use href="#i-table"/></svg>
-        <div class="dataset-title"><strong id="data-title"></strong>
-          <span id="data-size" class="subtle" role="status"></span></div>
-        <button id="export-data" aria-label="Export window" title="Export the loaded window as CSV (displayed values, up to 100 rows × 30 columns)"><svg><use href="#i-export"/></svg><span>Export</span></button>
-        <button id="columns" aria-label="Columns" title="Select a loaded column" aria-expanded="false" aria-controls="column-tools"><svg><use href="#i-cards"/></svg><span>Columns</span><svg class="down"><use href="#i-arrow"/></svg></button>
-        <button id="expand-data" aria-pressed="false" aria-label="Maximize table" title="Maximize table · Escape to restore"><svg><use href="#i-expand"/></svg></button>
+        <svg><use href="#i-table" /></svg>
+        <div class="dataset-title"
+          ><strong id="data-title"></strong> <span id="data-size" class="subtle" role="status"></span
+        ></div>
+        <button
+          id="export-data"
+          aria-label="Export window"
+          title="Export the loaded window as CSV (displayed values, up to 100 rows × 30 columns)"
+          ><svg><use href="#i-export" /></svg><span>Export</span></button
+        >
+        <button
+          id="columns"
+          aria-label="Columns"
+          title="Select a loaded column"
+          aria-expanded="false"
+          aria-controls="column-tools"
+          ><svg><use href="#i-cards" /></svg><span>Columns</span><svg class="down"><use href="#i-arrow" /></svg
+        ></button>
+        <button
+          id="expand-data"
+          aria-pressed="false"
+          aria-label="Maximize table"
+          title="Maximize table · Escape to restore"
+          ><svg><use href="#i-expand" /></svg
+        ></button>
       </div>
       <div class="toolbar dataset-search">
-        <div class="search"><svg><use href="#i-search"/></svg>
-          <input id="data-filter" type="search" aria-label="Search in dataset" placeholder="Search in dataset…"></div>
-        <button id="add-filter" title="Add filter" aria-label="Add filter"><svg><use href="#i-filter"/></svg><span>Add filter</span></button>
-        <button id="reset-data" aria-label="Reset filters" title="Clear search, filters and sort"><span>Reset</span><svg><use href="#i-clear"/></svg></button>
-        <button id="summary" aria-label="Summary" title="Column summary" aria-pressed="false"><svg><use href="#i-chart"/></svg><span>Summary</span></button>
-        <div class="modes" role="group" aria-label="View"><button id="grid-mode" aria-pressed="true"><svg><use href="#i-table"/></svg>Grid</button><button id="cards-mode" aria-pressed="false"><svg><use href="#i-cards"/></svg>Cards</button></div>
+        <div class="search"
+          ><svg><use href="#i-search" /></svg>
+          <input id="data-filter" type="search" aria-label="Search in dataset" placeholder="Search in dataset…"
+        /></div>
+        <button id="add-filter" title="Add filter" aria-label="Add filter"
+          ><svg><use href="#i-filter" /></svg><span>Add filter</span></button
+        >
+        <button id="reset-data" aria-label="Reset filters" title="Clear search, filters and sort"
+          ><span>Reset</span><svg><use href="#i-clear" /></svg
+        ></button>
+        <button id="summary" aria-label="Summary" title="Column summary" aria-pressed="false"
+          ><svg><use href="#i-chart" /></svg><span>Summary</span></button
+        >
+        <div class="modes" role="group" aria-label="View"
+          ><button id="grid-mode" aria-pressed="true"
+            ><svg><use href="#i-table" /></svg>Grid</button
+          ><button id="cards-mode" aria-pressed="false"
+            ><svg><use href="#i-cards" /></svg>Cards</button
+          ></div
+        >
       </div>
       <div class="toolbar" id="chips" role="group" aria-label="Applied filters"></div>
       <div id="column-tools" hidden>
         <div class="toolbar">
           <select id="column" aria-label="Loaded column"></select>
-          <input id="minimum" type="number" step="any" placeholder="Min" aria-label="Inclusive minimum">
-          <input id="maximum" type="number" step="any" placeholder="Max" aria-label="Inclusive maximum">
-          <input id="contains" type="search" placeholder="Contains…" aria-label="Contains">
-          <select id="missing" aria-label="Missing values"><option value="">All</option><option value="yes">Only NA</option><option value="no">No NA</option></select>
+          <input id="minimum" type="number" step="any" placeholder="Min" aria-label="Inclusive minimum" />
+          <input id="maximum" type="number" step="any" placeholder="Max" aria-label="Inclusive maximum" />
+          <input id="contains" type="search" placeholder="Contains…" aria-label="Contains" />
+          <select id="missing" aria-label="Missing values"
+            ><option value="">All</option
+            ><option value="yes">Only NA</option
+            ><option value="no">No NA</option></select
+          >
           <button id="apply-filter">Apply</button>
           <button id="jump-column" title="Scroll to column">Go to</button>
-          <button id="close-column" title="Close column tools" aria-label="Close column tools"><svg><use href="#i-close"/></svg></button>
+          <button id="close-column" title="Close column tools" aria-label="Close column tools"
+            ><svg><use href="#i-close" /></svg
+          ></button>
         </div>
         <div id="distribution" hidden></div>
       </div>
       <div id="data-error" role="alert" hidden></div>
-      <div id="grid" tabindex="0" aria-label="Table data"><div id="sheet"><table id="cells"></table></div></div>
+      <div id="grid" tabindex="0" aria-label="Table data"
+        ><div id="sheet"><table id="cells"></table></div
+      ></div>
       <div id="no-rows" hidden role="status"></div>
       <div id="cards" tabindex="0" aria-label="Row cards" hidden></div>
       <div class="toolbar" id="pager">
         <span id="range"></span><span class="space"></span>
-        <button id="earlier" aria-label="Previous page"><svg><use href="#i-arrow"/></svg></button><span id="position"></span><button id="later" aria-label="Next page"><svg><use href="#i-arrow"/></svg></button>
-        <select id="step" aria-label="Rows per page"><option>15</option><option>25</option><option>50</option></select>
+        <button id="earlier" aria-label="Previous page"
+          ><svg><use href="#i-arrow" /></svg></button
+        ><span id="position"></span
+        ><button id="later" aria-label="Next page"
+          ><svg><use href="#i-arrow" /></svg
+        ></button>
+        <select id="step" aria-label="Rows per page"
+          ><option>15</option
+          ><option>25</option
+          ><option>50</option></select
+        >
       </div>
     </div>
     <div id="conflict" role="alert" hidden>The file changed externally. Copy your local edits before reopening.</div>
   </section>
-  <div id="split-x" class="split" role="separator" aria-label="Inspector width" aria-orientation="vertical" tabindex="0"></div>
+  <div
+    id="split-x"
+    class="split"
+    role="separator"
+    aria-label="Inspector width"
+    aria-orientation="vertical"
+    tabindex="0"
+  ></div>
   <section id="inspect" aria-label="Workspace">
     <div class="tabs" role="tablist" aria-label="Workspace">
-      <button id="tab-environment" role="tab" aria-controls="environment" aria-selected="true" tabindex="0">Environment</button>
+      <button id="tab-environment" role="tab" aria-controls="environment" aria-selected="true" tabindex="0"
+        >Environment</button
+      >
       <button id="tab-history" role="tab" aria-controls="history" aria-selected="false" tabindex="-1">History</button>
-      <button id="tab-connections" role="tab" aria-controls="connections" aria-selected="false" tabindex="-1">Connections</button>
+      <button id="tab-connections" role="tab" aria-controls="connections" aria-selected="false" tabindex="-1"
+        >Connections</button
+      >
       <button id="tab-build" role="tab" aria-controls="build" aria-selected="false" tabindex="-1">Build</button>
     </div>
     <div id="environment" class="panel" role="tabpanel" aria-labelledby="tab-environment">
       <div class="toolbar">
-        <svg><use href="#i-box"/></svg><span>Global Environment</span><span id="count" class="badge">0</span>
+        <svg><use href="#i-box" /></svg><span id="global-label">Global Environment</span
+        ><span id="count" class="badge">0</span>
+        <select id="debug-frame" aria-label="Inspect call stack frame" hidden></select>
+        <span id="frame-status" role="status" hidden></span>
+        <button id="clear-env" title="Clear Environment" aria-label="Clear Environment" aria-haspopup="dialog" disabled
+          ><svg><use href="#i-trash" /></svg
+        ></button>
         <span class="space"></span>
-        <div class="search"><svg><use href="#i-search"/></svg>
-          <input id="filter" type="search" aria-label="Filter objects" placeholder="Search objects"></div>
+        <div class="search"
+          ><svg><use href="#i-search" /></svg>
+          <input id="filter" type="search" aria-label="Filter objects" placeholder="Search objects"
+        /></div>
       </div>
       <div id="objects" tabindex="0"></div>
+      <div
+        id="clear-confirm"
+        class="popover"
+        role="dialog"
+        aria-labelledby="clear-title"
+        aria-describedby="clear-text"
+        hidden
+      >
+        <strong id="clear-title">Clear Global Environment?</strong>
+        <p id="clear-text"></p>
+        <label id="clear-hidden-row"
+          ><input id="clear-hidden" type="checkbox" /> <span id="clear-hidden-label"></span
+        ></label>
+        <div class="actions">
+          <button id="clear-cancel">Cancel</button>
+          <button id="clear-remove" class="primary"
+            ><svg><use href="#i-trash" /></svg><span id="clear-remove-label"></span
+          ></button>
+        </div>
+      </div>
     </div>
     <div id="history" class="panel" role="tabpanel" aria-labelledby="tab-history" hidden>
       <div id="commands"></div>
     </div>
     <div id="connections" class="panel" role="tabpanel" aria-labelledby="tab-connections" hidden>
-      <div class="empty"><svg><use href="#i-database"/></svg><strong>Connections</strong><span>Browse databases and preview tables here. Not available in this build.</span></div>
+      <div class="empty"
+        ><svg><use href="#i-database" /></svg><strong>Connections</strong
+        ><span>Browse databases and preview tables here. Not available in this build.</span></div
+      >
     </div>
     <div id="build" class="panel" role="tabpanel" aria-labelledby="tab-build" hidden>
       <div class="toolbar">
-        <button id="build-test" title="Test Package" disabled><svg><use href="#i-play"/></svg><span>Test</span></button>
-        <button id="build-check" title="Check Package" disabled><svg><use href="#i-build"/></svg><span>Check</span></button>
+        <button id="build-test" title="Test Package" disabled
+          ><svg><use href="#i-play" /></svg><span>Test</span></button
+        >
+        <button id="build-check" title="Check Package" disabled
+          ><svg><use href="#i-build" /></svg><span>Check</span></button
+        >
         <button id="build-document" title="Document" disabled><span>Document</span></button>
         <button id="build-load" title="Load All in R Console" disabled><span>Load All</span></button>
-        <button id="build-stop" title="Stop the running build" aria-label="Stop the running build" hidden><svg><use href="#i-close"/></svg><span>Stop</span></button>
+        <button id="build-stop" title="Stop the running build" aria-label="Stop the running build" hidden
+          ><svg><use href="#i-close" /></svg><span>Stop</span></button
+        >
         <span id="build-status" class="subtle" role="status"></span>
       </div>
       <pre id="build-log" tabindex="0" aria-label="Build output" hidden></pre>
-      <div class="empty" id="build-empty"><svg><use href="#i-build"/></svg><strong>Build</strong><span>Open a project whose DESCRIPTION names an R package to test, check and document it here.</span></div>
+      <div class="empty" id="build-empty"
+        ><svg><use href="#i-build" /></svg><strong>Build</strong
+        ><span>Open a project whose DESCRIPTION names an R package to test, check and document it here.</span></div
+      >
     </div>
   </section>
   <div id="split-y" class="split" role="separator" aria-label="Console height" tabindex="0"></div>
@@ -122,76 +634,237 @@
     <div class="bar">
       <div class="tabs" role="tablist" aria-label="R session">
         <button id="tab-console" role="tab" aria-controls="console" aria-selected="true" tabindex="0">R Console</button>
-        <button id="tab-terminal" role="tab" aria-controls="terminal" aria-selected="false" tabindex="-1">Terminal</button>
+        <button id="tab-terminal" role="tab" aria-controls="terminal" aria-selected="false" tabindex="-1"
+          >Terminal</button
+        >
         <button id="tab-jobs" role="tab" aria-controls="jobs" aria-selected="false" tabindex="-1">Jobs</button>
       </div>
       <span class="space"></span>
+      <button id="wd" aria-haspopup="menu" aria-expanded="false" aria-controls="wd-menu" hidden
+        ><svg><use href="#i-folder" /></svg><span id="wd-label"></span
+        ><svg class="chevron"><use href="#i-chevron" /></svg
+      ></button>
       <span id="state" role="status"></span>
       <button id="cancel-input" title="Cancel the unfinished Console expression" hidden>Cancel</button>
       <button id="interrupt" title="Request an interrupt in this R execution" hidden>Interrupt</button>
-      <button id="erase" title="Clear Console" aria-label="Clear Console"><svg><use href="#i-clear"/></svg></button>
+      <button
+        id="restart"
+        title="Restart R"
+        aria-label="Restart R"
+        aria-haspopup="dialog"
+        aria-expanded="false"
+        aria-controls="restart-confirm"
+        hidden
+        ><svg><use href="#i-restart" /></svg
+      ></button>
+      <button id="r-version" aria-haspopup="menu" aria-expanded="false" aria-controls="r-menu" hidden
+        ><span id="r-label"></span><svg class="chevron"><use href="#i-chevron" /></svg
+      ></button>
+      <button id="erase" title="Clear Console" aria-label="Clear Console"
+        ><svg><use href="#i-clear" /></svg
+      ></button>
+    </div>
+    <div id="wd-menu" class="popover menu" role="menu" aria-labelledby="wd-title" hidden>
+      <strong id="wd-title" role="presentation">Set Working Directory</strong>
+      <code id="wd-path" role="presentation"></code>
+      <button id="wd-project" role="menuitem">To Project Directory</button>
+      <button id="wd-source" role="menuitem">To Source File Location</button>
+      <button id="wd-choose" role="menuitem">Choose Directory…</button>
+      <p role="presentation">Runs setwd() in the Console. Relative paths in your code then start there.</p>
+    </div>
+    <div id="r-menu" class="popover menu" role="menu" aria-labelledby="r-title" hidden>
+      <strong id="r-title" role="presentation">R version</strong>
+      <div id="r-list" role="presentation"></div>
+      <p id="r-status" role="presentation"></p>
+      <p role="presentation">Switching restarts R in the same project. Objects in Global Environment are removed.</p>
+    </div>
+    <div
+      id="restart-confirm"
+      class="popover"
+      role="dialog"
+      aria-labelledby="restart-title"
+      aria-describedby="restart-text"
+      hidden
+    >
+      <strong id="restart-title"></strong>
+      <p id="restart-text"></p>
+      <div class="actions">
+        <button id="restart-cancel">Cancel</button>
+        <button id="restart-go" class="primary"
+          ><svg><use href="#i-restart" /></svg><span id="restart-go-label"></span
+        ></button>
+      </div>
     </div>
     <div id="console" class="panel" role="tabpanel" aria-labelledby="tab-console">
       <div id="session">
         <div id="log" role="log" aria-label="Console output"></div>
-        <div id="prompt" hidden><label id="prompt-mark" for="input">&gt;</label><textarea id="input" rows="1" autocomplete="off" spellcheck="false" aria-label="R command" aria-describedby="state"></textarea></div>
-        <div class="empty" id="offline" hidden><svg><use href="#i-terminal"/></svg><strong>R is not running</strong><span>Start a session to run code from Source or the Console.</span><button id="start" class="primary">Start R</button></div>
+        <div id="debug-output" role="log" aria-label="Output at this stop" hidden></div>
+        <div id="prompt" hidden
+          ><label id="prompt-mark" for="input">&gt;</label
+          ><textarea
+            id="input"
+            rows="1"
+            autocomplete="off"
+            spellcheck="false"
+            aria-label="R command"
+            aria-describedby="state"
+          ></textarea>
+        </div>
+        <div class="empty" id="offline" hidden
+          ><svg><use href="#i-terminal" /></svg><strong>R is not running</strong
+          ><span>Start a session to run code from Source or the Console.</span
+          ><button id="start" class="primary">Start R</button></div
+        >
       </div>
       <div id="response" hidden>
+        <div id="debug-actions" role="group" aria-label="R debugger" hidden>
+          <button id="debug-continue">Continue</button>
+          <button id="debug-next">Step Over</button>
+          <button id="debug-in">Step Into</button>
+          <button id="debug-finish" title="Finish this loop or function">Finish</button>
+        </div>
         <label id="question" for="answer"></label>
         <div id="warning"></div>
-        <input id="answer" type="password" autocomplete="off" spellcheck="false" aria-describedby="warning">
+        <input id="answer" type="password" autocomplete="off" spellcheck="false" aria-describedby="warning" />
         <button id="send-answer" class="primary">Send</button>
       </div>
     </div>
     <div id="terminal" class="panel" role="tabpanel" aria-labelledby="tab-terminal" hidden>
       <div id="terminal-screen"></div>
-      <div id="terminal-info" role="status" hidden><span></span><button id="restart-terminal">New terminal</button></div>
+      <div id="terminal-info" role="status" hidden
+        ><span></span><button id="restart-terminal">New terminal</button></div
+      >
     </div>
     <div id="jobs" class="panel" role="tabpanel" aria-labelledby="tab-jobs" hidden>
-      <div class="empty"><svg><use href="#i-jobs"/></svg><strong>Background Jobs</strong><span>Run long scripts without blocking the Console. Not available in this build.</span></div>
+      <div class="empty"
+        ><svg><use href="#i-jobs" /></svg><strong>Background Jobs</strong
+        ><span>Run long scripts without blocking the Console. Not available in this build.</span></div
+      >
     </div>
   </section>
   <div id="split-z" class="split" role="separator" aria-label="Plot height" tabindex="0"></div>
   <section id="output" aria-label="Output">
     <div class="tabs" role="tablist" aria-label="Output">
       <button id="tab-plots" role="tab" aria-controls="plots" aria-selected="true" tabindex="0">Plots</button>
-      <button id="tab-packages" role="tab" aria-controls="packages" aria-selected="false" tabindex="-1">Packages</button>
+      <button id="tab-packages" role="tab" aria-controls="packages" aria-selected="false" tabindex="-1"
+        >Packages</button
+      >
       <button id="tab-help" role="tab" aria-controls="help" aria-selected="false" tabindex="-1">Help</button>
       <button id="tab-viewer" role="tab" aria-controls="viewer" aria-selected="false" tabindex="-1">Viewer</button>
     </div>
     <div id="plots" class="panel" role="tabpanel" aria-labelledby="tab-plots">
       <div class="toolbar">
-        <button id="export" title="Save plot as image" aria-label="Save plot as image" disabled><svg><use href="#i-export"/></svg><span>Export</span></button>
-        <button id="zoom" title="Open plot in a new window" aria-label="Open plot in a new window" disabled><svg><use href="#i-expand"/></svg><span>Zoom</span></button>
-        <button id="clear-plot" title="Remove selected plot" aria-label="Remove selected plot" disabled><svg><use href="#i-clear"/></svg><span>Clear</span></button>
-        <button id="prev" title="Previous plot" aria-label="Previous plot" disabled><svg><use href="#i-arrow"/></svg></button>
-        <button id="next" title="Next plot" aria-label="Next plot" disabled><svg><use href="#i-arrow"/></svg></button>
+        <button id="export" title="Save plot as image" aria-label="Save plot as image" disabled
+          ><svg><use href="#i-export" /></svg><span>Export</span></button
+        >
+        <button id="copy-plot" title="Copy plot to clipboard" aria-label="Copy plot to clipboard" disabled
+          ><svg><use href="#i-copy" /></svg><span>Copy</span></button
+        >
+        <button id="zoom" title="Open plot in a new window" aria-label="Open plot in a new window" disabled
+          ><svg><use href="#i-expand" /></svg><span>Zoom</span></button
+        >
+        <button id="clear-plot" title="Remove selected plot" aria-label="Remove selected plot" disabled
+          ><svg><use href="#i-clear" /></svg><span>Clear</span></button
+        >
+        <span class="divider" aria-hidden="true"></span>
+        <button id="prev" title="Previous plot" aria-label="Previous plot" disabled
+          ><svg><use href="#i-arrow" /></svg><span>Prev</span></button
+        >
+        <button id="next" title="Next plot" aria-label="Next plot" disabled
+          ><span>Next</span><svg><use href="#i-arrow" /></svg
+        ></button>
         <span id="page" class="subtle"></span>
         <span id="plot-status" class="subtle" role="status"></span>
         <span class="space"></span>
-        <span id="sharing" role="status" hidden><svg aria-hidden="true"><use href="#i-chat"/></svg><span id="share-label"></span></span>
+        <span id="sharing" role="status" hidden
+          ><svg aria-hidden="true"><use href="#i-chat" /></svg><span id="share-label"></span
+        ></span>
       </div>
-      <div class="canvas" id="plot-canvas"><img id="image" alt="R plot" hidden>
-        <div class="empty" id="empty"><svg><use href="#i-chart"/></svg><strong>No plots yet</strong><span>Run plot() and the result appears here.</span></div>
+      <div class="canvas" id="plot-canvas"
+        ><img id="image" alt="R plot" hidden />
+        <div class="empty" id="empty"
+          ><svg><use href="#i-chart" /></svg><strong>No plots yet</strong
+          ><span>Run plot() and the result appears here.</span></div
+        >
       </div>
-      <form id="plot-export" aria-label="Save plot as image" hidden>
-        <div class="fields">
-          <label>Format <select id="plot-format"><option value="png">PNG</option><option value="jpeg">JPEG</option>
-            <option value="tiff">TIFF</option><option value="svg">SVG</option><option value="pdf">PDF</option></select></label>
-          <label>Width <input id="plot-width" type="number" min="1" step="1" required> px</label>
-          <label>Height <input id="plot-height" type="number" min="1" step="1" required> px</label>
-          <label><input id="plot-aspect" type="checkbox" checked> Keep aspect ratio</label>
+      <dialog id="export-dialog" aria-labelledby="export-title">
+        <header>
+          <strong id="export-title">Save Plot as Image</strong>
+          <span id="export-plot" class="subtle"></span>
           <span class="space"></span>
-          <button type="button" id="plot-cancel">Cancel</button>
-          <button type="submit" id="plot-save" class="primary">Save…</button>
+          <button id="export-close" title="Close" aria-label="Close"
+            ><svg><use href="#i-close" /></svg
+          ></button>
+        </header>
+        <div class="export-body">
+          <div id="export-stage">
+            <div class="zoom-switch" role="group" aria-label="Preview zoom">
+              <button id="export-fit" aria-pressed="true">Fit</button
+              ><button id="export-actual" aria-pressed="false">100 %</button>
+            </div>
+            <div id="export-frame">
+              <span id="export-size"></span>
+              <img id="plot-preview" alt="Preview at the exported size" />
+              <span id="export-handle" title="Drag to resize" aria-hidden="true"></span>
+            </div>
+          </div>
+          <div class="export-settings">
+            <span id="format-label">Format</span>
+            <div id="export-format" class="segmented" role="radiogroup" aria-labelledby="format-label">
+              <label><input type="radio" name="format" value="png" checked /><span>PNG</span></label
+              ><label><input type="radio" name="format" value="svg" /><span>SVG</span></label
+              ><label><input type="radio" name="format" value="pdf" /><span>PDF</span></label
+              ><label><input type="radio" name="format" value="jpeg" /><span>JPEG</span></label
+              ><label><input type="radio" name="format" value="tiff" /><span>TIFF</span></label>
+            </div>
+            <label for="export-file">File</label>
+            <input id="export-file" spellcheck="false" autocomplete="off" />
+            <label for="export-folder">Folder</label>
+            <div class="row-controls">
+              <input id="export-folder" readonly />
+              <button id="export-browse">Browse…</button>
+            </div>
+            <span id="preset-label">Preset</span>
+            <div id="export-presets" class="chips" role="group" aria-labelledby="preset-label">
+              <button data-preset="pane" aria-pressed="false">Pane</button>
+              <button data-preset="slide" aria-pressed="false">Slide 3:2</button>
+              <button data-preset="wide" aria-pressed="false">Slide 16:9</button>
+              <button data-preset="report" aria-pressed="false">Report 6×4 in</button>
+              <button data-preset="a4" aria-pressed="false">A4</button>
+            </div>
+            <span id="size-label">Size</span>
+            <div class="row-controls" role="group" aria-labelledby="size-label">
+              <input id="export-width" inputmode="decimal" aria-label="Width" />
+              <button id="export-lock" aria-pressed="true" title="Keep aspect ratio" aria-label="Keep aspect ratio"
+                ><svg><use href="#i-link" /></svg
+              ></button>
+              <input id="export-height" inputmode="decimal" aria-label="Height" />
+              <select id="export-unit" aria-label="Unit">
+                <option value="px">px</option>
+                <option value="in">in</option>
+                <option value="cm">cm</option>
+              </select>
+            </div>
+            <label for="export-dpi">Resolution</label>
+            <div class="row-controls">
+              <input id="export-dpi" inputmode="numeric" />
+              <span id="export-inches" class="subtle"></span>
+            </div>
+            <label class="check"><input id="export-open" type="checkbox" checked /> Open the file after saving</label>
+          </div>
         </div>
-        <div class="canvas"><img id="plot-preview" alt="Preview at the exported size"></div>
-      </form>
+        <footer>
+          <button id="export-copy">Copy to clipboard</button>
+          <span id="export-status" role="status"></span>
+          <span class="space"></span>
+          <button id="export-cancel">Cancel</button>
+          <button id="export-save" class="primary">Save</button>
+        </footer>
+      </dialog>
     </div>
     <div id="packages" class="panel" role="tabpanel" aria-labelledby="tab-packages" hidden>
       <div class="toolbar">
-        <input id="package-filter" type="search" aria-label="Filter packages" placeholder="Filter packages">
+        <input id="package-filter" type="search" aria-label="Filter packages" placeholder="Filter packages" />
         <span id="package-count" class="subtle"></span>
         <button id="retry-packages" hidden>Retry</button>
       </div>
@@ -200,30 +873,45 @@
     </div>
     <div id="help" class="panel" role="tabpanel" aria-labelledby="tab-help" hidden>
       <div class="toolbar">
-        <button id="back" title="Back" aria-label="Back" disabled><svg><use href="#i-arrow"/></svg></button>
-        <button id="forward" title="Forward" aria-label="Forward" disabled><svg><use href="#i-arrow"/></svg></button>
-        <input id="topic" type="search" aria-label="Help topic" placeholder="Topic, such as lm or stats::lm" spellcheck="false">
+        <button id="back" title="Back" aria-label="Back" disabled
+          ><svg><use href="#i-arrow" /></svg
+        ></button>
+        <button id="forward" title="Forward" aria-label="Forward" disabled
+          ><svg><use href="#i-arrow" /></svg
+        ></button>
+        <input
+          id="topic"
+          type="search"
+          aria-label="Help topic"
+          placeholder="Topic, such as lm or stats::lm"
+          spellcheck="false"
+        />
       </div>
       <div id="article" tabindex="0"></div>
     </div>
     <div id="viewer" class="panel" role="tabpanel" aria-labelledby="tab-viewer" hidden>
-      <div class="empty" id="viewer-empty"><svg><use href="#i-viewer"/></svg><strong>Viewer</strong><span>Open a .qmd or .Rmd document to preview it here.</span></div>
+      <div class="empty" id="viewer-empty"
+        ><svg><use href="#i-viewer" /></svg><strong>Viewer</strong
+        ><span>Open a .qmd or .Rmd document to preview it here.</span></div
+      >
       <div id="report-view" hidden>
         <div class="toolbar" aria-label="Preview controls">
-          <select id="preview-mode" aria-label="Saved document preview" title="Reuse only matching results from this tab. External data may have changed.">
-            <option value="draft">Skip code</option><option value="reuse">Use cache</option>
-          </select>
-          <button id="preview-data" title="Run the saved document in a clean R process with knitr">Run data</button>
+          <div id="preview-state" role="status"></div>
+          <button id="preview-open" hidden
+            ><svg><use href="#i-export" /></svg><span></span
+          ></button>
           <button id="preview-cancel" hidden>Cancel</button>
-          <span class="space"></span>
-          <button id="preview-less" aria-label="Zoom out">−</button>
-          <button id="preview-size" title="Reset zoom">100%</button>
-          <button id="preview-more" aria-label="Zoom in">+</button>
+          <div id="page-zoom">
+            <button id="preview-less" aria-label="Zoom out">−</button>
+            <button id="preview-size" title="Reset zoom">100%</button>
+            <button id="preview-more" aria-label="Zoom in">+</button>
+          </div>
         </div>
-        <div id="preview-state" role="status"></div>
         <div id="preview-error" role="alert" hidden></div>
-        <button id="preview-jump" hidden>Go to chunk</button>
-        <div id="paper-scroll" tabindex="0" role="region" aria-label="Document preview"><article id="paper" hidden></article></div>
+        <button id="preview-jump" hidden>Go to line</button>
+        <div id="paper-scroll" tabindex="0" role="region" aria-label="Document preview"
+          ><article id="paper" hidden></article
+        ></div>
       </div>
     </div>
   </section>

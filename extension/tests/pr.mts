@@ -1,11 +1,15 @@
-const {execFileSync, spawn} = require('node:child_process');
-const {mkdtempSync, rmSync} = require('node:fs');
-const {tmpdir} = require('node:os');
-const {join} = require('node:path');
-const {setImmediate} = require('node:timers/promises');
+import {execFileSync, spawn} from 'node:child_process';
+import {mkdtempSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {setImmediate} from 'node:timers/promises';
+import {fileURLToPath} from 'node:url';
+import build from '../build.mts';
+import format from './format.mts';
 
-const cwd = join(__dirname, '../..');
-const git = (...args) => execFileSync('git', args, {cwd, encoding: 'utf8'}).trimEnd();
+const cwd = join(import.meta.dirname, '../..');
+const tsc = fileURLToPath(import.meta.resolve('typescript/bin/tsc'));
+const git = (...args: string[]) => execFileSync('git', args, {cwd, encoding: 'utf8'}).trimEnd();
 
 function revision() {
   const status = git('status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=normal');
@@ -18,20 +22,12 @@ function revision() {
   };
 }
 
-function cargo(...args) {
+function cargo(...args: string[]) {
   console.log('cargo', ...args);
   execFileSync('cargo', args, {cwd, stdio: 'inherit'});
 }
 
-function biome() {
-  console.log('biome format');
-  execFileSync(process.execPath, [require.resolve('@biomejs/biome/bin/biome'), 'format'], {
-    cwd: join(cwd, 'extension'),
-    stdio: 'inherit'
-  });
-}
-
-function test(out, ...args) {
+function test(out: string, ...args: string[]): Promise<void> {
   console.log('node', ...args);
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, args, {
@@ -69,31 +65,30 @@ async function check() {
         !file.startsWith('runtime/src/') &&
         !file.startsWith('runtime/tests/') &&
         file !== 'runtime/view.c' &&
-        file !== 'extension/tests/session.test.cjs' &&
-        file !== 'extension/tests/shiny.test.cjs' &&
-        file !== 'extension/tests/build.test.cjs'
+        file !== 'extension/tests/session.test.mts' &&
+        file !== 'extension/tests/shiny.test.mts' &&
+        file !== 'extension/tests/build.test.mts'
     );
-    cargo('fmt', '--all', '--check');
-    biome();
+    format(true);
     cargo('clippy', '--locked', '--workspace', '--all-targets', '--', '-D', 'warnings');
     cargo('clippy', '--locked', '-p', 'r4vs-workbench', '--target', 'wasm32-unknown-unknown', '--', '-D', 'warnings');
     cargo('test', '--locked', '--workspace', '--quiet');
-    const build = require('../build.cjs');
     let interrupted = false;
     const interrupt = () => {
       interrupted = true;
     };
+    execFileSync(process.execPath, [tsc, '-p', 'extension/tsconfig.tools.json'], {cwd, stdio: 'inherit'});
     const out = mkdtempSync(join(tmpdir(), 'r4vs-pr-'));
     process.on('SIGINT', interrupt);
     try {
       console.log('Building isolated test files...');
       build(out, {runtime, ui});
-      const playwright = ui && require.resolve('@playwright/test/cli');
+      const playwright = fileURLToPath(import.meta.resolve('@playwright/test/cli'));
       const groups = [];
-      if (runtime) groups.push(test(out, '--test', 'extension/tests/*.test.cjs'));
+      if (runtime) groups.push(test(out, '--test', 'extension/tests/*.test.mts'));
       if (ui)
         groups.push(
-          test(out, playwright, 'test', '--config', 'extension/tests/ui/playwright.config.js', '--forbid-only')
+          test(out, playwright, 'test', '--config', 'extension/tests/ui/playwright.config.mts', '--forbid-only')
         );
       // Wait for both groups to release the build even if the first one fails.
       for (const result of await Promise.allSettled(groups)) if (result.status === 'rejected') throw result.reason;
@@ -110,7 +105,7 @@ async function check() {
   console.log(`PR checks passed in ${process.uptime().toFixed(1)}s. Base ${base}, head ${head}, tree ${tree}.`);
 }
 
-check().catch(error => {
+check().catch((error: Error) => {
   console.error(error.message);
   process.exitCode = 1;
 });

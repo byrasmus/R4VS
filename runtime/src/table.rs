@@ -449,11 +449,15 @@ impl Texts {
     }
 }
 
+// R marks NA with this number inside a NaN.
+pub(super) fn is_na(value: f64) -> bool {
+    value.is_nan() && value.to_bits() as u32 == 1954
+}
+
 // Writes a value as session.R shows it, but in lowercase. NA stays empty.
 fn show(value: f64, layout: Layout, text: &mut Vec<u8>) {
     if value.is_nan() {
-        // R marks NA with this number inside a NaN.
-        if value.to_bits() as u32 != 1954 {
+        if !is_na(value) {
             text.extend(b"nan");
         }
     } else if value.is_infinite() {

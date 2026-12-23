@@ -1,19 +1,22 @@
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const {spawn, execFileSync} = require('node:child_process');
-const {once} = require('node:events');
-const {join} = require('node:path');
-const {mkdtemp, mkdir, readFile, rm, writeFile} = require('node:fs/promises');
-const {tmpdir} = require('node:os');
-const Module = require('node:module');
+import test, {type TestContext} from 'node:test';
+import assert from 'node:assert/strict';
+import {spawn, execFileSync} from 'node:child_process';
+import {once} from 'node:events';
+import {join} from 'node:path';
+import {mkdtemp, mkdir, readFile, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {registerHooks} from 'node:module';
+import {pathToFileURL} from 'node:url';
 
-const out = process.env.R4VS_TEST_OUT || join(__dirname, '../out');
+const out = process.env.R4VS_TEST_OUT || join(import.meta.dirname, '../out');
 const binary = join(out, process.platform === 'win32' ? 'r4vs-runtime.exe' : 'r4vs-runtime');
-// The approval dialog shows these calls. The runtime must run exactly them.
-const load = Module._load;
-Module._load = (request, ...rest) => (request === 'vscode' ? {} : load(request, ...rest));
-const {buildActions} = require(join(out, 'build.js'));
-Module._load = load;
+// The approval dialog shows these calls. The runtime must run exactly them. The module only
+// needs some module in place of VS Code's API, which exists in the Extension Host alone.
+registerHooks({
+  resolve: (specifier, context, next) =>
+    specifier === 'vscode' ? {url: 'node:events', shortCircuit: true} : next(specifier, context)
+});
+const {buildActions}: typeof import('../src/build.ts') = await import(pathToFileURL(join(out, 'build.js')).href);
 
 const devtools = (() => {
   try {
@@ -27,7 +30,7 @@ const devtools = (() => {
 })();
 const needsDevtools = devtools ? {} : {skip: 'devtools is not installed in the R library'};
 
-async function project(t, tests) {
+async function project(t: TestContext, tests: string) {
   const cwd = await mkdtemp(join(tmpdir(), 'r4vs-build-'));
   // Windows releases the folder of a killed process shortly after it ends.
   t.after(() => rm(cwd, {recursive: true, force: true, maxRetries: 10}));
@@ -43,7 +46,7 @@ async function project(t, tests) {
   return cwd;
 }
 
-function build(cwd, action, env) {
+function build(cwd: string, action: string, env?: NodeJS.ProcessEnv) {
   const child = spawn(binary, ['--build', action], {cwd, env: {...process.env, ...env}});
   let log = '';
   let errors = '';
@@ -118,11 +121,11 @@ test('A missing devtools names the install command and an unknown action never s
 });
 
 test('A process left holding the output keeps the build open until Stop ends it', needsDevtools, async t => {
-  let pid;
+  let pid: number | undefined;
   // Registered first, so the leftover ends before its folder is removed.
   t.after(() => {
     try {
-      process.kill(pid);
+      if (pid) process.kill(pid);
     } catch {}
   });
   const cwd = await project(

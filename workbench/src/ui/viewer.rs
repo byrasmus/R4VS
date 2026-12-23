@@ -26,6 +26,18 @@ pub(super) fn step() -> usize {
     select_box("step").value().parse().unwrap_or(15)
 }
 
+// Replacing a text node on every scroll invalidates ancestor selectors in the workbench.
+pub(super) fn label(id: &str, text: &str) {
+    let element = el(id);
+    if let Some(node) = element.first_child() {
+        if node.node_value().as_deref() != Some(text) {
+            node.set_node_value(Some(text));
+        }
+    } else {
+        element.set_text_content(Some(text));
+    }
+}
+
 pub(super) fn mode(cards: bool) {
     el("grid").set_hidden(cards);
     el("cards").set_hidden(!cards);
@@ -62,31 +74,39 @@ impl Ui {
         if el("grid").hidden() {
             self.card_row
         } else {
-            el("grid").scroll_top().max(0) as usize / ROW_HEIGHT
+            self.vertical.origin + self.vertical.previous / ROW_HEIGHT
         }
     }
 
     fn go_to(&mut self, row: usize) {
+        let Some(table) = self.table.as_ref() else {
+            return;
+        };
+        let row = row.min(table.rows.saturating_sub(1));
         self.card_row = row / step() * step();
         if el("grid").hidden() {
             el("cards").set_scroll_top(0);
-            self.cards();
         } else {
-            el("grid").set_scroll_top((row * ROW_HEIGHT) as i32);
+            let grid = el("grid");
+            let height = (grid.client_height() as usize).saturating_sub(HEADER_HEIGHT);
+            let top = self.vertical.seek(row, height, ROW_HEIGHT, table.rows);
+            grid.set_scroll_top(top as i32);
         }
-        self.pager();
-        self.load_table();
+        self.painted_rows = 0..0;
+        self.scroll_table();
     }
 
     pub(super) fn pager(&self) {
         let Some(table) = &self.table else { return };
-        let rows = table.rows.min(MAX_ROWS);
+        let rows = table.rows;
         let first = self.first_row().min(rows.saturating_sub(1));
-        let size = step();
-        let count = if el("grid").hidden() {
-            size
+        let grid = el("grid");
+        let count = if grid.hidden() {
+            step()
         } else {
-            (el("grid").client_height().max(0) as usize).saturating_sub(HEADER_HEIGHT) / ROW_HEIGHT
+            ((grid.client_height().max(0) as usize).saturating_sub(HEADER_HEIGHT)
+                + self.vertical.previous % ROW_HEIGHT)
+                / ROW_HEIGHT
         };
         let range = if rows == 0 {
             "0 rows".to_owned()
@@ -97,15 +117,16 @@ impl Ui {
                 (first + count.max(1)).min(rows)
             )
         };
-        el("range").set_text_content(Some(&range));
-        let page = first / size;
+        label("range", &range);
         // Grid scrolling is continuous. Only Cards has discrete pages.
-        let position = if el("grid").hidden() {
-            format!("{} / {}", page + 1, rows.div_ceil(size).max(1))
+        if grid.hidden() {
+            label(
+                "position",
+                &format!("{} / {}", first / count + 1, rows.div_ceil(count).max(1)),
+            );
         } else {
-            "Jump by".to_owned()
-        };
-        el("position").set_text_content(Some(&position));
+            label("position", "Jump by");
+        }
         disabled("earlier", first == 0);
         disabled("later", first + count >= rows);
     }
@@ -300,7 +321,7 @@ impl Ui {
         if !facet.bins.is_empty() {
             let peak = facet.bins.iter().map(|b| b.count).max().unwrap_or(1).max(1);
             for (i, b) in facet.bins.iter().enumerate() {
-                let h = (24 * b.count / peak).max(1);
+                let h = (24 * b.count as u64 / peak as u64).max(1);
                 if b.count == 0 {
                     html.push_str("<span class='bin'></span>");
                     continue;
@@ -371,22 +392,21 @@ pub(super) fn viewer_events() {
         })
     });
     click("jump-column", || {
-        UI.with_borrow(|ui| {
+        UI.with_borrow_mut(|ui| {
             let (Some(col), Some(table)) = (column_index(), &ui.table) else {
                 return;
             };
-            if let Some(button) = el("cells")
-                .query_selector(&format!("[data-index='{col}']"))
-                .unwrap()
-            {
-                let th = button
-                    .parent_element()
-                    .unwrap()
-                    .unchecked_into::<HtmlElement>();
-                let left = el("cells").offset_left() + th.offset_left() - table.name_width() as i32;
-                el("grid").set_scroll_left(left);
-                focus("grid");
-            }
+            let grid = el("grid");
+            let left = if table.cols > WINDOW_COLS {
+                let width = (grid.client_width() as usize).saturating_sub(table.name_width());
+                ui.horizontal.seek(col, width, COLUMN_WIDTH, table.cols)
+            } else {
+                table.column_left(col, 0)
+            };
+            grid.set_scroll_left(left as i32);
+            ui.painted_cols = 0..0;
+            ui.scroll_table();
+            focus("grid");
         });
     });
     click("apply-filter", || {
@@ -411,9 +431,6 @@ pub(super) fn viewer_events() {
             UI.with_borrow_mut(|ui| {
                 let row = ui.first_row();
                 mode(cards);
-                if !cards {
-                    ui.draw_table();
-                }
                 ui.go_to(row);
             })
         });

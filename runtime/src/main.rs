@@ -1,16 +1,16 @@
 #![forbid(unsafe_code)]
 
 mod build;
+mod file;
 mod preview;
 mod session;
 mod shiny;
 mod terminal;
+mod versions;
 mod window;
 
 use std::io::{self, Write};
 use std::path::Path;
-#[cfg(windows)]
-use std::path::PathBuf;
 use std::process::{self, Child, Stdio};
 
 const HELPER: &str = concat!(include_str!("reference.R"), "\n", include_str!("session.R"));
@@ -53,6 +53,20 @@ fn launch(
         "r4vsview.so"
     });
     child.env("R4VS_VIEW_LIBRARY", library);
+    if matches!(program, Program::Session) {
+        let endpoint = interrupt_endpoint(scratch);
+        // The viewer library opens this FIFO. Windows has no FIFO, so there it creates a named pipe.
+        #[cfg(unix)]
+        if !process::Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&endpoint)
+            .status()?
+            .success()
+        {
+            return Err(io::Error::other("Could not create the R interrupt channel"));
+        }
+        child.env("R4VS_INTERRUPT", endpoint);
+    }
     r_environment(&mut child, scratch);
     if let Some(output) = output {
         // A build reads nothing. R, make and compilers share one pipe, so their
@@ -69,6 +83,16 @@ fn launch(
     child.args(["--vanilla", "--slave", "-e", &start]).spawn()
 }
 
+// Where the viewer library in a session's R listens for interrupts. Both ends derive it
+// from the private session directory, whose name holds the random session ID.
+fn interrupt_endpoint(scratch: &Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    let endpoint = Path::new(r"\\.\pipe").join(scratch.file_name().unwrap_or_default());
+    #[cfg(unix)]
+    let endpoint = scratch.join("interrupt");
+    endpoint
+}
+
 fn r_environment(child: &mut process::Command, scratch: &Path) {
     // R creates its tempdir before running the helper. Keep it under the
     // session's cleanup boundary even when the child is killed. R disallows spaces here.
@@ -83,29 +107,6 @@ fn r_environment(child: &mut process::Command, scratch: &Path) {
             child.env_remove(key);
         }
     }
-}
-
-// The Windows installer registers R without adding it to PATH.
-#[cfg(windows)]
-fn registered_r() -> Option<PathBuf> {
-    ["HKCU", "HKLM"].iter().find_map(|hive| {
-        let key = format!(r"{hive}\SOFTWARE\R-core\R");
-        let query = process::Command::new("reg")
-            .args(["query", &key, "/v", "InstallPath"])
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&query.stdout);
-        let root = text.split("REG_SZ").nth(1)?.trim();
-        let arch = if cfg!(target_arch = "aarch64") {
-            "aarch64"
-        } else {
-            "x64"
-        };
-        let bin = Path::new(root).join("bin");
-        [bin.join(arch).join("Rterm.exe"), bin.join("Rterm.exe")]
-            .into_iter()
-            .find(|path| path.is_file())
-    })
 }
 
 fn start_r(
@@ -125,19 +126,47 @@ fn start_r(
     let result = launch(Path::new(name), scratch, program, None, output);
     #[cfg(windows)]
     if matches!(&result, Err(error) if error.kind() == io::ErrorKind::NotFound)
-        && let Some(path) = registered_r()
+        && let Some(path) = versions::registered()
     {
         return launch(&path, scratch, program, None, output);
     }
     result
 }
 
-fn main() -> io::Result<()> {
+// The extension shows the error to the user, so it is written as text, not in Rust's debug form.
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> io::Result<()> {
     if std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "--terminal")
     {
         return terminal::run().map_err(|error| io::Error::other(error.to_string()));
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--find-r")
+    {
+        return versions::print(std::env::args_os().nth(2).map(std::path::PathBuf::from));
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--file")
+    {
+        // The host shows this line to the user as it is.
+        if let Err(error) = file::run() {
+            eprintln!("{error}");
+            process::exit(1);
+        }
+        return Ok(());
     }
     // A build refuses an unknown action before it creates anything.
     let build_call = match std::env::args_os().nth(1) {
@@ -226,7 +255,14 @@ fn run_session(session: &str, marker: &str, scratch: &Path) -> io::Result<()> {
     let result = if app {
         shiny::run(input, output, marker)
     } else {
-        session::run(input, output, session, marker, callbacks)
+        session::run(
+            input,
+            output,
+            session,
+            marker,
+            callbacks,
+            &interrupt_endpoint(scratch),
+        )
     };
     let _ = child.kill();
     child.wait()?;

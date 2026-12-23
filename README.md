@@ -96,6 +96,31 @@ Coming from RStudio? The panes, layout and [keyboard shortcuts](extension/README
 | 🔄 | macOS, Linux, remote hosts and browser clients |
 | 🗓️ | Quarto, R Markdown and the Marketplace release |
 
+### Interrupt long SQLite computations
+
+In the standard R4VS Console, opt in once on a trusted RSQLite connection named `con` that already allows extension loading. This replaces any existing SQLite progress handler on that connection until disconnect. Skip this if another tool needs that handler.
+
+```r
+DBI::dbGetQuery(con, "SELECT load_extension(?, 'sqlite3_r4vs_init')",
+                params = list(getLoadedDLLs()[["r4vsview"]][["path"]]))
+```
+
+Use Console Interrupt or cancel the running Copilot tool. Wait for R to respond and check the transaction state before continuing. SQLite can roll back a transaction. The progress handler covers SQLite VM work. A lock wait can keep R busy even after Stop.
+
+### Interrupt a SQLite lock wait
+
+For a connection you control, RSQLite can return to R between lock retries. This is a separate opt-in that replaces the connection's busy handler or numeric timeout. Skip it if another tool manages that policy. It works without loading a SQLite extension.
+
+```r
+RSQLite::sqliteSetBusyHandler(con, function(attempt) {
+  if (attempt >= 150L) return(0L)
+  Sys.sleep(0.01)
+  1L
+})
+```
+
+This example waits 10 ms between retries for up to 150 retries per lock encounter. RSQLite can report `database is locked` for both an interrupt and an exhausted retry budget. Check the transaction and the affected rows before deciding whether to retry. To remove the handler, run `RSQLite::sqliteSetBusyHandler(con, NULL)`. Reapply any previous policy explicitly.
+
 ## Get involved
 
 Bug reports with a synthetic reproduction, AI workflows you wish worked and runs on platforms we haven't tested yet are the most useful contributions right now. Start with [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).

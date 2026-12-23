@@ -1,7 +1,8 @@
 import * as vscode from 'vscode';
 import {Shiny} from './shiny';
 import {Build, buildActions} from './build';
-import {readReplies, protocolVersion, Reply} from './reply';
+import {documentKind, formatOf, isPreviewAction, frontMatter, isParameters} from './preview';
+import {type Mark, readReplies, protocolVersion, Reply} from './reply';
 import {spawn} from 'node:child_process';
 import {existsSync, realpathSync} from 'node:fs';
 import {homedir} from 'node:os';
@@ -16,7 +17,9 @@ import {
   tableSelection,
   PlotFormat,
   plotFormats,
-  checkPlotSize
+  checkPlotFile,
+  checkPlotResolution,
+  hostPath
 } from './workbench';
 
 type Execution = {session: string; revision: number; code?: string; source?: number; create?: string};
@@ -34,10 +37,10 @@ function activeFile() {
 
 async function setupLayout() {
   let uri = activeFile();
-  if (!uri || !/\.(r|[qr]md)$/i.test(uri.path)) {
+  if (!uri || !documentKind(uri.path)) {
     const files = await vscode.window.showOpenDialog({
       canSelectMany: false,
-      filters: {'R script or report': ['r', 'R', 'qmd', 'Rmd', 'rmd']}
+      filters: {'R script or report': ['r', 'R', 'qmd', 'Rmd', 'rmd', 'Rnw', 'rnw', 'Snw', 'snw', 'tex']}
     });
     uri = files?.[0];
   }
@@ -80,7 +83,7 @@ export async function reopenStartupFiles() {
   for (const tab of tabs) {
     if (!(tab.input instanceof vscode.TabInputText) || tab.isDirty || tab.isPinned) continue;
     const uri = tab.input.uri;
-    if (!/\.(r|[qr]md)$/i.test(uri.path) || uri.scheme !== 'file') continue;
+    if (!documentKind(uri.path) || uri.scheme !== 'file') continue;
     if (vscode.workspace.workspaceFolders && !vscode.workspace.getWorkspaceFolder(uri)) continue;
     // VS Code loads only the visible tab of each group. Load the others too, so every file given at
     // startup moves. Match associations the way VS Code does: a pattern without a slash applies to
@@ -122,7 +125,7 @@ export function activate(context: vscode.ExtensionContext) {
   let id = 0;
   let readCapacity = 0;
   let approvalRevision = 0;
-  type Operation = 'read' | 'wait' | 'execute' | 'cancel' | 'respond';
+  type Operation = 'read' | 'forget' | 'define' | 'wait' | 'execute' | 'cancel' | 'respond' | 'interrupt';
   // Reads, such as a plot redraw, never change R state. Only other requests make R busy.
   const busy = () => [...pending.values()].some(p => p.operation !== 'read');
   const pending = new Map<
@@ -131,6 +134,7 @@ export function activate(context: vscode.ExtensionContext) {
       operation: Operation;
       origin: 'user' | 'agent';
       target?: ConsoleOwner;
+      segments?: {output: string; marks?: Mark[]}[];
       resolve: (value: Reply) => void;
       reject: (error: Error) => void;
       parsed?: () => void;
@@ -149,15 +153,12 @@ export function activate(context: vscode.ExtensionContext) {
       ? vscode.workspace.getWorkspaceFolder(doc.uri)?.uri.toString() === project
       : doc.uri.scheme === 'file' && path.dirname(doc.uri.fsPath) === looseFolder;
   }
-  const shiny: Shiny = new Shiny(
-    context,
-    () => {
-      const tab = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
-      if (session && tab instanceof vscode.TabInputCustom && tab.viewType === 'r4vs.workbench' && belongsToSession(tab))
-        return tab.uri;
-    },
-    id => ui.shinyChanged(id)
-  );
+  function activeWorkbench() {
+    const tab = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+    if (session && tab instanceof vscode.TabInputCustom && tab.viewType === 'r4vs.workbench' && belongsToSession(tab))
+      return tab.uri;
+  }
+  const shiny: Shiny = new Shiny(context, activeWorkbench, id => ui.shinyChanged(id));
   let selectedR: string | undefined;
   const build = new Build(binary, message => ui.buildChanged(message));
   const probe = context.asAbsolutePath('out/' + (process.platform === 'win32' ? 'embedded.exe' : 'embedded'));
@@ -192,12 +193,17 @@ export function activate(context: vscode.ExtensionContext) {
       return {...reply.result, image: reply.image};
     },
     () => shiny.stop(),
-    async command => {
+    async (command, origin) => {
       if (pending.get(command.execution)?.target?.owner !== command.owner) throw new Error('R execution has ended.');
-      const reply = await dispatch(command, 'user', 'respond');
+      const reply = await dispatch(command, origin, 'respond');
       if (!reply.accepted) throw new Error(reply.rejected ?? 'R input was refused.');
+      if (origin === 'agent' && !('interrupt' in command)) {
+        const action = 'frame' in command ? 'select frame #' + command.frame : command.answer;
+        ui.log({type: 'output', text: 'Copilot · R debugger · ' + action});
+      }
     },
-    build
+    build,
+    rPath => restart(rPath)
   );
   context.subscriptions.push(
     ui.diagnostics,
@@ -216,7 +222,8 @@ export function activate(context: vscode.ExtensionContext) {
     return folders[0]?.uri.toString();
   }
 
-  async function stop() {
+  // A restart keeps the Console's lines, History and draft. So does a restart whose R fails to start.
+  async function stop(keep?: 'restart' | 'failed') {
     const stopped = shiny.stop();
     const built = build.select(undefined);
     runtime?.stdin?.end();
@@ -224,20 +231,70 @@ export function activate(context: vscode.ExtensionContext) {
     session = '';
     for (const request of pending.values()) request.reject(new Error('R session closed. No code was retried.'));
     pending.clear();
-    ui.reset();
+    ui.reset(keep);
     void vscode.commands.executeCommand('setContext', 'r4vs.active', false);
     await Promise.all([closed, stopped, built]);
   }
 
-  async function start(file?: vscode.Uri) {
+  // Like RStudio's Restart R: a new R in the same project, after the Console bar or Copilot's
+  // confirmation. rPath selects the R to start from now on, null the default R, undefined the same.
+  let restarting = false;
+  async function restart(rPath?: string | null) {
+    if (restarting) throw new Error('R is already restarting.');
+    if (!runtime || !session) throw new Error('R is not running. Nothing was restarted.');
+    const target = session;
+    const previous = settings().inspect<string>('rPath')?.globalValue;
+    const select = (value?: string) => settings().update('rPath', value, vscode.ConfigurationTarget.Global);
+    const text = (error: unknown) => (error instanceof Error ? error.message : String(error));
+    restarting = true;
+    try {
+      // VS Code can refuse to save, for example when settings.json has an error. R still runs then.
+      if (rPath !== undefined) {
+        try {
+          await select(rPath ?? undefined);
+        } catch (error) {
+          throw new Error('VS Code could not save r4vs.rPath. R was not restarted. ' + text(error));
+        }
+        if (session !== target) {
+          await select(previous);
+          throw new Error('The R session changed. R was not restarted.');
+        }
+      }
+      try {
+        await stop('restart');
+        await start(undefined, true);
+      } catch (error) {
+        // R stays stopped with the R that worked selected again, so Start R continues from here.
+        let back = '';
+        if (rPath !== undefined)
+          back = await select(previous).then(
+            () => ` R4VS selected ${previous ?? 'the default R'} again.`,
+            () => ' VS Code could not save r4vs.rPath, so check it first.'
+          );
+        if (!runtime) ui.reset('failed');
+        ui.log({type: 'error', text: `${text(error)}${back} Start R to continue.`});
+        throw new Error(`R did not restart.${back} ${text(error)}`);
+      }
+    } finally {
+      restarting = false;
+    }
+  }
+
+  // A restart starts R again in the same project or loose folder, whichever editor is active.
+  async function start(file?: vscode.Uri, same = false) {
     if (!vscode.workspace.isTrusted) throw new Error('R requires a trusted workspace.');
+    // The active editor must not decide where a confirmed restart starts R.
+    if (restarting && !same) throw new Error('R is restarting.');
     if (runtime && !session) return starting;
     if (runtime) throw new Error('An R session is already running. Check the selected project.');
     if (closed) throw new Error('The previous R session is still closing. Wait for it to finish.');
-    project = selectedProject();
-    if (file && project && vscode.workspace.getWorkspaceFolder(file)?.uri.toString() !== project)
-      throw new Error('Open the script in its own project before starting R.');
-    looseFolder = !project && file?.scheme === 'file' ? path.dirname(file.fsPath) : undefined;
+    if (same && project !== selectedProject()) throw new Error('The project changed. R was not started.');
+    if (!same) {
+      project = selectedProject();
+      if (file && project && vscode.workspace.getWorkspaceFolder(file)?.uri.toString() !== project)
+        throw new Error('Open the script in its own project before starting R.');
+      looseFolder = !project && file?.scheme === 'file' ? path.dirname(file.fsPath) : undefined;
+    }
     const r = settings().get<string>('rPath');
     if (r && !path.isAbsolute(r)) throw new Error('Set r4vs.rPath to an absolute path.');
     selectedR = r;
@@ -245,7 +302,7 @@ export function activate(context: vscode.ExtensionContext) {
     if (trial && context.extensionMode === vscode.ExtensionMode.Production)
       throw new Error('The callback trial requires a development host.');
     const child = spawn(binary, trial ? ['--callback-test', probe] : r ? [r] : [], {
-      cwd: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? looseFolder ?? homedir(),
+      cwd: hostPath(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? looseFolder ?? homedir()),
       windowsHide: true,
       stdio: 'pipe'
     });
@@ -263,7 +320,7 @@ export function activate(context: vscode.ExtensionContext) {
       startup.reject(new Error(`R did not start. ${check}\n${stderr}`.trim()));
       if (runtime !== child) return;
       const live = session;
-      stop();
+      stop(restarting ? 'failed' : undefined);
       if (live) ui.log({type: 'error', text: 'R disconnected. In-memory objects may have been lost.'});
     }
     child.on('error', disconnected);
@@ -282,13 +339,17 @@ export function activate(context: vscode.ExtensionContext) {
       if (reply.ready) {
         if (session || !reply.readCapacity) return disconnected();
         readCapacity = reply.readCapacity;
+        ui.embedded = !!trial;
         session = reply.session;
         label = `${reply.ready.version.split(' (')[0]?.replace('R version', 'R')}  ·  PID ${reply.ready.pid}`;
         ui.status('ready', label, session);
+        ui.setDirectory(reply.ready.wd, reply.ready.home);
+        ui.rPath = selectedR ?? '';
         startup.resolve();
         // Build follows the session's project and R. The callback trial binary cannot build.
         const root = project ? vscode.Uri.parse(project) : looseFolder ? vscode.Uri.file(looseFolder) : undefined;
         void build.select(trial ? undefined : root, selectedR);
+        void vscode.commands.executeCommand('setContext', 'r4vs.embedded', !!trial);
         void vscode.commands.executeCommand('setContext', 'r4vs.active', true);
         return;
       }
@@ -298,6 +359,7 @@ export function activate(context: vscode.ExtensionContext) {
         const target = request.target;
         if (!trial || request.parsed || !target || target.owner !== reply.owner || !ui.callback(target, reply))
           return disconnected();
+        if (reply.segment) (request.segments ??= []).push({output: reply.segment, marks: reply.marks});
         return;
       }
       if (reply.continuation !== undefined) {
@@ -313,11 +375,22 @@ export function activate(context: vscode.ExtensionContext) {
           !!reply.turn !== (request.operation === 'wait') ||
           !!reply.accepted !== (request.operation === 'respond') ||
           !!reply.cancelled !== (request.operation === 'cancel') ||
+          (reply.interrupting !== undefined) !== (request.operation === 'interrupt') ||
           (reply.result && reply.origin !== request.origin)
         )
           return disconnected();
       }
       if (request.target) ui.endCallback(reply.id);
+      if (request.segments && reply.result) {
+        request.segments.push({output: reply.output, marks: reply.marks});
+        let output = '';
+        reply.marks = request.segments.flatMap(part => {
+          const at = output.length;
+          output += part.output;
+          return (part.marks ?? []).map(([start, end, warning]): Mark => [at + start, at + end, warning]);
+        });
+        reply.output = output;
+      }
       // A new plot comes only from code. A render belongs to a read.
       if (reply.result && (reply.result.plot != null) !== (request.operation === 'execute' && !!reply.image))
         return disconnected();
@@ -337,8 +410,23 @@ export function activate(context: vscode.ExtensionContext) {
     return startup.promise;
   }
 
+  // Stops the request R is evaluating. Rust refuses a finished request and an agent target it does not own.
+  async function interrupt(target: number, origin: 'user' | 'agent') {
+    const reply = await dispatch({interrupt: target}, origin, 'interrupt');
+    if (reply.rejected) throw new Error(reply.rejected);
+  }
+  ui.interrupter = target => interrupt(target, 'user');
+  // Cancelling an agent tool call interrupts that call's own request.
+  function interruptOnCancel(origin: 'user' | 'agent', token?: vscode.CancellationToken) {
+    const target = id;
+    if (origin !== 'agent' || !token) return undefined;
+    return token.onCancellationRequested(() => {
+      if (pending.has(target)) void interrupt(target, 'agent').catch(() => undefined);
+    });
+  }
+
   function dispatch(
-    command: string | Query | ConsoleInput | ConsoleResponse | {wait: true},
+    command: string | Query | ConsoleInput | ConsoleResponse | {wait: true} | {interrupt: number},
     origin: 'user' | 'agent',
     operation: Operation,
     parsed?: () => void,
@@ -346,9 +434,14 @@ export function activate(context: vscode.ExtensionContext) {
   ) {
     const input = runtime?.stdin;
     if (!input || !session || !vscode.workspace.isTrusted) throw new Error('Start R in a trusted window first.');
-    if (input.writableNeedDrain || (operation === 'read' && pending.size >= readCapacity))
+    // A small targeted interrupt must be able to follow a large write immediately.
+    if (
+      (input.writableNeedDrain && operation !== 'interrupt') ||
+      (operation === 'read' && pending.size >= readCapacity)
+    )
       throw new Error('R request buffer full. Try again when the current request finishes.');
-    const request = JSON.stringify({v: protocolVersion, session, id: ++id, origin, command});
+    const pane = operation === 'execute' ? ui.plotPane : undefined;
+    const request = JSON.stringify({v: protocolVersion, session, id: ++id, origin, pane, command});
     const {promise, resolve, reject} = Promise.withResolvers<Reply>();
     pending.set(id, {operation, origin, resolve, reject, parsed, target});
     input.write(request + '\n');
@@ -356,17 +449,23 @@ export function activate(context: vscode.ExtensionContext) {
   }
 
   async function run(
-    command: string | Query | ConsoleInput,
+    input: string | Query | ConsoleInput,
     origin: 'user' | 'agent',
     token?: vscode.CancellationToken,
     source?: vscode.TextDocument,
-    sender?: vscode.WebviewPanel
+    sender?: vscode.WebviewPanel,
+    approvedSource?: number
   ): Promise<Reply> {
     const target = session;
+    const selection = typeof input === 'object' && 'console' in input && input.sourceLine !== undefined;
+    const fromSource = origin === 'agent' ? !!source : !!selection;
+    const {chunk: submittedChunk, ...sent} = selection ? input : {chunk: undefined};
+    const command = selection ? (ui.embedded ? (sent as ConsoleInput) : input.console) : input;
     const cancel = typeof command === 'object' && 'cancel' in command;
+    const forget = typeof command === 'object' && 'forget' in command;
     const consoleInput = typeof command === 'object' && 'console' in command;
     if (pending.size) {
-      if (cancel || busy()) throw new Error('R is busy. Nothing was queued.');
+      if (cancel || forget || busy()) throw new Error('R is busy. Nothing was queued.');
       if (typeof command === 'string' || consoleInput) {
         const version = source?.version;
         const turn = await dispatch({wait: true}, origin, 'wait');
@@ -375,6 +474,8 @@ export function activate(context: vscode.ExtensionContext) {
       }
     }
     if (session !== target || token?.isCancellationRequested) throw new Error('Cancelled or stale R session.');
+    if (approvedSource !== undefined && approvedSource !== ui.sourceId)
+      throw new Error('Source changed before execution. Review the current target again.');
     if (sender && !cancel && (!source || !ui.connected(sender, source)))
       throw new Error('The submitting tab closed or changed project.');
     // Releasing an orphaned prompt only drops a token in Rust. It never writes to R.
@@ -399,34 +500,81 @@ export function activate(context: vscode.ExtensionContext) {
       return reply;
     }
     if (typeof command !== 'string' && !consoleInput) {
-      const reply = await dispatch(command, origin, 'read');
+      const answer = dispatch(command, origin, forget ? 'forget' : 'read');
+      const cancellation = interruptOnCancel(origin, token);
+      const reply = await answer.finally(() => cancellation?.dispose());
       if (
         session !== target ||
-        project !== selectedProject() ||
-        !vscode.workspace.isTrusted ||
-        (source && (!belongsToSession(source) || (sender && !ui.connected(sender, source))))
+        // R has already dropped the plots of a confirmed removal, whatever changed since.
+        (!forget &&
+          (project !== selectedProject() ||
+            !vscode.workspace.isTrusted ||
+            (source && (!belongsToSession(source) || (sender && !ui.connected(sender, source))))))
       )
         throw new Error('Read target changed. Result withheld.');
       const failure = reply.rejected ?? reply.result.error;
       if (failure) throw new Error(failure);
       return reply;
     }
+    const declared = source && (selection || approvedSource !== undefined) ? frontMatter(source) : undefined;
+    if (source && declared !== undefined) {
+      const {version} = source;
+      const answer = dispatch({parameters: declared}, origin, 'define');
+      ui.setRunning(id);
+      ui.status('busy', label, session);
+      const cancellation = interruptOnCancel(origin, token);
+      try {
+        const reply = await answer.finally(() => cancellation?.dispose());
+        if (reply.output) ui.log({type: 'output', text: reply.output, marks: reply.marks});
+        const failure = reply.rejected ?? reply.result.error;
+        if (failure)
+          throw new Error('The parameters of the report could not be defined. The code did not run.\n' + failure);
+        if (
+          session !== target ||
+          source.version !== version ||
+          project !== selectedProject() ||
+          !vscode.workspace.isTrusted ||
+          (sender && !ui.connected(sender, source)) ||
+          token?.isCancellationRequested ||
+          (approvedSource !== undefined && approvedSource !== ui.sourceId)
+        )
+          throw new Error('Source or session changed before execution. Review the current target again.');
+      } catch (error) {
+        if (session === target) ui.status('ready', label, session);
+        throw error;
+      }
+    }
     const start = performance.now();
     const text = typeof command === 'string' ? command : command.console;
+    // Results of a report's code also show under its chunk, in every view of that document.
+    let chunk: number | undefined;
     const accepted = () => {
       ui.log(entry, sender);
+      chunk = approvedSource === undefined ? submittedChunk : ui.sourceStart;
+      if (source && chunk !== undefined)
+        ui.showChunk(source, {type: 'chunkRun', id: entry.id, version: source.version, start: chunk}, sender);
+      ui.setRunning(entry.id);
       ui.status('busy', label, session);
     };
     const owner =
       consoleInput && sender && source && origin === 'user'
-        ? {owner: command.owner, panel: sender, doc: source}
+        ? {owner: command.owner, panel: sender, doc: source, sourceVersion: selection ? source.version : undefined}
         : undefined;
     const answer = dispatch(command, origin, 'execute', consoleInput ? accepted : undefined, owner);
-    const entry = {type: 'command', id, origin, text, started: new Date().toISOString(), status: 'running'} as const;
+    const entry = {
+      type: 'command',
+      id,
+      origin,
+      fromSource,
+      text,
+      started: new Date().toISOString(),
+      status: 'running'
+    } as const;
+    const cancellation = interruptOnCancel(origin, token);
     if (consoleInput) {
       ui.status('checking', label, session);
     } else accepted();
-    const reply = await answer;
+    const reply = await answer.finally(() => cancellation?.dispose());
     if (consoleInput && reply.rejected) {
       if (prompt !== undefined) await showPrompt(prompt);
       else ui.status('ready', label, session);
@@ -439,14 +587,23 @@ export function activate(context: vscode.ExtensionContext) {
     ui.finish(
       entry,
       reply.rejected ? 'rejected' : reply.result.error != null ? 'error' : 'completed',
-      Math.round(performance.now() - start)
+      Math.round(performance.now() - start),
+      reply.result
     );
     if (reply.rejected) {
       ui.status('ready', label, session);
       throw new Error(reply.rejected);
     }
-    if (reply.output) ui.log({type: 'output', text: reply.output});
+    if (reply.output) ui.log({type: 'output', text: reply.output, marks: reply.marks});
     if (reply.result.error) ui.log({type: 'error', text: reply.result.error});
+    if (source && chunk !== undefined)
+      ui.chunkResult(source, {
+        id: entry.id,
+        output: reply.output ?? '',
+        marks: reply.marks,
+        error: reply.result.error ?? undefined,
+        plots: [...(reply.result.pages ?? []), ...(reply.result.plot ? [reply.result.plot] : [])]
+      });
     try {
       ui.update(reply.result, reply.image, entry, source);
     } finally {
@@ -455,14 +612,15 @@ export function activate(context: vscode.ExtensionContext) {
     return reply;
   }
 
+  // Installation paths can name the user's folders, so they follow the Console like the working directory.
+  const rVersions = (sharedSurfaces?: string[]) =>
+    sharedSurfaces?.includes('console') ? ui.rInstalls().catch((error: Error) => error.message) : undefined;
+  // The object count a restart confirmation named, kept per session until the restart runs.
+  const confirmedCount = new Map<string, number>();
   function toolSession() {
     if (!settings().get('agentTools') || !session || !vscode.workspace.isTrusted || project !== selectedProject())
       throw new Error('Live R tools unavailable.');
-    const tab = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
-    if (
-      !(tab instanceof vscode.TabInputCustom && tab.viewType === 'r4vs.workbench' && belongsToSession(tab)) &&
-      !ui.viewerActive
-    )
+    if (!activeWorkbench() && !ui.viewerActive)
       throw new Error('Select the R workbench or Data Viewer in the original project.');
     return session;
   }
@@ -470,7 +628,7 @@ export function activate(context: vscode.ExtensionContext) {
     const shared = settings().get<string[]>('sharedSurfaces');
     if (!Array.isArray(shared) || !shared.includes(surface)) throw new Error('Sharing disabled for this surface.');
   }
-  function checkExecution(input: Execution): {code: string; doc?: vscode.TextDocument} {
+  function checkExecution(input: Execution): {code: string; doc?: vscode.TextDocument; whole?: boolean} {
     if (input.session !== toolSession() || input.revision !== ui.executionRevision || busy() || ui.awaitingInput)
       throw new Error('Busy or changed R session or plot. Refresh status and confirm the target again.');
     if (input.create !== undefined) {
@@ -493,6 +651,7 @@ export function activate(context: vscode.ExtensionContext) {
   type Inspect = {
     preview?: number;
     previewAction?: import('./preview').PreviewAction;
+    parameters?: import('./preview').Parameters;
     feedback?: number;
     fixDelimiter?: boolean;
     session: string;
@@ -519,12 +678,22 @@ export function activate(context: vscode.ExtensionContext) {
         input.source !== undefined ||
         input.feedback !== undefined ||
         input.fixDelimiter !== undefined ||
-        !input.previewAction ||
-        !['inspect', 'refresh', 'data', 'cancel', 'pause', 'resume', 'draft', 'reuse'].includes(input.previewAction) ||
+        !isPreviewAction(input.previewAction) ||
         !input.preview ||
         ui.report?.status.id !== input.preview
       )
         throw new Error('Missing or stale report. Refresh status and select the intended document.');
+      if (input.previewAction === 'parameters')
+        throw new Error('Read params in the document and pass parameters with html, pdf or word.');
+      if (
+        input.parameters !== undefined &&
+        (!isParameters(input.parameters) ||
+          !formatOf(input.previewAction) ||
+          documentKind(ui.report.doc.uri.path) !== 'markdown')
+      )
+        throw new Error('Pass parameters as an object with html, pdf or word of an .Rmd or .qmd document.');
+      if (!ui.report.accepts(input.previewAction))
+        throw new Error('This kind of document only compiles to PDF. Use pdf, inspect, open or cancel.');
     }
     if (input.feedback !== undefined || input.fixDelimiter !== undefined) {
       if (
@@ -571,31 +740,64 @@ export function activate(context: vscode.ExtensionContext) {
     shiny.invalidate();
   }
   type ShinyAction = {session: string; revision: number; action: 'start' | 'stop'};
+  const debugCommands = {continue: 'c', next: 'n', stepIn: 's', finish: 'f'};
+  type DebugAction = {
+    session: string;
+    stop: string;
+    action: keyof typeof debugCommands | 'inspect' | 'locals' | 'stack' | 'select';
+    frame?: number;
+  };
+  function debugActions(scope: Reply['scope']) {
+    const actions = ['inspect'];
+    if (!scope || scope.frame === 1) actions.push(...Object.keys(debugCommands));
+    if (scope && settings().get<string[]>('sharedSurfaces')?.includes('environment')) {
+      actions.push('stack', 'locals');
+      if (scope.frames.length > 1) actions.push('select');
+    }
+    return actions;
+  }
+  function checkDebug(input: DebugAction) {
+    checkSharing('console');
+    const target = ui.debugStop;
+    if (
+      input.session !== toolSession() ||
+      !target ||
+      target.stop !== input.stop ||
+      !debugActions(target.scope).includes(input.action) ||
+      (input.action === 'select'
+        ? !input.frame || !Number.isInteger(input.frame) || input.frame < 1 || input.frame > target.scope!.frames.length
+        : input.frame !== undefined)
+    )
+      throw new Error('Select the original paused Console and refresh session status.');
+    return target;
+  }
   type BuildRequest = {session: string; revision: number; action: string};
-  type PlotExport = {session: string; plot: number; format: PlotFormat; width: number; height: number; path: string};
-  // Resolve the export inside the open project. The plot must still be the one the user sees.
-  function checkPlotExport(input: PlotExport) {
+  type PlotRequest = {session: string; plot: number};
+  type PlotExport = PlotRequest & {
+    format: PlotFormat;
+    width: number;
+    height: number;
+    dpi?: number;
+    path: string;
+    open?: boolean;
+  };
+  function checkPlot(input: PlotRequest) {
     if (input.session !== toolSession() || busy() || ui.awaitingInput) throw new Error('Busy or stale R session.');
     checkSharing('plot');
     if (!ui.plotId || ui.plotId !== input.plot)
       throw new Error('Missing or changed plot. Refresh session status and confirm the intended target.');
+  }
+  // Resolve the export inside the open project. The plot must still be the one the user sees.
+  function checkPlotExport(input: PlotExport) {
+    checkPlot(input);
     if (!(input.format in plotFormats)) throw new Error('Use png, jpeg, tiff, svg or pdf.');
-    const size = checkPlotSize({width: input.width, height: input.height, scale: 1});
+    const size = checkPlotResolution(input.width, input.height, input.dpi);
     const folder = vscode.workspace.workspaceFolders?.[0]?.uri;
     if (!folder || typeof input.path !== 'string' || !input.path.trim() || path.isAbsolute(input.path))
       throw new Error('Give a file path relative to the project folder.');
     const parts = input.path.split(/[\\/]+/).filter(Boolean);
-    // Portable names only: no drive or stream colon, no reserved Windows device names.
-    if (
-      parts.some(
-        part => /[<>:"|?*\u0000-\u001f]|[. ]$/.test(part) || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(part)
-      )
-    )
-      throw new Error('Use a portable file name without : < > " | ? * or reserved names such as CON.');
+    checkPlotFile(parts, input.format);
     const file = vscode.Uri.joinPath(folder, ...parts);
-    const extensions = {png: ['.png'], jpeg: ['.jpg', '.jpeg'], tiff: ['.tif', '.tiff'], svg: ['.svg'], pdf: ['.pdf']};
-    if (!extensions[input.format].includes(path.extname(file.fsPath).toLowerCase()))
-      throw new Error(`End the file name with ${extensions[input.format].join(' or ')}.`);
     // Resolve links in the deepest existing folder, so a link inside the project cannot lead outside it.
     let parent = path.dirname(file.fsPath);
     while (!existsSync(parent)) parent = path.dirname(parent);
@@ -616,6 +818,33 @@ export function activate(context: vscode.ExtensionContext) {
     checkSharing('shiny');
     return shiny.target(input.action, input.revision);
   }
+  function removalTool(scope: 'selected' | 'history'): vscode.LanguageModelTool<PlotRequest> {
+    return {
+      prepareInvocation({input}) {
+        checkPlot(input);
+        const {title, detail} = ui.plotRemoval(scope);
+        return {
+          confirmationMessages: {
+            title,
+            message: new vscode.MarkdownString().appendText(detail)
+          }
+        };
+      },
+      async invoke({input}, token) {
+        checkPlot(input);
+        if (token.isCancellationRequested) throw new Error('Cancelled.');
+        const approval = approvalRevision;
+        // After dispatch cancellation cannot undo the removal. Reconcile the UI before withholding results.
+        await ui.removePlots(scope, input.plot, 'agent', async command => (await run(command, 'agent')).result);
+        if (approval !== approvalRevision || input.session !== toolSession() || token.isCancellationRequested)
+          throw new Error('Removal dispatched. Refresh session status before taking any further action.');
+        return toolResult({
+          removed: scope === 'history' ? 'history' : input.plot,
+          verification: 'Refresh session status and check the remaining page count.'
+        });
+      }
+    };
+  }
   shutdown = async () => {
     ui.closeReports();
     await stop();
@@ -632,6 +861,19 @@ export function activate(context: vscode.ExtensionContext) {
         invalidateApprovals();
     }),
     vscode.commands.registerCommand('r4vs.setupLayout', setupLayout),
+    vscode.commands.registerCommand('r4vs.clearPlots', async () => {
+      const doc = activeWorkbench();
+      const target = session;
+      const revision = ui.plotId;
+      if (!doc || !target || !revision || busy() || ui.awaitingInput || !vscode.workspace.isTrusted)
+        throw new Error('Select an idle, trusted R workbench with plots.');
+      const {title, detail} = ui.plotRemoval('history');
+      const answer = await vscode.window.showWarningMessage(title, {modal: true, detail}, 'Clear All');
+      if (answer !== 'Clear All') return;
+      if (session !== target || doc.toString() !== activeWorkbench()?.toString() || !vscode.workspace.isTrusted)
+        throw new Error('The original R workbench is no longer active.');
+      await ui.removePlots('history', revision, 'user', async command => (await run(command, 'user')).result);
+    }),
     vscode.commands.registerCommand('r4vs.openShortcuts', async () => {
       await vscode.commands.executeCommand('workbench.action.openApplicationSettingsJson', {
         revealSetting: {key: 'r4vs.rstudioBindings', edit: true}
@@ -655,40 +897,150 @@ export function activate(context: vscode.ExtensionContext) {
       await stop();
     }),
     vscode.lm.registerTool('r4vs_session_status', {
-      invoke: async () => {
+      invoke: async (_, token) => {
         const session = toolSession();
+        const approval = approvalRevision;
         // A build and a document preview run in their own processes, so their state is current
         // even while R is busy.
         const sharedSurfaces = settings().get<string[]>('sharedSurfaces');
+        const versions = ui.waitingFor ? undefined : await rVersions(sharedSurfaces);
         const packageBuild = sharedSurfaces?.includes('build') ? await build.refresh() : undefined;
+        // Discovery can outlive a permission change or a session switch. Read
+        // all live targets together after the last await.
+        if (token.isCancellationRequested || approval !== approvalRevision || session !== toolSession())
+          throw new Error('R session or sharing changed. Refresh session status.');
         const preview = sharedSurfaces?.includes('source') ? ui.report?.status : undefined;
-        if (ui.waitingFor)
-          return toolResult({session, busy: true, waitingFor: ui.waitingFor, build: packageBuild, preview});
+        if (ui.waitingFor) {
+          const target = sharedSurfaces?.includes('console') ? ui.debugStop : undefined;
+          const actions = target ? debugActions(target.scope) : undefined;
+          return toolResult({
+            session,
+            busy: true,
+            waitingFor: ui.waitingFor,
+            stop: target?.stop,
+            frame: actions?.includes('stack') ? target?.scope?.frame : undefined,
+            actions,
+            queuedChunks: sharedSurfaces?.includes('source') ? ui.queuedChunks : undefined,
+            build: packageBuild,
+            preview
+          });
+        }
         if (busy())
           return toolResult({
             session,
             busy: true,
             operations: [...pending.values()].map(({operation, origin}) => ({operation, origin})),
+            queuedChunks: sharedSurfaces?.includes('source') ? ui.queuedChunks : undefined,
+            // A restart is how a user leaves code that never returns, so it stays available.
+            rVersions: versions,
             build: packageBuild,
             preview
           });
-        const selected = ui.plotId ? ui.plotTarget() : undefined;
+        const plot = sharedSurfaces?.includes('plot') ? ui.plotId : undefined;
+        const selected = plot ? ui.plotTarget() : undefined;
+        const chunk = sharedSurfaces?.includes('source')
+          ? ui.currentChunk(sharedSurfaces.includes('console'))
+          : undefined;
         return toolResult({
           session,
           revision: ui.executionRevision,
           busy: false,
-          view: ui.viewId,
-          plot: ui.plotId,
+          view: sharedSurfaces?.includes('data') ? ui.viewId : undefined,
+          rVersions: versions,
+          workingDirectory: sharedSurfaces?.includes('console') ? ui.workingDirectory : undefined,
+          // R can no longer read its folder, for example after it was removed.
+          workingDirectoryStale: sharedSurfaces?.includes('console') ? ui.workingDirectoryStale : undefined,
+          directoryChoices: sharedSurfaces?.includes('console')
+            ? ui.directoryChoices(sharedSurfaces.includes('source'))
+            : undefined,
+          plot,
           shiny: sharedSurfaces?.includes('shiny') ? shiny.status() : undefined,
           build: packageBuild,
-          source: sharedSurfaces?.includes('source') ? ui.sourceId : undefined,
+          source: sharedSurfaces?.includes('source') && !chunk ? ui.sourceId : undefined,
+          chunk,
+          caret: sharedSurfaces?.includes('source') ? ui.caret : undefined,
           feedback: sharedSurfaces?.includes('source') ? ui.feedbackStatus : undefined,
           preview,
           page: selected?.page,
           total: selected?.total,
-          drawingCodeAvailable: !!selected?.code,
+          drawingCodeAvailable: selected && !!selected.code,
           sharedSurfaces
         });
+      }
+    }),
+    vscode.lm.registerTool<{session: string; path?: string}>('r4vs_restart_session', {
+      async prepareInvocation({input}) {
+        if (toolSession() !== input.session) throw new Error('The R session changed. Refresh status.');
+        const {version} = ui.restartTarget(input);
+        // The confirmation names this count, so the restart refuses a different one.
+        confirmedCount.set(input.session, ui.objectCount);
+        return {
+          confirmationMessages: {
+            title: version ? `Restart R in R ${version}?` : 'Restart R?',
+            message: new vscode.MarkdownString().appendText(
+              `${label}\nEnds this R session and starts a new one in the same project. ${ui.objectCount ? `Removes ${ui.objectCount} ${ui.objectCount === 1 ? 'object' : 'objects'} from Global Environment and unloads packages.` : 'Unloads packages.'} Running code, a Shiny app and a package build stop. This can't be undone.` +
+                (version ? `\nR ${version} becomes the R that R4VS starts.` : '')
+            )
+          }
+        };
+      },
+      async invoke({input}) {
+        if (toolSession() !== input.session) throw new Error('The R session changed. R was not restarted.');
+        const count = confirmedCount.get(input.session);
+        confirmedCount.delete(input.session);
+        await restart(ui.restartTarget({...input, count}).rPath);
+        // Copilot verifies the new session and its empty Environment through status.
+        return toolResult({restarted: true, session, version: label.split('  ·')[0]});
+      }
+    }),
+    vscode.lm.registerTool<DebugAction>('r4vs_debug', {
+      prepareInvocation({input}) {
+        const target = checkDebug(input);
+        const frame = target.scope?.frame;
+        const message =
+          input.action === 'stack'
+            ? 'Share function names, available call-site lines and the executed Source version for all frames. No arguments or local values.'
+            : input.action === 'locals'
+              ? 'Share every binding name, kind and available plain scalar display value in frame #' +
+                frame +
+                '. This may include private values. Larger objects are described by name and kind only.'
+              : input.action === 'select'
+                ? 'Show frame #' +
+                  input.frame +
+                  ' in Environment. Execution stays paused. Sharing the locals requires separate approval.'
+                : input.action === 'inspect'
+                  ? 'Share all Console output since the previous debugger stop or start of this command. It may include private values.'
+                  : 'Run ' +
+                    debugCommands[input.action] +
+                    ' in the R browser. This can resume project code with your account permissions. Output stays local.';
+        return {
+          confirmationMessages: {
+            title: 'R debugger · ' + input.action,
+            message: new vscode.MarkdownString().appendText(message)
+          }
+        };
+      },
+      async invoke({input}, token) {
+        const target = checkDebug(input);
+        if (token.isCancellationRequested) throw new Error('Cancelled.');
+        if (input.action === 'inspect') return toolResult({stop: input.stop, output: target.output});
+        if (input.action === 'stack')
+          return toolResult({
+            stop: input.stop,
+            frame: target.scope!.frame,
+            frames: target.scope!.frames,
+            sourceVersion: target.sourceVersion,
+            sourceChanged: target.sourceChanged
+          });
+        if (input.action === 'locals')
+          return toolResult({
+            stop: input.stop,
+            frame: target.scope!.frame,
+            bindings: target.scope!.objects,
+            scope: 'Selected call only. The R browser can evaluate lazy arguments in a different environment.'
+          });
+        await target.send(input.action === 'select' ? input.frame! : debugCommands[input.action]);
+        return toolResult({delivered: true, instruction: 'Refresh session status to verify progress.'});
       }
     }),
     vscode.lm.registerTool<ShinyAction>('r4vs_shiny', {
@@ -766,6 +1118,8 @@ export function activate(context: vscode.ExtensionContext) {
         });
       }
     }),
+    vscode.lm.registerTool('r4vs_remove_plot', removalTool('selected')),
+    vscode.lm.registerTool('r4vs_clear_plots', removalTool('history')),
     vscode.lm.registerTool<PlotExport>('r4vs_export_plot', {
       async prepareInvocation({input}) {
         const {target, size, file, relative} = checkPlotExport(input);
@@ -778,8 +1132,9 @@ export function activate(context: vscode.ExtensionContext) {
             title: `Save the selected plot as ${plotFormats[input.format]}?`,
             message: new vscode.MarkdownString().appendText(
               `${label} · Plot ${target.page} of ${target.total}\n` +
-                `${size.width} × ${size.height} px → ${relative}${exists ? '\nReplaces the existing file.' : ''}\n` +
-                'R redraws the plot into this file. No image is shared with Copilot.'
+                `${size.width} × ${size.height} px · ${Math.round(size.scale * 96)} dpi → ${relative}${exists ? '\nReplaces the existing file.' : ''}\n` +
+                'R redraws the plot into this file. No image is shared with Copilot.' +
+                (input.open ? '\nOpens the file in the Source pane.' : '')
             )
           }
         };
@@ -798,7 +1153,16 @@ export function activate(context: vscode.ExtensionContext) {
         );
         if (approval !== approvalRevision || session !== input.session)
           throw new Error('The session changed during export. Refresh status before taking any further action.');
-        return toolResult({...result, path: relative});
+        // The file is saved either way, so a tab that cannot open is reported, not thrown.
+        let opened: true | string | undefined;
+        if (input.open === true)
+          try {
+            ui.showFile(file);
+            opened = true;
+          } catch (error) {
+            opened = error instanceof Error ? error.message : String(error);
+          }
+        return toolResult({...result, path: relative, opened});
       }
     }),
     vscode.lm.registerTool<Inspect>('r4vs_inspect', {
@@ -817,25 +1181,43 @@ export function activate(context: vscode.ExtensionContext) {
           if (input.previewAction) {
             const report = ui.report!;
             const action = input.previewAction;
+            const format = formatOf(action);
+            const kind = documentKind(report.doc.uri.path);
+            const files =
+              kind === 'sweave'
+                ? 'Runs all code, then TeX. Writes the .tex, .pdf and figure files beside the document, replaces earlier ones and opens the PDF. No output is shared by this action.'
+                : 'Runs TeX and no R code. Writes the .pdf file beside the document, replaces an earlier one and opens it. No output is shared by this action.';
             const message = new vscode.MarkdownString().appendText(
               report.doc.uri.fsPath +
                 ' · version ' +
                 report.doc.version +
                 '\n' +
-                (action === 'data'
-                  ? 'Run the saved document in a clean R process with your permissions, including file and network access. No output is shared by this action.'
-                  : action === 'inspect'
-                    ? (report.status.artifact
-                        ? 'Share the entire preview from version ' +
-                          report.status.artifactVersion +
-                          ' including embedded figures, code, results and any rendering error. '
-                        : 'Share any rendering error. ') + (report.status.stale ? 'This preview is stale.' : '')
-                    : 'Viewer action · ' + action + '. This does not execute document code.')
+                (format
+                  ? 'Run the saved document in a clean process with your permissions, including file and network access. ' +
+                    (kind === 'markdown'
+                      ? 'Writes the ' +
+                        format +
+                        ' file beside the document or in the project output folder, replaces an earlier one and opens it. No output is shared by this action.'
+                      : files) +
+                    (input.parameters
+                      ? '\nParameters for this run: ' + JSON.stringify(input.parameters, undefined, 2)
+                      : '')
+                  : action === 'data'
+                    ? 'Run the saved document in a clean R process with your permissions, including file and network access. No output is shared by this action.'
+                    : action === 'inspect'
+                      ? (report.status.artifact
+                          ? 'Share the entire preview from version ' +
+                            report.status.artifactVersion +
+                            ' including embedded figures, code, results and any rendering error. '
+                          : 'Share any rendering error. ') + (report.status.stale ? 'This preview is stale.' : '')
+                      : 'Viewer action · ' + action + '. This does not execute document code.')
             );
             return {
               confirmationMessages: {
                 title:
-                  action === 'data' ? 'Execute this report in a separate R process?' : 'Allow report preview action?',
+                  format || action === 'data'
+                    ? 'Execute this report in a separate R process?'
+                    : 'Allow report preview action?',
                 message
               }
             };
@@ -858,10 +1240,10 @@ export function activate(context: vscode.ExtensionContext) {
               }
             };
           }
-          const {code, lines} = ui.sourceTarget(input.source);
+          const {code, lines, whole} = ui.sourceTarget(input.source);
           return {
             confirmationMessages: {
-              title: 'Share the selected Source code with Copilot?',
+              title: whole ? 'Share this entire R chunk with Copilot?' : 'Share the selected Source code with Copilot?',
               message: new vscode.MarkdownString()
                 .appendText(label + ' · Selected lines: ' + lines + '\n')
                 .appendCodeblock(code, 'r')
@@ -928,7 +1310,7 @@ export function activate(context: vscode.ExtensionContext) {
           if (input.previewAction) {
             const report = ui.report!;
             const approval = approvalRevision;
-            const result = await report.act(input.previewAction, true);
+            const result = await report.act(input.previewAction, true, input.parameters);
             if (
               token.isCancellationRequested ||
               approval !== approvalRevision ||
@@ -995,14 +1377,24 @@ export function activate(context: vscode.ExtensionContext) {
     }),
     vscode.lm.registerTool<Execution>('r4vs_execute', {
       prepareInvocation({input}) {
-        const {code} = checkExecution(input);
+        const {code, whole, doc} = checkExecution(input);
+        const declared = doc && frontMatter(doc);
         const selected = ui.plotId ? ui.plotTarget() : undefined;
+        const message = new vscode.MarkdownString();
+        if (declared)
+          message
+            .appendText(
+              'Without a params of your own, defines it from the top of the report first. That runs any code written there:'
+            )
+            .appendCodeblock(declared, 'yaml');
         return {
           confirmationMessages: {
-            title: input.create
-              ? 'Create ' + input.create + ' in the live R Environment?'
-              : 'Run R with your account permissions?',
-            message: new vscode.MarkdownString()
+            title: whole
+              ? 'Run the entire chunk in the live R session?'
+              : input.create
+                ? 'Create ' + input.create + ' in the live R Environment?'
+                : 'Run R with your account permissions?',
+            message: message
               .appendText(
                 label +
                   (selected ? ' · Plot ' + selected.page + ' of ' + selected.total : '') +
@@ -1018,7 +1410,7 @@ export function activate(context: vscode.ExtensionContext) {
       async invoke({input}, token) {
         const {code, doc} = checkExecution(input);
         const approval = approvalRevision;
-        const reply = await run(code, 'agent', token, doc);
+        const reply = await run(code, 'agent', token, doc, undefined, input.source);
         if (doc && input.source !== ui.sourceId)
           throw new Error('R already ran. Source changed. Refresh status and inspect the result separately.');
         if (token.isCancellationRequested || approval !== approvalRevision || input.session !== toolSession())

@@ -4,6 +4,8 @@ Snapshot 2026-12-14. Exact resolved trees are [Cargo.lock](../Cargo.lock) and [p
 
 ## Prototype inputs
 
+Plot history uses the [experimental mutable hash table in R utils](https://stat.ethz.ch/R-manual/R-devel/library/utils/html/hashtab.html) when exported by the installed R. Tested with R 4.4.2 on Windows. Older installations without it keep environment storage and retain symbols for removed plot IDs. Verify both paths across supported R versions before release.
+
 | Component | Role | Evidence and constraints |
 | --- | --- | --- |
 | Stable Rust 1.100.1, Cargo and MSVC | Local Windows build | No Rust needed at end-user runtime once binaries are packaged |
@@ -17,7 +19,8 @@ Snapshot 2026-12-14. Exact resolved trees are [Cargo.lock](../Cargo.lock) and [p
 | serde-wasm-bindgen 0.6.5 | Typed webview messages | MIT |
 | @xterm/xterm 6.0.0, @xterm/addon-fit 0.11.0 | Terminal rendering in the workbench webview, loaded from node_modules | MIT per installed package.json. Ships in the VSIX, so include notices |
 | TypeScript 5.9.3, @types/node 22.15.30, @types/vscode 1.140.0 | Dev only | Includes native tool image results. Host manifest requires 1.142+. Verify bundled output and notices separately |
-| [Biome](https://biomejs.dev/formatter/) 2.6.11 | Formats TypeScript, JavaScript and CSS in `extension/` | Dev only. MIT OR Apache-2.0. One native binary per platform, no transitive dependencies. Formatter only, linter off. `npm --prefix extension run format` rewrites, `check:pr` verifies. No Biome code in the extension |
+| [Prettier](https://prettier.io/) 3.10.3 | Formats JavaScript, TypeScript, HTML, CSS, JSON and YAML | Dev only. MIT. Locked in `extension/package-lock.json`. No transitive npm dependencies or packaged formatter code. |
+| [styler](https://styler.r-lib.org/) 1.11.0 (locally tested version) | Formats R code and Quarto fixtures | Dev only. MIT. CRAN package with dependencies. Line-break scope preserves tokens and validates the parsed expression. No formatter code in the shipped runtime. |
 | [Playwright Test](https://playwright.dev/docs/test-snapshots) 1.59.1 | Local browser checks and pixel comparisons of built Wasm | Dev only. Apache-2.0 for the runner, Playwright and core. Optional macOS fsevents is MIT. Matching Chromium is installed separately. No browser in the extension |
 | [R](https://www.r-project.org/about.html) 4.4.2 + jsonlite 1.8.9 | User-installed R and the session protocol codec | R GPL, jsonlite local DESCRIPTION MIT + file LICENSE. The local VSIX stages jsonlite with its license as a private fallback. Verify native binaries, bundled components and notices for each target before release. The viewer links the installed R runtime |
 | [ragg](https://ragg.r-lib.org/) 1.5.2 with systemfonts 1.3.2 and textshaping 1.0.5 | In-memory plot capture and PNG, JPEG and TIFF export in the user's R | User-installed. MIT + file LICENSE for all three. Without ragg, Plots shows an install command and never installs it. Bundling per target is open |
@@ -26,7 +29,9 @@ Snapshot 2026-12-14. Exact resolved trees are [Cargo.lock](../Cargo.lock) and [p
 | Optional devtools 2.5.1 | Build pane Test, Check and Document in a separate R process, and Load All in the selected session | User-installed. Local DESCRIPTION reports MIT + file LICENSE. Without devtools the Build pane asks for install.packages("devtools") |
 | png 0.18.1 with fdeflate, flate2, miniz_oxide, crc32fast, simd-adler32, adler2 and bitflags | Rust encodes plot pixels borrowed from R | MIT or Apache-2.0. miniz_oxide also offers Zlib. Verify notices before shipment |
 | [@vscode/vsce](https://github.com/microsoft/vscode-vsce) 4.1.1 | Local VSIX packaging only | Microsoft CLI, MIT. Installed separately. Neither the CLI nor its dependencies ship in the extension |
+| [hayro](https://github.com/LaurenzV/hayro) 0.10.0 with `embed-fonts`, and [tiff](https://github.com/image-rs/image-tiff) 0.11.3 | `r4vs-runtime --file` draws a saved PDF or TIFF plot for the Source pane in its own process | Locked Cargo metadata: hayro, its hayro-* crates, vello_cpu, vello_common, kurbo, peniko, fearless_simd, skrifa, read-fonts and font-types Apache-2.0 OR MIT; tiff MIT; weezl MIT OR Apache-2.0; zune-jpeg MIT OR Apache-2.0 OR Zlib; yoke Unicode-3.0. `embed-fonts` ships replacement fonts for PDFs that do not embed theirs, as R's `pdf()` fallback without cairo writes. Verify those font licences and notices before release. The runtime grew from 1.2 MB to 8.2 MB, see [P21](PERFORMANCE.md) |
 | [Viewer library](../runtime/view.c) | C and Rust static library using existing Rayon | Linked against R.dll using matching headers on Windows x64. Review platform ABIs, R linkage and distribution obligations before shipping |
+| [SQLite progress handler](https://sqlite.org/c3ref/progress_handler.html) | Windows SDK winsqlite3ext.h or Unix sqlite3ext.h, SQLite public domain interface | The selected RSQLite connection supplies the function table. No SQLite engine linked or bundled. Check each SDK and driver before release. |
 | Original SVG | Workbench icons | No copied RStudio images or bundled fonts |
 
 ## Evaluate before adding code

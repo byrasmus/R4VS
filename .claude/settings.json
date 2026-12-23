@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": ["Read(./extension/node_modules/@types/vscode/**)"],
+    "ask": [
+      "Read(./extension/node_modules/**)",
+      "Read(./target/**)",
+      "Read(./extension/out/**)",
+      "Read(./.local/cargo/**)",
+      "Read(./.local/rustup/**)"
+    ]
+  }
+}

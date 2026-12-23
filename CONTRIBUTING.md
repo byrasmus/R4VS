@@ -13,11 +13,11 @@ Thank you for your interest in R4VS. The project is an early engineering preview
 
 ## Build from source
 
-You need stable Rust with Cargo, the platform linker and the `wasm32-unknown-unknown` target, wasm-bindgen CLI 0.2.130, Node.js 24 with npm, Microsoft VS Code 1.142 or later, and R with the `jsonlite` package. The wasm-bindgen CLI must match the version pinned in [the workbench manifest](workbench/Cargo.toml).
+You need stable Rust with Cargo, the platform linker and the `wasm32-unknown-unknown` target, wasm-bindgen CLI 0.2.130, Node.js 24.2 or later with npm, Microsoft VS Code 1.142 or later, and R with the `jsonlite` package. The wasm-bindgen CLI must match the version pinned in [the workbench manifest](workbench/Cargo.toml).
 
 1. Install R. The runtime searches PATH, then the location registered by the R installer on Windows. To use another version, set an absolute executable path in the machine setting `r4vs.rPath`.
 2. Check that `Rscript --vanilla -e "library(jsonlite)"` succeeds. Install missing packages yourself in the intended R library. The extension never changes it.
-3. Build from the repository root. The data viewer library is compiled against the matching 64-bit R headers and R shared library. Use the matching MSVC Build Tools on Windows or `R CMD SHLIB` on Unix (untested so far). Put `Rscript` and `R` on PATH or set `R_HOME`. The build places the runtime and viewer library together in `extension/out`.
+3. Build from the repository root. The data viewer library is compiled against the matching 64-bit R headers and R shared library. Use MSVC Build Tools with Windows SDK (winsqlite3ext.h) on Windows or `R CMD SHLIB` with SQLite development headers (sqlite3ext.h) on Unix (untested so far). Put `Rscript` and `R` on PATH or set `R_HOME`. The build places the runtime and viewer library together in `extension/out`.
 
 ```sh
 npm --prefix extension ci --ignore-scripts
@@ -61,7 +61,7 @@ try {
     $installed = @(Get-ChildItem "$preview/extensions" -Directory -Filter 'r4vs-local.r4vs-*')
     if ($installed.Count -ne 1) { throw 'Expected one installed R4VS preview' }
     $env:R4VS_INSTALLED = $installed[0].FullName
-    node --test --test-name-pattern "installed preview" extension/tests/session.test.cjs
+    node --test --test-name-pattern "installed preview" extension/tests/session.test.mts
     if ($LASTEXITCODE) { throw 'Installed preview check failed' }
 } finally {
     $env:R4VS_INSTALLED = $previous
@@ -80,7 +80,9 @@ git fetch origin main
 npm --prefix extension run check:pr
 ```
 
-The check requires the branch to contain the fetched main commit. It checks the complete diff, including staged files. Prose changes need a separate link and rendering review. Code runs Rust and Biome formatting (`npm --prefix extension run format` fixes it), native and Wasm Clippy, workspace tests and TypeScript compilation. Workbench-only changes run Playwright, runtime source changes run the R group, and shared or unfamiliar changes run both in parallel. The check builds in temporary storage using Cargo's cache and leaves the running extension alone. R tests require jsonlite, ggplot2, shiny and local loopback access. UI tests require Playwright Chromium and the reviewed local baselines.
+The check requires the branch to contain the fetched main commit. It checks the complete diff, including staged files. Prose changes need a separate link and rendering review. Code runs rustfmt, Prettier and styler formatting checks, native and Wasm Clippy, workspace tests and TypeScript compilation. Workbench-only changes run Playwright, runtime source changes run the R group, and shared or unfamiliar changes run both in parallel. The check builds in temporary storage using Cargo's cache and leaves the running extension alone. R tests require jsonlite, ggplot2, shiny and local loopback access. UI tests require Playwright Chromium and the reviewed local baselines.
+
+Install the Rust `rustfmt` component and the R package `styler` (`install.packages("styler")`) alongside the extension development dependencies. With Cargo and Rscript available, run `npm --prefix extension run format` to format Rust, JavaScript, TypeScript, HTML, CSS, JSON, YAML and R source, including Quarto fixtures. Run `npm --prefix extension run format:check` to verify formatting without writing files. Styler preserves R tokens and checks the parsed expression. The formatters run on repository source and exclude ignored files. VS Code formats web sources and Rust on save when the recommended Prettier and rust-analyzer extensions are installed.
 
 The [Check workflow](.github/workflows/check.yml) runs the same command automatically on every pull request to `main` on Windows x64, and `main` requires it to pass before merge. It skips the pixel comparisons, which need the local baselines. Record the printed base and tree in the PR. Before merging, refresh main and verify the base and the PR commit's tree still match. Use `git rev-parse HEAD^{tree}` on the checked-out PR commit. Repeat the check if either changed. This local result does not cover Extension Host, live Copilot, visual review in VS Code, installation or other platforms. Complete the applicable checks separately.
 

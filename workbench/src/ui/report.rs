@@ -1,7 +1,16 @@
 use super::*;
+use crate::source::Kind;
+
+#[derive(Deserialize)]
+struct Written {
+    name: String,
+    version: u32,
+}
 
 #[derive(Deserialize)]
 pub(super) struct Preview {
+    #[serde(rename = "version")]
+    document: Option<u32>,
     name: String,
     #[serde(rename = "artifactVersion")]
     version: Option<u32>,
@@ -10,7 +19,12 @@ pub(super) struct Preview {
     running: bool,
     saved: bool,
     data: bool,
+    #[serde(default)]
+    asking: bool,
     stale: bool,
+    // The file being written, then the latest one written.
+    format: Option<String>,
+    file: Option<Written>,
     kind: Option<String>,
     html: Option<String>,
     error: Option<String>,
@@ -18,7 +32,7 @@ pub(super) struct Preview {
 
 // Template contents are inert, including network resources. Only move plain
 // document structure, MathML and embedded raster figures into the live view.
-fn page(html: &str) {
+fn draw(html: &str) {
     let paper = el("paper");
     let template: web_sys::HtmlTemplateElement = paper
         .owner_document()
@@ -121,35 +135,97 @@ fn page(html: &str) {
 }
 
 impl Preview {
-    pub(super) fn show(self, pending: bool) {
-        el("render-label").set_inner_text(if self.name.to_ascii_lowercase().ends_with(".rmd") {
+    // A new chunk option becomes a #| line in Quarto, as RStudio writes it.
+    pub(super) fn quarto(&self) -> bool {
+        self.name.to_ascii_lowercase().ends_with(".qmd")
+    }
+
+    pub(super) fn show(self, pending: bool, kind: Kind) {
+        let page = kind == Kind::Markdown;
+        let label = if !page {
+            "Compile PDF"
+        } else if self.name.to_ascii_lowercase().ends_with(".rmd") {
             "Knit"
         } else {
             "Render"
-        });
+        };
+        el("render-label").set_inner_text(label);
+        el("auto-label").set_inner_text(&format!("{label} on save"));
+        disabled("source-save", self.saved);
         field("preview-auto").set_checked(self.auto);
-        select_box("preview-mode").set_value(if self.reuse { "reuse" } else { "draft" });
-        disabled("preview-mode", pending || self.running || !self.saved);
-        disabled("preview-data", pending || !self.saved);
-        el("preview-data").set_hidden(self.running);
+        let busy = pending || self.running || !self.saved;
+        for (id, current) in [
+            ("preview-draft", !self.reuse),
+            ("preview-reuse", self.reuse),
+        ] {
+            el(id)
+                .set_attribute("aria-checked", if current { "true" } else { "false" })
+                .unwrap();
+            disabled(id, busy);
+        }
+        disabled("preview-data", busy);
+        // A file saves the document first, like the button.
+        for id in [
+            "preview-html",
+            "preview-pdf",
+            "preview-word",
+            "preview-parameters",
+        ] {
+            disabled(id, self.running && self.data);
+        }
+        el("format-title").set_inner_text(&format!("{label} to a file"));
+        el("parameters-label").set_inner_text(&format!("{label} with Parameters…"));
+        let open = el("preview-open");
+        open.set_hidden(self.file.is_none() || self.running);
+        if let Some(file) = &self.file {
+            let old = self.document.is_some_and(|version| version != file.version);
+            let title = if old {
+                "Open the file from an earlier version"
+            } else {
+                "Open the file"
+            };
+            open.set_attribute("title", title).unwrap();
+            open.last_element_child()
+                .unwrap()
+                .set_text_content(Some(&file.name));
+        }
         el("preview-cancel").set_hidden(!self.running);
         disabled("preview-refresh", self.data);
+        if !page && (self.running || self.error.is_some() || self.file.is_some()) {
+            el("viewer-empty").set_hidden(true);
+            el("report-view").set_hidden(false);
+        }
         if let Some(html) = self.html {
-            page(&html);
+            draw(&html);
         }
         let status = el("preview-state");
+        let stale = format!("{label} to update");
         let text = if self.running {
-            if self.data {
+            if let Some(format) = self.format.as_deref() {
+                match format {
+                    "html" => "Writing HTML…",
+                    "pdf" => "Writing PDF…",
+                    _ => "Writing Word…",
+                }
+            } else if self.data {
                 "Running in clean R…"
+            } else if self.asking {
+                "Reading parameters…"
             } else {
                 "Rendering…"
             }
         } else if self.error.is_some() {
-            "Preview stopped"
+            if page {
+                "Preview stopped"
+            } else {
+                "Compile failed"
+            }
         } else if !self.saved {
             "Unsaved changes"
         } else if self.stale {
-            "Render to update"
+            stale.as_str()
+        } else if !page {
+            "PDF written"
         } else {
             match self.kind.as_deref() {
                 Some("data") => "Updated · clean R",
@@ -173,29 +249,226 @@ impl Preview {
     }
 }
 
-pub(super) fn open() {
+pub(super) fn open(kind: Kind) {
     el("desk").class_list().add_1("literate").unwrap();
-    el("report-controls").set_hidden(false);
-    el("viewer-empty").set_hidden(true);
-    el("report-view").set_hidden(false);
+    // Each chunk carries its own Run button and Render handles the document.
+    el("execute").set_hidden(true);
     area("script")
         .set_attribute("aria-label", "Report source")
         .unwrap();
-    select("viewer");
+    el("section-tools").set_hidden(false);
+    el("chunk-tools").set_hidden(kind == Kind::Latex);
+    // Sweave and LaTeX have neither a preview nor chunks in other languages.
+    el("report-controls").set_hidden(false);
+    if kind == Kind::Markdown {
+        el("viewer-empty").set_hidden(true);
+        el("report-view").set_hidden(false);
+        select("viewer");
+    } else {
+        for id in [
+            "chunk-more",
+            "render-more",
+            "auto-choice",
+            "page-zoom",
+            "paper-scroll",
+        ] {
+            el(id).set_hidden(true);
+        }
+        el("render-icon").set_attribute("href", "#i-pdf").unwrap();
+        el("preview-refresh")
+            .set_attribute(
+                "title",
+                if kind == Kind::Sweave {
+                    "Save, run all code, replace the .tex and .pdf files and open the PDF (Ctrl+Shift+K)"
+                } else {
+                    "Save, replace the PDF and open it (Ctrl+Shift+K)"
+                },
+            )
+            .unwrap();
+    }
 }
 
 pub(super) fn refresh() {
-    if el("preview-refresh").has_attribute("disabled") {
-        return;
+    if !el("preview-refresh").has_attribute("disabled") {
+        let page = UI.with_borrow(|ui| ui.source.kind == Kind::Markdown);
+        request(if page { "refresh" } else { "pdf" });
     }
+}
+
+// Follows the edits still on their way to the host, which then saves.
+fn request(action: &'static str) {
     select("viewer");
     UI.with_borrow_mut(|ui| {
         if ui.pending {
             el("preview-state").set_inner_text("Waiting for edits…");
         }
-        ui.save = Some(Action::Preview { action: "refresh" });
+        ui.save = Some(Action::Preview { action });
         ui.sync_edit();
     });
+}
+
+// The caret as a byte in the draft.
+fn caret(ui: &Ui) -> (usize, usize) {
+    let (start, end) = assistance::selection();
+    (ui.source.byte(start), ui.source.byte(end))
+}
+
+pub(super) fn run_above(chunk: Option<u32>) {
+    show("console");
+    UI.with_borrow_mut(|ui| {
+        let at = chunk.map_or_else(|| caret(ui).0, |start| ui.source.byte(start));
+        // The chunk holding the caret is not above it.
+        let end = ui.source.code(at, at).map_or(at, |body| body.start);
+        let above: Vec<_> = ui.source.evaluated(0..end).collect();
+        ui.run_chunks(above);
+    });
+}
+
+pub(super) fn run_below() {
+    show("console");
+    UI.with_borrow_mut(|ui| {
+        let at = caret(ui).0;
+        // The chunk holding the caret is not below it either, also from its first line.
+        let from = ui.source.block(at).map_or(at, |block| block.end);
+        let below: Vec<_> = ui.source.evaluated(from..ui.source.text.len()).collect();
+        ui.run_chunks(below);
+    });
+}
+
+pub(super) fn run_all() {
+    show("console");
+    UI.with_borrow_mut(|ui| {
+        let all: Vec<_> = ui.source.evaluated(0..ui.source.text.len()).collect();
+        ui.run_chunks(all);
+    });
+}
+
+pub(super) fn run_next() {
+    show("console");
+    let row = UI.with_borrow_mut(|ui| {
+        let from = caret(ui).0 + 1;
+        let next = ui.source.evaluated(from..ui.source.text.len()).next();
+        let Some(start) = next else {
+            el("state").set_inner_text("No R chunks below");
+            return None;
+        };
+        ui.run_chunks([start])
+            .then(|| ui.source.row(ui.source.byte(start as u32)))
+    });
+    if let Some(row) = row {
+        assistance::jump(row, 0);
+    }
+}
+
+pub(super) fn insert_chunk(language: &str) {
+    let editor = area("script");
+    focus("script");
+    let (start, _) = assistance::selection();
+    let Some((text, caret)) = UI.with_borrow(|ui| {
+        let (from, to) = caret(ui);
+        ui.source.new_chunk(from, to, language)
+    }) else {
+        let latex = UI.with_borrow(|ui| ui.source.kind == Kind::Latex);
+        el("state").set_inner_text(if latex {
+            "A LaTeX file has no R chunks"
+        } else {
+            "Place the cursor in text or in an R chunk"
+        });
+        return;
+    };
+    if type_text(&editor, &text, "insert a chunk") {
+        // Everything before the caret in the new text is ASCII.
+        let at = start + caret as u32;
+        editor.set_selection_range(at, at).unwrap();
+    }
+}
+
+pub(super) fn section(down: bool) {
+    let row = UI.with_borrow(|ui| {
+        let row = ui.source.row(caret(ui).0);
+        ui.source.section(row, down)
+    });
+    if let Some(row) = row {
+        assistance::jump(row, 0);
+    }
+}
+
+pub(super) fn toggle_outline() {
+    let show = el("outline").hidden();
+    el("outline").set_hidden(!show);
+    el("editor")
+        .class_list()
+        .toggle_with_force("outlined", show)
+        .unwrap();
+    el("outline-toggle")
+        .set_attribute("aria-pressed", if show { "true" } else { "false" })
+        .unwrap();
+    UI.with_borrow_mut(Ui::draw_outline);
+}
+
+fn open_sections() {
+    let list = el("section-menu");
+    if list.hidden() {
+        let html = UI.with_borrow(|ui| {
+            let at = ui.source.byte(assistance::selection().0);
+            let here = ui.source.section_at(at).map(|(row, _)| row);
+            let mut html = String::new();
+            for (row, level, title) in ui.source.sections() {
+                let current = if Some(row) == here { " aria-current='location'" } else { "" };
+                let title = escape(&title);
+                write!(html, "<button role='menuitem' class='level-{level}' data-row='{row}'{current}>{title}</button>").unwrap();
+            }
+            html
+        });
+        list.set_inner_html(&html);
+    }
+    source_menu("section-menu", "caret-section");
+    if let Ok(Some(item)) = list.query_selector("[aria-current]") {
+        let _ = item.unchecked_into::<HtmlElement>().focus();
+    }
+}
+
+impl Ui {
+    // The line, column and section or chunk of the caret, like RStudio's status bar.
+    pub(super) fn draw_place(&self) {
+        let at = self.source.byte(self.hints.head.unwrap_or_default());
+        let (row, column) = self.source.position(at);
+        el("caret-place").set_inner_text(&format!("{}:{}", row + 1, column + 1));
+        let place = self.source.section_at(at);
+        let title = place.map_or_else(|| "(Top Level)".to_owned(), |(_, title)| title);
+        el("caret-title").set_inner_text(&title);
+        el("caret-section").set_hidden(!self.source.has_sections());
+    }
+
+    pub(super) fn draw_outline(&mut self) {
+        self.draw_place();
+        // The open list holds the rows from before the text changed.
+        if !el("section-menu").hidden() {
+            close_menu("section-menu", false);
+        }
+        let list = el("outline");
+        if list.hidden() {
+            return;
+        }
+        let mut html = String::new();
+        for entry in self.source.contents() {
+            let (row, level, title) = (entry.row, entry.level, escape(&entry.title));
+            let kind = if entry.section { "" } else { " function" };
+            write!(
+                html,
+                "<button class='level-{level}{kind}' data-row='{row}' title='{title}'>{title}</button>"
+            )
+            .unwrap();
+        }
+        if html.is_empty() {
+            html.push_str("<p>No headings</p>");
+        }
+        // Typing below a heading leaves the list alone.
+        if self.outline != html {
+            list.set_inner_html(&html);
+            self.outline = html;
+        }
+    }
 }
 
 fn error_line() -> Option<usize> {
@@ -210,30 +483,99 @@ fn error_line() -> Option<usize> {
 }
 
 pub(super) fn mount() {
+    listen(&el("chunk-actions"), "click", |e: MouseEvent| {
+        if let Some(start) = row_index(&e, "data-chunk") {
+            focus("script");
+            show("console");
+            UI.with_borrow_mut(|ui| ui.run_chunk(start));
+        }
+    });
+    listen(&el("chunk-actions"), "click", |e: MouseEvent| {
+        if let Some(start) = row_index(&e, "data-above") {
+            focus("script");
+            run_above(Some(start as u32));
+        }
+    });
+    listen(&el("outline"), "click", |e: MouseEvent| {
+        if let Some(row) = row_index(&e, "data-row") {
+            assistance::jump(row, 0);
+        }
+    });
+    click("insert-chunk", || insert_chunk("r"));
+    click("chunk-more", || {
+        UI.with_borrow(|ui| ui.offer_outputs());
+        source_menu("chunk-menu", "chunk-more");
+    });
+    listen(&el("chunk-menu"), "click", |e: MouseEvent| {
+        let target = e.target().unwrap().unchecked_into::<HtmlElement>();
+        let chosen = |name: &str| {
+            let item = target.closest(&format!("[{name}]")).unwrap()?;
+            item.get_attribute(name)
+        };
+        if let Some(language) = chosen("data-language") {
+            close_menu("chunk-menu", false);
+            insert_chunk(&language);
+        } else if let Some(action) = chosen("data-outputs") {
+            close_menu("chunk-menu", false);
+            focus("script");
+            UI.with_borrow_mut(|ui| ui.change_outputs(&action));
+        }
+    });
+    let runs: [(&str, fn()); 3] = [
+        ("chunks-above", || run_above(None)),
+        ("chunks-below", run_below),
+        ("chunks-all", run_all),
+    ];
+    for (id, run) in runs {
+        click(id, move || {
+            close_menu("chunk-menu", false);
+            focus("script");
+            run();
+        });
+    }
+    click("caret-section", open_sections);
+    listen(&el("section-menu"), "click", |e: MouseEvent| {
+        if let Some(row) = row_index(&e, "data-row") {
+            close_menu("section-menu", false);
+            assistance::jump(row, 0);
+        }
+    });
+    click("source-save", || {
+        UI.with_borrow_mut(|ui| {
+            ui.save.get_or_insert(Action::Save);
+            ui.sync_edit();
+        });
+    });
+    click("render-more", || source_menu("render-menu", "render-more"));
+    for (id, action) in [
+        ("preview-draft", "draft"),
+        ("preview-reuse", "reuse"),
+        ("preview-data", "data"),
+    ] {
+        click(id, move || {
+            close_menu("render-menu", true);
+            select("viewer");
+            send(Action::Preview { action });
+        });
+    }
+    for (id, action) in [
+        ("preview-html", "html"),
+        ("preview-pdf", "pdf"),
+        ("preview-word", "word"),
+        ("preview-parameters", "parameters"),
+    ] {
+        click(id, move || {
+            close_menu("render-menu", true);
+            request(action);
+        });
+    }
+    click("section-previous", || section(false));
+    click("section-next", || section(true));
+    click("outline-toggle", toggle_outline);
     click("preview-jump", || {
         let Some(row) = error_line() else { return };
-        let offset = UI.with_borrow(|ui| {
-            if ui.pending {
-                return None;
-            }
-            let byte = ui
-                .source
-                .text
-                .split_inclusive('\n')
-                .take(row)
-                .map(str::len)
-                .sum();
-            Some(ui.source.offset(byte) as u32)
-        });
-        if let Some(at) = offset {
-            let editor = area("script");
-            focus("script");
-            editor.set_selection_range(at, at).unwrap();
-            editor.set_scroll_top(
-                (row as i32)
-                    .saturating_mul(assistance::line_height())
-                    .saturating_sub(editor.client_height() / 3),
-            );
+        if !UI.with_borrow(|ui| ui.pending) {
+            assistance::jump(row, 0);
         }
     });
     click("preview-auto", || {
@@ -246,14 +588,9 @@ pub(super) fn mount() {
         })
     });
     click("preview-refresh", refresh);
-    click("preview-data", || send(Action::Preview { action: "data" }));
+    click("preview-open", || send(Action::Preview { action: "open" }));
     click("preview-cancel", || {
         send(Action::Preview { action: "cancel" })
-    });
-    listen(&el("preview-mode"), "change", |_: web_sys::Event| {
-        send(Action::Preview {
-            action: &select_box("preview-mode").value(),
-        })
     });
     for (id, delta) in [
         ("preview-less", -10),

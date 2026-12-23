@@ -1,6 +1,7 @@
 use crate::window::Window;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::num::NonZeroU32;
@@ -11,7 +12,7 @@ const VERSION: u8 = 2;
 // One active read plus room for Help, Packages and a table window.
 const READ_CAPACITY: usize = 4;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Origin {
     User,
@@ -25,6 +26,7 @@ enum Command {
     Code {
         frame: Vec<u8>,
         start: usize,
+        pane: Option<Pane>,
     },
     Wait {
         wait: bool,
@@ -33,18 +35,33 @@ enum Command {
     Console {
         frame: Vec<u8>,
         start: usize,
+        pane: Option<Pane>,
         owner: NonZeroU32,
         continuation: Option<u32>,
+        source_line: Option<NonZeroU32>,
     },
     Cancel {
         owner: NonZeroU32,
         cancel: u32,
     },
     Respond(Response),
+    Interrupt {
+        interrupt: u32,
+    },
     Table {
         table: Window,
     },
     Query(Query),
+}
+
+impl Command {
+    fn is_read(&self) -> bool {
+        match self {
+            Self::Query(Query::Forget(_) | Query::Parameters(_)) => false,
+            Self::Query(_) | Self::Table { .. } => true,
+            _ => false,
+        }
+    }
 }
 
 // R answers these as they are.
@@ -73,6 +90,9 @@ enum Query {
         scale: f64,
         #[serde(default)]
         pane: bool,
+        // The view's editor background and foreground as 0xRRGGBB. Absent keeps the plot's colours.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        colors: Option<[u32; 2]>,
     },
     // Write a recorded plot directly to a user-selected file.
     Export {
@@ -83,9 +103,16 @@ enum Query {
         scale: f64,
         path: String,
     },
-    Forget {
-        plot: String,
-    },
+    Forget(PlotRemoval),
+    // The front matter of a report, whose params R defines before code from the report runs.
+    Parameters(String),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum PlotRemoval {
+    Selected { plot: String },
+    History { plots: Vec<String> },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -105,6 +132,15 @@ enum Ask<'a> {
     Table(&'a Window),
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Pane {
+    width: u32,
+    height: u32,
+    scale: f64,
+    colors: Option<[u32; 2]>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request<'a> {
@@ -112,6 +148,8 @@ struct Request<'a> {
     session: String,
     id: u32,
     origin: Origin,
+    #[serde(borrow)]
+    pane: Option<&'a RawValue>,
     #[serde(borrow)]
     command: &'a RawValue,
 }
@@ -154,6 +192,8 @@ struct Snapshot<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<&'a RawValue>,
     count: usize,
+    #[serde(rename = "cpuMs", skip_serializing_if = "Option::is_none")]
+    cpu_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     attached: Option<Vec<EncodedText<'a>>>,
     error: Option<EncodedText<'a>>,
@@ -177,6 +217,9 @@ struct Snapshot<'a> {
     render: Option<&'a RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     exported: Option<&'a RawValue>,
+    // R's working directory after code ran. Empty when R could not read it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wd: Option<EncodedText<'a>>,
 }
 
 #[derive(Serialize)]
@@ -186,6 +229,8 @@ struct Reply<'a> {
     id: u32,
     origin: Origin,
     output: &'a str,
+    #[serde(skip_serializing_if = "<[Mark]>::is_empty")]
+    marks: &'a [Mark],
     result: &'a Snapshot<'a>,
     #[serde(rename = "tableBytes", skip_serializing_if = "Option::is_none")]
     table_bytes: Option<usize>,
@@ -193,9 +238,41 @@ struct Reply<'a> {
     image_bytes: Option<usize>,
 }
 
+// Start and end in UTF-16 units, as both the host and the view count, and 1 for a warning.
+type Mark = (usize, usize, u8);
+
+// Takes out the marks that session.R puts around messages and warnings.
+fn unmark<'a>(text: Cow<'a, str>, marker: &str) -> (Cow<'a, str>, Vec<Mark>) {
+    let token = format!("\u{1}{marker}");
+    if !text.contains(&token) {
+        return (text, Vec::new());
+    }
+    let mut parts = text.split(&token);
+    let mut plain = parts.next().unwrap_or_default().to_owned();
+    let mut at = plain.encode_utf16().count();
+    let mut marks: Vec<Mark> = Vec::new();
+    for part in parts {
+        let mut rest = part.chars();
+        let kind = rest.next();
+        let start = at;
+        at += rest.as_str().encode_utf16().count();
+        plain.push_str(rest.as_str());
+        let kind = match kind {
+            Some('m') => 0,
+            Some('w') => 1,
+            _ => continue,
+        };
+        match marks.last_mut() {
+            Some(last) if last.1 == start && last.2 == kind => last.1 = at,
+            _ => marks.push((start, at, kind)),
+        }
+    }
+    (Cow::Owned(plain), marks)
+}
+
 enum Event {
     Request(Vec<u8>),
-    Callback(Callback, String),
+    Callback(Callback, String, Vec<u8>),
     Reply {
         bytes: Vec<u8>,
         output: usize,
@@ -214,7 +291,16 @@ struct Response {
     execution: u32,
     prompt: Option<u32>,
     answer: Option<String>,
+    frame: Option<NonZeroU32>,
     interrupt: Option<bool>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DebugScope {
+    frame: NonZeroU32,
+    frames: Vec<Box<RawValue>>,
+    objects: Box<RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -223,7 +309,16 @@ struct Callback {
     epoch: NonZeroU32,
     size: usize,
     capacity: u32,
-    code: bool,
+    kind: PromptKind,
+    scope: Option<DebugScope>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum PromptKind {
+    Input,
+    Code,
+    Debug,
 }
 
 struct Execution {
@@ -232,6 +327,9 @@ struct Execution {
     epoch: NonZeroU32,
     last_prompt: u32,
     capacity: Option<u32>,
+    debugging: bool,
+    frames: usize,
+    caller: bool,
     stopping: bool,
 }
 
@@ -240,6 +338,7 @@ impl Execution {
         &mut self,
         pipe: &mut io::PipeWriter,
         reply: Response,
+        origin: Origin,
     ) -> io::Result<Result<(), &'static str>> {
         if self.stopping
             || self.id != reply.execution
@@ -248,25 +347,48 @@ impl Execution {
         {
             return Ok(Err("Stale or foreign R input request"));
         }
-        let length = match (&reply.answer, reply.interrupt) {
-            (None, Some(true)) => {
+        let length = match (&reply.answer, reply.interrupt, reply.frame) {
+            (None, Some(true), None) if matches!(origin, Origin::User) => {
                 self.stopping = true;
                 0
             }
-            (Some(answer), None) => {
+            (None, None, Some(frame)) if self.capacity.is_some() && self.debugging => {
+                if frame.get() as usize > self.frames {
+                    return Ok(Err("Frame is not in this call stack"));
+                }
+                u32::MAX
+            }
+            (Some(answer), None, None) => {
                 let Some(capacity) = self.capacity else {
                     return Ok(Err("R is not waiting for input"));
                 };
+                if self.caller {
+                    return Ok(Err("Select the innermost frame to evaluate or step"));
+                }
+                if matches!(origin, Origin::Agent)
+                    && !(self.debugging && matches!(answer.as_str(), "c" | "n" | "s" | "f"))
+                {
+                    return Ok(Err(
+                        "Expected an approved debugger command at a browser stop",
+                    ));
+                }
                 // R needs both a newline and a terminating NUL in its own buffer.
                 if answer.contains(['\n', '\r', '\0']) || answer.len() > (capacity - 2) as usize {
                     return Ok(Err("Enter one line that fits the current R input buffer"));
                 }
                 answer.len() as u32 + 1
             }
-            _ => return Ok(Err("Expected one answer or interrupt")),
+            _ => {
+                return Ok(Err(
+                    "Expected one answer, frame selection or manual interrupt",
+                ));
+            }
         };
         pipe.write_all(&self.epoch.get().to_le_bytes())?;
         pipe.write_all(&length.to_le_bytes())?;
+        if let Some(frame) = reply.frame {
+            pipe.write_all(&frame.get().to_le_bytes())?;
+        }
         if let Some(answer) = reply.answer {
             writeln!(pipe, "{answer}")?;
         }
@@ -332,7 +454,13 @@ fn replies(
             }
             // Drop only the probe's framing LF. Keep all preceding output.
             bytes.truncate(start - 1);
-            if tx.send(Event::Callback(event, question)).is_err() {
+            // Move each completed segment once. The host retains it for the final Console entry.
+            let output = if event.kind == PromptKind::Debug {
+                std::mem::take(&mut bytes)
+            } else {
+                Vec::new()
+            };
+            if tx.send(Event::Callback(event, question, output)).is_err() {
                 return Ok(());
             }
             continue;
@@ -375,14 +503,27 @@ fn replies(
     }
 }
 
+// The request R is evaluating and whether an interrupt was already sent for it.
+struct Flight {
+    request: u32,
+    origin: Origin,
+    interrupted: bool,
+}
+
 struct Session<'a, W> {
     input: W,
     callbacks: Option<io::PipeWriter>,
+    // Where the viewer library in R listens for interrupts, or why it cannot.
+    interrupts: Result<std::fs::File, String>,
+    // Lines written to R. The viewer library counts the same lines.
+    lines: u32,
+    flight: Option<Flight>,
     frame: Vec<u8>,
     // Start of the binary payload in frame.
     image: usize,
     events: Receiver<Event>,
     id: &'a str,
+    marker: &'a str,
     last_request: u32,
     reading: bool,
     waiting: VecDeque<(u32, Origin, Command)>,
@@ -410,13 +551,46 @@ fn valid_r_text(raw: &str) -> bool {
 }
 
 // A disconnected host must still reach child and directory cleanup in main.
-fn control(record: serde_json::Value) -> io::Result<()> {
-    writeln!(io::stdout().lock(), "{record}")
+fn control(record: impl Serialize) -> io::Result<()> {
+    let mut stdout = BufWriter::new(io::stdout().lock());
+    serde_json::to_writer(&mut stdout, &record)?;
+    writeln!(stdout)?;
+    stdout.flush()
 }
 
 impl<W: Write> Session<'_, W> {
     fn reject(&self, request: u32, reason: &str) -> io::Result<()> {
         control(json!({"v":VERSION,"session":self.id,"id":request,"rejected":reason}))
+    }
+
+    // A user may stop any request R is evaluating. Copilot may stop only its own.
+    fn interrupt(&mut self, id: u32, origin: Origin, target: u32) -> io::Result<()> {
+        let refusal = match &self.flight {
+            Some(flight) if flight.request == target => (matches!(origin, Origin::Agent)
+                && matches!(flight.origin, Origin::User))
+            .then_some("Copilot can only interrupt its own request"),
+            _ => Some("That request is no longer running"),
+        };
+        if let Some(reason) = refusal {
+            return self.reject(id, reason);
+        }
+        let pipe = match &mut self.interrupts {
+            Ok(pipe) => pipe,
+            Err(reason) => {
+                let reason = reason.clone();
+                return self.reject(id, &reason);
+            }
+        };
+        let flight = self.flight.as_mut().expect("checked above");
+        if !flight.interrupted {
+            let mut frame = [0; 8];
+            frame[..4].copy_from_slice(&self.lines.to_le_bytes());
+            if pipe.write_all(&frame).and_then(|_| pipe.flush()).is_err() {
+                return self.reject(id, "R4VS lost its interrupt channel to R");
+            }
+            flight.interrupted = true;
+        }
+        control(json!({"v":VERSION,"session":self.id,"id":id,"interrupting":target}))
     }
 
     // Prompt tokens are request IDs. Even a refused busy request cannot be replayed.
@@ -428,6 +602,8 @@ impl<W: Write> Session<'_, W> {
             console: EncodedText<'a>,
             owner: NonZeroU32,
             continuation: Option<u32>,
+            #[serde(rename = "sourceLine")]
+            source_line: Option<NonZeroU32>,
         }
         let request: Request = serde_json::from_slice(&frame)?;
         if request.v != VERSION || request.session != self.id || request.id <= self.last_request {
@@ -438,6 +614,23 @@ impl<W: Write> Session<'_, W> {
         let id = request.id;
         let origin = request.origin;
         let raw = request.command.get();
+        let pane = match request.pane.map(|p| serde_json::from_str::<Pane>(p.get())) {
+            None => None,
+            Some(Ok(p))
+                if (1..=100_000).contains(&p.width)
+                    && (1..=100_000).contains(&p.height)
+                    && p.scale > 0.0
+                    && p.scale <= 16.0
+                    && p.colors
+                        .is_none_or(|colors| colors.iter().all(|&c| c <= 0xffffff)) =>
+            {
+                Some(p)
+            }
+            _ => {
+                self.reject(id, "Invalid plot pane")?;
+                return Ok(None);
+            }
+        };
         // Keep escaped source in the original input allocation. Only validated
         // string or Console frames can reach the execution path unchanged.
         if !(raw.starts_with('"') || raw.starts_with('{')) || !valid_r_text(raw) {
@@ -447,23 +640,28 @@ impl<W: Write> Session<'_, W> {
         let command = if raw.starts_with('"') {
             let start = raw.as_ptr() as usize - frame.as_ptr() as usize;
             frame.truncate(start + raw.len());
-            Command::Code { frame, start }
+            Command::Code { frame, start, pane }
         } else if let Ok(Console {
             console: EncodedText(text),
             owner,
             continuation,
+            source_line,
         }) = serde_json::from_str(raw)
         {
-            // Only the escaped source reaches R. Routing metadata stays here.
+            // The original escaped code and its starting line reach R. Routing stays here.
             let start = text.get().as_ptr() as usize - frame.as_ptr() as usize;
             frame.truncate(start + text.get().len());
             Command::Console {
                 frame,
                 start,
+                pane,
                 owner,
                 continuation,
+                source_line,
             }
-        } else if let Ok(command) = serde_json::from_str(raw) {
+        } else if pane.is_none()
+            && let Ok(command) = serde_json::from_str(raw)
+        {
             command
         } else {
             self.reject(id, "Invalid query")?;
@@ -497,21 +695,32 @@ impl<W: Write> Session<'_, W> {
         target: Option<(u32, NonZeroU32)>,
     ) -> io::Result<Option<(T, &'a [u8])>> {
         let mut active: Option<Execution> = None;
+        let mut interrupted_output = Vec::new();
         loop {
             match self.events.recv() {
-                Ok(Event::Callback(event, question)) => {
+                Ok(Event::Callback(event, question, output)) => {
                     let Some((id, owner)) = target else {
                         return Err(io::Error::other("Unexpected R callback"));
                     };
-                    if event.capacity == 0 && active.is_none() {
-                        active = Some(Execution {
-                            id,
-                            owner,
-                            epoch: event.epoch,
-                            last_prompt: 0,
-                            capacity: None,
-                            stopping: false,
-                        });
+                    if event.capacity == 0 {
+                        if let Some(exec) = &mut active {
+                            if !exec.stopping || exec.epoch != event.epoch {
+                                return Err(io::Error::other("Unexpected R execution resume"));
+                            }
+                            exec.stopping = false;
+                        } else {
+                            active = Some(Execution {
+                                id,
+                                owner,
+                                epoch: event.epoch,
+                                last_prompt: 0,
+                                capacity: None,
+                                debugging: false,
+                                frames: 0,
+                                caller: false,
+                                stopping: false,
+                            });
+                        }
                         control(
                             json!({"v":VERSION,"session":self.id,"id":id,"owner":owner,"running":true}),
                         )?;
@@ -523,7 +732,19 @@ impl<W: Write> Session<'_, W> {
                     if exec.epoch != event.epoch || exec.capacity.is_some() || event.capacity < 2 {
                         return Err(io::Error::other("Invalid R callback"));
                     }
+                    let output =
+                        if event.kind == PromptKind::Debug && !interrupted_output.is_empty() {
+                            interrupted_output.extend(output);
+                            std::mem::take(&mut interrupted_output)
+                        } else {
+                            output
+                        };
                     if exec.stopping {
+                        // Interrupt crossed a stop before it could be displayed.
+                        // Its output still belongs to the final Console entry.
+                        if event.kind == PromptKind::Debug {
+                            interrupted_output = output;
+                        }
                         continue;
                     }
                     exec.last_prompt = exec
@@ -531,20 +752,58 @@ impl<W: Write> Session<'_, W> {
                         .checked_add(1)
                         .ok_or_else(|| io::Error::other("R prompt counter exhausted"))?;
                     exec.capacity = Some(event.capacity);
-                    control(
-                        json!({"v":VERSION,"session":self.id,"id":id,"owner":owner,"prompt":exec.last_prompt,
-                        "kind":if event.code {"code"} else {"input"}, "question":question}),
-                    )?;
+                    exec.debugging = event.kind == PromptKind::Debug;
+                    exec.frames = event.scope.as_ref().map_or(0, |scope| scope.frames.len());
+                    exec.caller = event
+                        .scope
+                        .as_ref()
+                        .is_some_and(|scope| scope.frame.get() > 1);
+                    if let Some(scope) = &event.scope
+                        && (!exec.debugging || scope.frame.get() as usize > exec.frames)
+                    {
+                        return Err(io::Error::other("Invalid R frame selection"));
+                    }
+                    #[derive(Serialize)]
+                    struct Prompt<'a> {
+                        v: u8,
+                        session: &'a str,
+                        id: u32,
+                        owner: NonZeroU32,
+                        prompt: u32,
+                        kind: PromptKind,
+                        question: &'a str,
+                        #[serde(skip_serializing_if = "Option::is_none")]
+                        segment: Option<&'a str>,
+                        #[serde(skip_serializing_if = "<[Mark]>::is_empty")]
+                        marks: &'a [Mark],
+                        #[serde(skip_serializing_if = "Option::is_none")]
+                        scope: Option<DebugScope>,
+                    }
+                    let (text, marks) = unmark(String::from_utf8_lossy(&output), self.marker);
+                    control(Prompt {
+                        v: VERSION,
+                        session: self.id,
+                        id,
+                        owner,
+                        prompt: exec.last_prompt,
+                        kind: event.kind,
+                        question: &question,
+                        segment: exec.debugging.then_some(&text),
+                        marks: &marks,
+                        scope: event.scope,
+                    })?;
                 }
                 Ok(Event::Request(request)) => {
                     let Some((id, origin, command)) = self.accept(request)? else {
                         continue;
                     };
+                    if let Command::Interrupt { interrupt } = command {
+                        self.interrupt(id, origin, interrupt)?;
+                        continue;
+                    }
                     if let Command::Respond(reply) = command {
-                        if let (Origin::User, Some(exec), Some(pipe)) =
-                            (origin, &mut active, &mut self.callbacks)
-                        {
-                            match exec.respond(pipe, reply)? {
+                        if let (Some(exec), Some(pipe)) = (&mut active, &mut self.callbacks) {
+                            match exec.respond(pipe, reply, origin)? {
                                 Ok(()) => control(
                                     json!({"v":VERSION,"session":self.id,"id":id,"accepted":true}),
                                 )?,
@@ -560,9 +819,7 @@ impl<W: Write> Session<'_, W> {
                     // submission waits for a turn. Code never queues.
                     let room = match command {
                         Command::Wait { wait: true } => matches!(origin, Origin::User),
-                        Command::Query(_) | Command::Table { .. } => {
-                            self.waiting.len() < READ_CAPACITY - 1
-                        }
+                        _ if command.is_read() => self.waiting.len() < READ_CAPACITY - 1,
                         _ => false,
                     };
                     if self.reading
@@ -583,11 +840,17 @@ impl<W: Write> Session<'_, W> {
                     if active.is_some_and(|exec| exec.capacity.is_some()) {
                         return Err(io::Error::other("R replied during an unanswered prompt"));
                     }
-                    self.frame = bytes;
-                    self.image = image;
+                    let prefix = interrupted_output.len();
+                    self.frame = if prefix == 0 {
+                        bytes
+                    } else {
+                        interrupted_output.extend(bytes);
+                        interrupted_output
+                    };
+                    self.image = prefix + image;
                     return Ok(Some((
-                        serde_json::from_slice(&self.frame[body..image])?,
-                        &self.frame[..output],
+                        serde_json::from_slice(&self.frame[prefix + body..self.image])?,
+                        &self.frame[..prefix + output],
                     )));
                 }
                 Ok(Event::Failed(error)) => return Err(error),
@@ -604,6 +867,7 @@ impl<W: Write> Session<'_, W> {
 
     fn flush_request(&mut self) -> io::Result<()> {
         writeln!(self.input)?;
+        self.lines = self.lines.checked_add(1).unwrap_or(1);
         self.input.flush()
     }
 }
@@ -612,15 +876,21 @@ fn supervise(
     input: impl Write,
     events: Receiver<Event>,
     id: &str,
+    marker: &str,
     callbacks: Option<io::PipeWriter>,
+    interrupts: &std::path::Path,
 ) -> io::Result<()> {
     let mut session = Session {
         callbacks,
+        interrupts: Err(String::new()),
+        lines: 0,
+        flight: None,
         input: BufWriter::new(input),
         frame: Vec::new(),
         image: 0,
         events,
         id,
+        marker,
         last_request: 0,
         reading: false,
         waiting: VecDeque::new(),
@@ -628,26 +898,61 @@ fn supervise(
     let Some((info, _)) = session.wait::<serde_json::Map<String, serde_json::Value>>(None)? else {
         return Ok(());
     };
+    // The viewer library made its end of the channel before R reported ready.
+    session.interrupts = match info.get("interrupt").and_then(|v| v.as_str()) {
+        Some("") => std::fs::OpenOptions::new()
+            .write(true)
+            .open(interrupts)
+            .map_err(|error| format!("R4VS could not open its interrupt channel: {error}")),
+        Some(problem) => Err(problem.to_owned()),
+        None => Err("R did not report an interrupt channel".to_owned()),
+    };
     control(json!({"v":VERSION,"session":id,"ready":info,"readCapacity":READ_CAPACITY}))?;
 
     let mut prompt = None;
     while let Some((request_id, origin, command)) = session.next()? {
-        session.reading = matches!(command, Command::Query(_) | Command::Table { .. });
+        session.reading = command.is_read();
+        let flight = || Flight {
+            request: request_id,
+            origin,
+            interrupted: false,
+        };
+        // A Console line must first receive its boolean parse reply. An interrupt
+        // snapshot in place of that reply would break the session protocol.
+        // A confirmed removal cannot be interrupted between releasing pages and acknowledgement.
+        session.flight = (session.reading
+            || matches!(
+                command,
+                Command::Code { .. } | Command::Query(Query::Parameters(_))
+            ))
+        .then(flight);
         let reply = match &command {
             Command::Console {
                 frame,
                 start,
+                pane,
                 owner,
                 continuation,
+                source_line,
             } => {
                 if !matches!(origin, Origin::User)
+                    || (source_line.is_some()
+                        && (continuation.is_some() || session.callbacks.is_none()))
                     || continuation.map(|token| (*owner, token)) != prompt
                 {
                     session.reject(request_id, "Stale or foreign Console prompt")?;
                     continue;
                 }
-                session.input.write_all(br#"{"console":"#)?;
+                if let Some(line) = source_line {
+                    write!(session.input, r#"{{"sourceLine":{line},"source":"#)?;
+                } else {
+                    session.input.write_all(br#"{"console":"#)?;
+                }
                 session.input.write_all(&frame[*start..])?;
+                if let Some(size) = pane {
+                    session.input.write_all(br#","pane":"#)?;
+                    serde_json::to_writer(&mut session.input, size)?;
+                }
                 session.input.write_all(b"}")?;
                 session.flush_request()?;
                 let Some((more, _)) = session.wait::<Option<bool>>(None)? else {
@@ -665,10 +970,15 @@ fn supervise(
                 if more {
                     continue;
                 }
+                session.flight = Some(flight());
                 session.wait(Some((request_id, *owner)))?
             }
             Command::Respond(_) => {
                 session.reject(request_id, "No matching manual R execution")?;
+                continue;
+            }
+            Command::Interrupt { .. } => {
+                session.reject(request_id, "Nothing is running")?;
                 continue;
             }
             Command::Cancel { owner, cancel } => {
@@ -692,8 +1002,16 @@ fn supervise(
                 }
                 continue;
             }
-            Command::Code { frame, start } => {
+            Command::Code { frame, start, pane } => {
+                if let Some(size) = pane {
+                    session.input.write_all(br#"{"pane":"#)?;
+                    serde_json::to_writer(&mut session.input, size)?;
+                    session.input.write_all(br#","code":"#)?;
+                }
                 session.input.write_all(&frame[*start..])?;
+                if pane.is_some() {
+                    session.input.write_all(b"}")?;
+                }
                 session.flush_request()?;
                 session.wait(None)?
             }
@@ -713,6 +1031,7 @@ fn supervise(
                 }
                 _ => None,
             };
+            let (output, marks) = unmark(String::from_utf8_lossy(output), marker);
             let mut stdout = BufWriter::new(io::stdout().lock());
             serde_json::to_writer(
                 &mut stdout,
@@ -721,7 +1040,8 @@ fn supervise(
                     session: id,
                     id: request_id,
                     origin,
-                    output: &String::from_utf8_lossy(output),
+                    output: &output,
+                    marks: &marks,
                     result: &result,
                     table_bytes: table.map(str::len),
                     image_bytes: image,
@@ -754,6 +1074,7 @@ pub(super) fn run(
     session: &str,
     marker: &str,
     callbacks: Option<(io::PipeWriter, String)>,
+    interrupts: &std::path::Path,
 ) -> io::Result<()> {
     let (tx, rx) = sync_channel(2);
     let host = tx.clone();
@@ -769,22 +1090,62 @@ pub(super) fn run(
         }
     });
     writeln!(input, "{}\n{marker}", crate::HELPER.trim_end())
-        .and_then(|_| supervise(input, rx, session, writer))
+        .and_then(|_| supervise(input, rx, session, marker, writer, interrupts))
+}
+
+#[cfg(test)]
+fn test_session(events: Receiver<Event>) -> Session<'static, io::Sink> {
+    Session {
+        callbacks: None,
+        interrupts: Err(String::new()),
+        lines: 0,
+        flight: None,
+        input: io::sink(),
+        events,
+        frame: Vec::new(),
+        image: 0,
+        id: "s",
+        marker: "marker",
+        last_request: 0,
+        reading: false,
+        waiting: VecDeque::new(),
+    }
+}
+
+#[test]
+fn interrupted_stop_keeps_undisplayed_output_and_final_reply() {
+    let (tx, rx) = sync_channel(7);
+    let mut session = test_session(rx);
+    let (_reader, writer) = io::pipe().unwrap();
+    session.callbacks = Some(writer);
+    let start = b"\ncb{\"epoch\":1,\"capacity\":0,\"size\":0,\"kind\":\"input\"}\n";
+    // R catches the first interrupt. Both interrupts cross an undisplayed stop.
+    for (id, text) in [(2, "before"), (3, "between")] {
+        assert!(replies(&start[..], b"end", Some("cb"), &tx).is_err());
+        tx.send(Event::Request(
+            serde_json::to_vec(&json!({
+                "v":2,"id":id,"session":"s","origin":"user",
+                "command":{"owner":1,"execution":1,"interrupt":true}
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+        let stop =
+            format!("{text}\ncb{{\"epoch\":1,\"capacity\":32,\"size\":0,\"kind\":\"debug\"}}\n");
+        assert!(replies(stop.as_bytes(), b"end", Some("cb"), &tx).is_err());
+    }
+    assert!(replies(&b"after\nend42\n"[..], b"end", Some("cb"), &tx).is_err());
+    let (result, output) = session
+        .wait::<u32>(Some((1, NonZeroU32::MIN)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(output, b"beforebetweenafter");
+    assert_eq!(result, 42);
 }
 
 #[test]
 fn escaped_commands_keep_the_original_request_allocation() {
-    let mut session = Session {
-        callbacks: None,
-        input: io::sink(),
-        events: sync_channel(1).1,
-        frame: Vec::new(),
-        image: 0,
-        id: "s",
-        last_request: 0,
-        reading: false,
-        waiting: VecDeque::new(),
-    };
+    let mut session = test_session(sync_channel(1).1);
     for (id, command, source) in [
         (1, r#""a\n\\u0000""#, r#""a\n\\u0000""#),
         (
@@ -799,7 +1160,7 @@ fn escaped_commands_keep_the_original_request_allocation() {
         .into_bytes();
         let pointer = wire.as_ptr();
         let (_, _, accepted) = session.accept(wire).unwrap().unwrap();
-        let (Command::Code { frame, start } | Command::Console { frame, start, .. }) = accepted
+        let (Command::Code { frame, start, .. } | Command::Console { frame, start, .. }) = accepted
         else {
             panic!("expected executable input");
         };
@@ -854,8 +1215,8 @@ fn console_and_control_share_storage_and_reject_an_incomplete_reply() {
 }
 
 #[test]
-fn read_queue_is_bounded_and_never_queues_code() {
-    let (tx, rx) = sync_channel(16);
+fn read_queue_is_bounded_and_never_queues_mutations() {
+    let (tx, rx) = sync_channel(17);
     let reply = |body: &[u8]| {
         tx.send(Event::Reply {
             bytes: body.to_vec(),
@@ -868,6 +1229,7 @@ fn read_queue_is_bounded_and_never_queues_code() {
     reply(br#"{"pid":1}"#);
     for (index, topic) in [
         "active",
+        "forget",
         "first",
         "agent turn",
         "agent",
@@ -882,6 +1244,7 @@ fn read_queue_is_bounded_and_never_queues_code() {
     .enumerate()
     {
         let command = match *topic {
+            "forget" => json!({"forget":{"plots":["p1","p2"]}}),
             "code" => json!("stop('must not run')"),
             "turn" | "agent turn" => json!({"wait":true}),
             _ => json!({"help":{"topic":topic}}),
@@ -904,7 +1267,7 @@ fn read_queue_is_bounded_and_never_queues_code() {
     }
     tx.send(Event::Closed).unwrap();
     let mut pipe = vec![];
-    supervise(&mut pipe, rx, "a", None).unwrap();
+    supervise(&mut pipe, rx, "a", "marker", None, std::path::Path::new("")).unwrap();
     let topics: Vec<_> = pipe
         .lines()
         .map(|line| {
@@ -938,7 +1301,7 @@ fn busy_session_never_writes_a_second_command_to_r() {
     }
     tx.send(Event::Closed).unwrap();
     let mut pipe = vec![];
-    supervise(&mut pipe, rx, "a", None).unwrap();
+    supervise(&mut pipe, rx, "a", "marker", None, std::path::Path::new("")).unwrap();
     assert_eq!(pipe, b"\"1\"\n");
 }
 
@@ -962,4 +1325,15 @@ fn image_payload_follows_its_line_and_may_contain_line_breaks() {
     assert!(rx.try_recv().is_err());
     assert_eq!(image_size(br#"{"image":,"count":0}"#), None);
     assert_eq!(image_size(br#"{"image":12}"#), None);
+}
+
+#[test]
+fn marks_leave_the_output_and_count_utf16() {
+    let wire = "ø😀\u{1}Kmbesked\n\u{1}K)[1] 1\n\u{1}Kwa\u{1}K)\u{1}Kwb\u{1}K)";
+    let (text, marks) = unmark(wire.into(), "K");
+    assert_eq!(text, "ø😀besked\n[1] 1\nab");
+    assert_eq!(marks, [(3, 10, 0), (16, 18, 1)]);
+    // Stop can end a message before its closing mark.
+    assert_eq!(unmark("\u{1}Kmhalv".into(), "K").1, [(0, 4, 0)]);
+    assert!(matches!(unmark("plain".into(), "K").0, Cow::Borrowed(_)));
 }

@@ -1,9 +1,21 @@
 #define R_NO_REMAP
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <winsqlite/winsqlite3ext.h>
+#else
+#include <fcntl.h>
+#include <pthread.h>
+#include <sqlite3ext.h>
+#include <unistd.h>
+#endif
 #include <Rinternals.h>
 #include <R_ext/Memory.h>
 #include <R_ext/Parse.h>
 #include <R_ext/Visibility.h>
 #include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 _Static_assert(sizeof(void *) == 8 && sizeof(int) == 4, "R4VS requires 64-bit R");
@@ -91,15 +103,20 @@ static void stabilize(SEXP roots, R_xlen_t slot) {
     R_xlen_t n = Rf_xlength(x);
     if (n < 0 || n > INT_MAX) Rf_error("Unsupported column length");
     int type = TYPEOF(x);
-    if (type != INTSXP && type != REALSXP && type != STRSXP)
+    if (type != INTSXP && type != REALSXP && type != STRSXP && type != CPLXSXP &&
+        type != LGLSXP && type != RAWSXP)
         Rf_error("Unsupported column storage");
     SEXP plain = PROTECT(Rf_allocVector(type, n));
     if (type == STRSXP) {
         for (R_xlen_t j = 0; j < n; ++j) SET_STRING_ELT(plain, j, STRING_ELT(x, j));
     } else {
         for (R_xlen_t j = 0; j < n;) {
-            R_xlen_t got = type == INTSXP ? INTEGER_GET_REGION(x, j, n-j, INTEGER(plain)+j)
-                                          : REAL_GET_REGION(x, j, n-j, REAL(plain)+j);
+            R_xlen_t got;
+            if (type == INTSXP) got = INTEGER_GET_REGION(x, j, n-j, INTEGER(plain)+j);
+            else if (type == LGLSXP) got = LOGICAL_GET_REGION(x, j, n-j, LOGICAL(plain)+j);
+            else if (type == RAWSXP) got = RAW_GET_REGION(x, j, n-j, RAW(plain)+j);
+            else if (type == REALSXP) got = REAL_GET_REGION(x, j, n-j, REAL(plain)+j);
+            else got = COMPLEX_GET_REGION(x, j, n-j, COMPLEX(plain)+j);
             if (got <= 0 || got > n-j) Rf_error("Incomplete deferred column");
             j += got;
         }
@@ -240,10 +257,15 @@ static SEXP query(SEXP request, SEXP locale, SEXP columns, SEXP total, SEXP face
 }
 
 // Match Display in share.rs. The first descriptor contains the row names.
+_Static_assert(sizeof(Rcomplex) == 2 * sizeof(double) && offsetof(Rcomplex, r) == 0 &&
+               offsetof(Rcomplex, i) == sizeof(double), "Expected real and imaginary doubles");
 typedef struct {
     const char *name, *kind, *shape;
     const char **text;
-    const int *integers, *order;
+    const int *integers, *logical, *order;
+    const Rbyte *raw;
+    const double *real;
+    const Rcomplex *pairs;
     size_t size;
 } Display;
 
@@ -292,10 +314,15 @@ static SEXP share(SEXP marker, SEXP count, SEXP header, SEXP rows, SEXP names, S
         if (d->size < (size_t)length || (i && !order && d->size != (size_t)length))
             Rf_error("Incomplete display column");
         if (TYPEOF(values) == STRSXP) d->text = strings(values, length, order);
-        else if (TYPEOF(values) == INTSXP) {
-            d->integers = INTEGER_RO(values);
+        else {
             d->order = order;
-        } else Rf_error("Invalid display values");
+            if (TYPEOF(values) == INTSXP) d->integers = INTEGER_RO(values);
+            else if (i && TYPEOF(values) == LGLSXP) d->logical = LOGICAL_RO(values);
+            else if (i && TYPEOF(values) == RAWSXP) d->raw = RAW_RO(values);
+            else if (i && TYPEOF(values) == REALSXP) d->real = REAL_RO(values);
+            else if (i && TYPEOF(values) == CPLXSXP) d->pairs = COMPLEX_RO(values);
+            else Rf_error("Invalid display values");
+        }
     }
     SEXP status = PROTECT(Rf_allocVector(INTSXP, 1));
     int *code = INTEGER(status);
@@ -305,22 +332,172 @@ static SEXP share(SEXP marker, SEXP count, SEXP header, SEXP rows, SEXP names, S
     return status;
 }
 
-extern int r4vs_image(const char *, const char *, const unsigned char *, unsigned, unsigned);
+extern int r4vs_image(const char *, const char *, const unsigned char *, unsigned, unsigned, int, int);
 
 // A ragg capture returns a native raster: one packed RGBA int per pixel, row major.
-// Rust reads this rooted storage in place while the call runs.
-static SEXP image(SEXP marker, SEXP header, SEXP raster, SEXP width, SEXP height) {
+// Rust reads this rooted storage in place while the call runs. Theme is NULL for the
+// plot's own colours or the background and foreground as two 0xRRGGBB integers.
+static SEXP image(SEXP marker, SEXP header, SEXP raster, SEXP width, SEXP height, SEXP theme) {
     int w = number(width), h = number(height);
+    int themed = TYPEOF(theme) == INTSXP && Rf_xlength(theme) == 2;
+    if (!themed && theme != R_NilValue) Rf_error("Invalid plot theme");
     // The size check comes first so w * h cannot overflow on 32-bit R.
     if (TYPEOF(raster) != INTSXP || ALTREP(raster) || w < 1 || h < 1 || h > R_XLEN_T_MAX / w ||
         Rf_xlength(raster) != (R_xlen_t)w * h) Rf_error("Invalid plot raster");
     SEXP status = PROTECT(Rf_allocVector(INTSXP, 1));
     int *code = INTEGER(status);
     *code = r4vs_image(text(marker), text(header), (const unsigned char *)INTEGER_RO(raster),
-                       (unsigned)w, (unsigned)h);
+                       (unsigned)w, (unsigned)h, themed ? INTEGER_RO(theme)[0] : -1,
+                       themed ? INTEGER_RO(theme)[1] : -1);
     if (!*code) Rf_error("Could not encode the plot");
     UNPROTECT(1);
     return status;
+}
+
+// Interrupts. The supervisor names a private endpoint in R4VS_INTERRUPT and writes
+// frames of a line generation and a zero length, the embedding probe's format. One
+// thread reads them and sets R's own interrupt flag, but only for the line R is
+// evaluating. It touches only this lock, these counters and that flag, never the R
+// API or R memory, like R's console control handler. The library is never unloaded.
+#ifdef _WIN32
+LibExtern int UserBreak;
+static SRWLOCK interrupt_lock = SRWLOCK_INIT;
+#define LOCK_INTERRUPTS() AcquireSRWLockExclusive(&interrupt_lock)
+#define UNLOCK_INTERRUPTS() ReleaseSRWLockExclusive(&interrupt_lock)
+#define INTERRUPT_FLAG UserBreak
+#else
+LibExtern int R_interrupts_pending;
+static pthread_mutex_t interrupt_lock = PTHREAD_MUTEX_INITIALIZER;
+#define LOCK_INTERRUPTS() pthread_mutex_lock(&interrupt_lock)
+#define UNLOCK_INTERRUPTS() pthread_mutex_unlock(&interrupt_lock)
+#define INTERRUPT_FLAG R_interrupts_pending
+#endif
+static uint32_t generation, armed, pending;
+static const char *interrupt_problem = "R4VS did not open an interrupt channel";
+static int (*driver_stop)(void);
+
+// SQLite invokes this synchronously on the evaluating thread. Let SQLite unwind
+// its own statement before R handles the interrupt. Never jump across the driver.
+static int sqlite_stop(void *unused) {
+    (void)unused;
+    LOCK_INTERRUPTS();
+    int stop = armed && INTERRUPT_FLAG;
+    UNLOCK_INTERRUPTS();
+    return stop || (driver_stop && driver_stop());
+}
+
+// Explicit opt-in per connection. The driver owns db and the function table.
+// Neither pointer escapes initialization. R keeps this library loaded.
+#ifdef _WIN32
+__declspec(dllexport)
+#else
+attribute_visible
+#endif
+int sqlite3_r4vs_init(sqlite3 *db, char **error, const sqlite3_api_routines *api) {
+    if (interrupt_problem || !api->progress_handler) {
+        *error = api->mprintf("%s", interrupt_problem ? interrupt_problem : "SQLite progress callbacks unavailable");
+        return SQLITE_ERROR;
+    }
+    // Poll once per block of VM instructions, avoiding a lock on every row.
+    api->progress_handler(db, 10000, sqlite_stop, NULL);
+    return SQLITE_OK;
+}
+
+static int receive_interrupt(void *endpoint, unsigned char *frame) {
+    for (uint32_t got = 0; got < 8;) {
+#ifdef _WIN32
+        DWORD n;
+        if (!ReadFile((HANDLE)endpoint, frame + got, 8 - got, &n, NULL) || !n) return 0;
+#else
+        ssize_t n = read((int)(intptr_t)endpoint, frame + got, 8 - got);
+        if (n <= 0) return 0;
+#endif
+        got += (uint32_t)n;
+    }
+    return 1;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI listen_interrupts(void *endpoint) {
+    if (!ConnectNamedPipe((HANDLE)endpoint, NULL) && GetLastError() != ERROR_PIPE_CONNECTED) return 0;
+#else
+static void *listen_interrupts(void *endpoint) {
+#endif
+    unsigned char f[8];
+    while (receive_interrupt(endpoint, f)) {
+        uint32_t target = (uint32_t)f[0] | (uint32_t)f[1] << 8 | (uint32_t)f[2] << 16 | (uint32_t)f[3] << 24;
+        if (f[4] | f[5] | f[6] | f[7]) break;
+        LOCK_INTERRUPTS();
+        if (armed && target == armed) INTERRUPT_FLAG = 1;
+        // The supervisor can finish writing before R returns from readLines.
+        // Only one line can be outstanding. Never save a late interrupt.
+        else if (target && target == generation + 1) pending = target;
+        UNLOCK_INTERRUPTS();
+    }
+    return 0;
+}
+
+static void open_interrupts(void) {
+    const char *name = getenv("R4VS_INTERRUPT");
+    if (!name || !*name) return;
+#ifdef _WIN32
+    HANDLE pipe = CreateNamedPipeA(name, PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                   PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                                   1, 0, 64, 0, NULL);
+    if (pipe == INVALID_HANDLE_VALUE) {
+        interrupt_problem = "R4VS could not create its interrupt pipe";
+        return;
+    }
+    HANDLE thread = CreateThread(NULL, 0, listen_interrupts, pipe, 0, NULL);
+    if (!thread) {
+        CloseHandle(pipe);
+        interrupt_problem = "R4VS could not start its interrupt thread";
+        return;
+    }
+    CloseHandle(thread);
+#else
+    // The supervisor made this FIFO in its private directory. Read and write access
+    // opens it without waiting for the writer.
+    int fd = open(name, O_RDWR | O_CLOEXEC);
+    pthread_t thread;
+    if (fd < 0) {
+        interrupt_problem = "R4VS could not open its interrupt channel";
+        return;
+    }
+    if (pthread_create(&thread, NULL, listen_interrupts, (void *)(intptr_t)fd)) {
+        close(fd);
+        interrupt_problem = "R4VS could not start its interrupt thread";
+        return;
+    }
+    pthread_detach(thread);
+#endif
+    interrupt_problem = NULL;
+}
+
+// R calls these on its own thread around each line from the supervisor.
+static SEXP interrupts(SEXP embedded) {
+    if (Rf_asLogical(embedded) == TRUE)
+        driver_stop = (int (*)(void))R_GetCCallable("r4vs_console", "driver_stop");
+    return Rf_ScalarString(Rf_mkCharCE(interrupt_problem ? interrupt_problem : "", CE_UTF8));
+}
+
+static SEXP arm(void) {
+    LOCK_INTERRUPTS();
+    if (++generation == 0) generation = 1;
+    int cancelled = pending == generation;
+    pending = 0;
+    armed = cancelled ? 0 : generation;
+    INTERRUPT_FLAG = 0;
+    UNLOCK_INTERRUPTS();
+    return Rf_ScalarLogical(cancelled);
+}
+
+static SEXP disarm(void) {
+    LOCK_INTERRUPTS();
+    armed = 0;
+    INTERRUPT_FLAG = 0;
+    UNLOCK_INTERRUPTS();
+    return R_NilValue;
 }
 
 #ifdef _WIN32
@@ -333,9 +510,13 @@ void R_init_r4vsview(DllInfo *dll) {
         {"incomplete", (DL_FUNC)incomplete, 1},
         {"query", (DL_FUNC)query, 5},
         {"share", (DL_FUNC)share, 6},
-        {"image", (DL_FUNC)image, 5},
+        {"image", (DL_FUNC)image, 6},
+        {"interrupts", (DL_FUNC)interrupts, 1},
+        {"arm", (DL_FUNC)arm, 0},
+        {"disarm", (DL_FUNC)disarm, 0},
         {NULL, NULL, 0}
     };
+    open_interrupts();
     R_registerRoutines(dll, NULL, methods, NULL, NULL);
     R_useDynamicSymbols(dll, FALSE);
     R_forceSymbols(dll, TRUE);

@@ -3,6 +3,21 @@
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Operation {
     Run { advance: bool },
+    RunChunk,
+    RunNextChunk,
+    RunChunksAbove,
+    RunChunksBelow,
+    RunAllChunks,
+    InsertChunk,
+    Section { down: bool },
+    Travel { back: bool },
+    Outline,
+    Find,
+    FindSelection,
+    FindNext { back: bool },
+    ReplaceAndFind,
+    FindInFiles,
+    Fold { close: bool, all: bool },
     InsertAssignment,
     InsertPipe,
     CommentLines,
@@ -18,15 +33,83 @@ pub(super) enum Operation {
     RefreshPackages,
 }
 
+impl Operation {
+    // Only a report has chunks and sections. Elsewhere the key keeps its other meaning.
+    pub(super) fn report(self) -> bool {
+        use Operation::*;
+        matches!(
+            self,
+            RunChunk
+                | RunNextChunk
+                | RunChunksAbove
+                | RunChunksBelow
+                | RunAllChunks
+                | InsertChunk
+                | Section { .. }
+                | Outline
+                | Fold { .. }
+        )
+    }
+}
+
 pub(super) const COMMANDS: &[(&str, Operation)] = {
     use Operation::*;
     &[
         ("executeCode", Run { advance: true }),
         ("executeCodeWithoutMovingCursor", Run { advance: false }),
+        ("executeCurrentChunk", RunChunk),
+        ("executeNextChunk", RunNextChunk),
+        ("executePreviousChunks", RunChunksAbove),
+        ("executeSubsequentChunks", RunChunksBelow),
+        ("executeAllCode", RunAllChunks),
+        ("insertChunk", InsertChunk),
+        ("goToPrevSection", Section { down: false }),
+        ("goToNextSection", Section { down: true }),
+        ("sourceNavigateBack", Travel { back: true }),
+        ("sourceNavigateForward", Travel { back: false }),
+        ("toggleDocumentOutline", Outline),
+        ("findReplace", Find),
+        ("findFromSelection", FindSelection),
+        ("findNext", FindNext { back: false }),
+        ("findPrevious", FindNext { back: true }),
+        ("replaceAndFind", ReplaceAndFind),
+        ("findInFiles", FindInFiles),
+        (
+            "fold",
+            Fold {
+                close: true,
+                all: false,
+            },
+        ),
+        (
+            "foldAll",
+            Fold {
+                close: true,
+                all: true,
+            },
+        ),
+        (
+            "unfold",
+            Fold {
+                close: false,
+                all: false,
+            },
+        ),
+        (
+            "unfoldAll",
+            Fold {
+                close: false,
+                all: true,
+            },
+        ),
         ("insertAssignmentOperator", InsertAssignment),
         ("insertPipeOperator", InsertPipe),
         ("commentUncomment", CommentLines),
         ("consoleClear", ClearConsole),
+        ("setWorkingDir", Button("console", "wd-choose")),
+        ("setWorkingDirToActiveDoc", Button("console", "wd-source")),
+        ("setWorkingDirToProjectDir", Button("console", "wd-project")),
+        ("restartR", Button("console", "restart")),
         ("goToHelp", Help),
         ("helpSearch", HelpSearch),
         ("switchFocusSourceConsole", SwitchEditor),
@@ -62,11 +145,15 @@ pub(super) fn catalog() -> impl Iterator<Item = (&'static str, &'static str, &'s
         let id = fields.next().unwrap_or_default();
         // The F1 declaration has no refid. Posit's named action is goToHelp.
         let fallback = if id == "goToHelp" { "F1" } else { "-" };
-        (
-            id,
-            fields.next().unwrap_or(fallback),
-            fields.next().unwrap_or(fallback),
-        )
+        let windows = fields.next().unwrap_or(fallback);
+        let macos = fields.next().unwrap_or(fallback);
+        // Posit's reference lists F3 on Windows and Ctrl+G on Linux. Both work on either.
+        match id {
+            "findReplace" => (id, "Ctrl+F", macos),
+            "findNext" => (id, "F3|Ctrl+G", "Meta+G"),
+            "findPrevious" => (id, "Shift+F3|Ctrl+Shift+G", "Meta+Shift+G"),
+            _ => (id, windows, macos),
+        }
     })
 }
 

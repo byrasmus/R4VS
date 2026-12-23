@@ -41,7 +41,8 @@ struct Worker<'a> {
 }
 
 impl Worker<'_> {
-    fn convert(&self, id: u64, mut command: Command, input: &str) -> io::Result<String> {
+    // The output and the log of one converter.
+    fn convert(&self, id: u64, mut command: Command, input: &str) -> io::Result<(String, String)> {
         let (mut stdin, mut stdout, mut stderr) = {
             let mut active = self.current.lock().unwrap();
             if active.id != id {
@@ -64,18 +65,18 @@ impl Worker<'_> {
             active.child = Some(child);
             pipes
         };
-        let mut out = String::new();
+        let mut out = Vec::new();
         let mut log = Vec::new();
         let (written, read, logged) = thread::scope(|s| {
             let writer = s.spawn(move || stdin.write_all(input.as_bytes()));
             let errors = s.spawn(|| stderr.read_to_end(&mut log));
-            let read = stdout.read_to_string(&mut out);
+            let read = stdout.read_to_end(&mut out);
             drop(stdout);
             (writer.join().unwrap(), read, errors.join().unwrap())
         });
         let status = self.current.lock().unwrap().child.take().unwrap().wait()?;
+        let reason = String::from_utf8_lossy(&log).into_owned();
         if !status.success() {
-            let reason = String::from_utf8_lossy(&log);
             return Err(io::Error::other(if reason.trim().is_empty() {
                 format!("Converter exited with {status}")
             } else {
@@ -85,32 +86,130 @@ impl Worker<'_> {
         written?;
         read?;
         logged?;
-        Ok(out)
+        // A program a chunk starts can write in another encoding.
+        let out = String::from_utf8(out)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        Ok((out, reason))
+    }
+
+    // Runs one of the bundled scripts in a clean process of the selected R.
+    fn r(&self, id: u64, script: &str, input: &str) -> io::Result<String> {
+        let mut cmd = Command::new(selected_r().unwrap_or_else(|| "R".into()));
+        crate::r_environment(&mut cmd, self.scratch);
+        cmd.env("R4VS_DOCUMENT_DIR", std::env::current_dir()?)
+            .env("R4VS_MARKER", self.marker)
+            .args(["--vanilla", "--slave", "-e", script]);
+        self.convert(id, cmd, input).map(|(out, _)| out)
     }
 
     fn knit(&self, id: u64, doc: &Document<'_>) -> io::Result<String> {
-        let text = doc.marked(self.marker);
-        let selected = std::env::args_os().nth(2);
-        let default = if cfg!(windows) { "Rterm.exe" } else { "R" };
-        let run = |mut cmd: Command| {
-            crate::r_environment(&mut cmd, self.scratch);
-            cmd.env("R4VS_DOCUMENT_DIR", std::env::current_dir()?)
-                .args(["--vanilla", "--slave", "-e", include_str!("preview.R")]);
-            self.convert(id, cmd, &text)
+        self.r(id, include_str!("preview.R"), &doc.marked(self.marker))
+            .map_err(|e| doc.failure(&e.to_string(), self.marker))
+    }
+
+    // Writes the saved document as a file and returns the path. The tools read the document
+    // themselves, so it must hold the approved text both before and after.
+    fn produce(&self, id: u64, format: &str, request: &str) -> io::Result<String> {
+        let mut parts = request.splitn(3, '\n');
+        let mut part = || parts.next().unwrap_or_default();
+        let (name, chosen, text) = (part(), part(), part());
+        let folder = std::env::current_dir()?;
+        let document = folder.join(name);
+        unchanged(&document, text)?;
+        self.declared(id, chosen, text)?;
+        let result = self.write_file(id, format, &document, chosen, text);
+        unchanged(&document, text)?;
+        result
+    }
+
+    fn parameters(&self, id: u64, text: &str) -> io::Result<String> {
+        self.r(id, include_str!("parameters.R"), text)
+    }
+
+    // Quarto would ignore a name the document does not declare.
+    fn declared(&self, id: u64, chosen: &str, text: &str) -> io::Result<()> {
+        #[derive(serde::Deserialize)]
+        struct Field {
+            name: String,
+        }
+        let chosen: serde_json::Map<String, serde_json::Value> = serde_json::from_str(chosen)?;
+        if chosen.is_empty() {
+            return Ok(());
+        }
+        let fields: Vec<Field> = serde_json::from_str(&self.parameters(id, text)?)?;
+        let unknown = |name: &&String| !fields.iter().any(|field| field.name == **name);
+        match chosen.keys().find(unknown) {
+            Some(name) => Err(io::Error::other(format!(
+                "The report declares no parameter named {name}."
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    // Quarto goes through its own command, like in RStudio. knit.R picks the tool for the rest.
+    fn write_file(
+        &self,
+        id: u64,
+        format: &str,
+        document: &Path,
+        chosen: &str,
+        text: &str,
+    ) -> io::Result<String> {
+        let is = |name| {
+            document
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case(name))
         };
-        let result = run(Command::new(
-            selected.as_deref().unwrap_or(default.as_ref()),
-        ));
-        #[cfg(windows)]
-        let result = if selected.is_none()
-            && matches!(&result,Err(e) if e.kind()==io::ErrorKind::NotFound)
-            && let Some(path) = crate::registered_r()
-        {
-            run(Command::new(path))
-        } else {
-            result
-        };
-        result.map_err(|e| doc.failure(&e.to_string(), self.marker))
+        let quarto = is("qmd");
+        let latex = if is("tex") { text } else { "" };
+        if !quarto {
+            let input = format!("{}\n{format}_document\n{chosen}\n", document.display());
+            // A run that quits early must not hand over the path of an earlier one.
+            let written = self.scratch.join("knitted");
+            let _ = std::fs::remove_file(&written);
+            self.r(id, include_str!("knit.R"), &input)
+                .map_err(|e| failed(&e.to_string(), format, latex))?;
+            let path = std::fs::read_to_string(written)
+                .map_err(|_| io::Error::other("R stopped before the file was written."))?;
+            return Ok(path.trim_end().to_owned());
+        }
+        // JSON is also YAML. It can hold a password, so it is gone again after the run.
+        let values = self.scratch.join("parameters.yml");
+        if chosen != "{}" {
+            std::fs::write(&values, chosen)?;
+        }
+        let mut result = Err(io::Error::from(io::ErrorKind::NotFound));
+        for program in quarto_programs() {
+            let mut command = Command::new(program);
+            crate::r_environment(&mut command, self.scratch);
+            if let Some(bin) = selected_r().as_deref().and_then(Path::parent) {
+                command.env("QUARTO_R", bin);
+            }
+            command
+                .arg("render")
+                .arg(document)
+                .args(["--to", if format == "word" { "docx" } else { format }]);
+            if chosen != "{}" {
+                command.arg("--execute-params").arg(&values);
+            }
+            result = self.convert(id, command, "");
+            if !matches!(&result, Err(e) if e.kind() == io::ErrorKind::NotFound) {
+                break;
+            }
+        }
+        let _ = std::fs::remove_file(&values);
+        let (_, log) = result.map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => {
+                io::Error::other("Install Quarto on the workspace host, or set QUARTO_PATH to it.")
+            }
+            _ => failed(&e.to_string(), format, latex),
+        })?;
+        // Quarto names it from the document's folder, also inside a project.
+        log.lines()
+            .rev()
+            .find_map(|line| line.trim().strip_prefix("Output created: "))
+            .map(|created| document.with_file_name(created).display().to_string())
+            .ok_or_else(|| io::Error::other("Quarto did not name the file it created."))
     }
 
     fn html(&self, id: u64, text: &str) -> io::Result<String> {
@@ -139,7 +238,7 @@ impl Worker<'_> {
             "--no-highlight",
             "--wrap=none",
         ]);
-        let mut page = self.convert(id, cmd, text).map_err(|e| {
+        let (mut page, _) = self.convert(id, cmd, text).map_err(|e| {
             io::Error::other(format!(
                 "Pandoc preview failed. Check Pandoc on the workspace host. {e}"
             ))
@@ -156,6 +255,12 @@ impl Worker<'_> {
     }
 
     fn render(&self, job: &Job, cache: &mut Option<Cache>) -> io::Result<(&'static str, String)> {
+        if let Some(format) = ["html", "pdf", "word"].into_iter().find(|f| *f == job.mode) {
+            return Ok((format, self.produce(job.id, format, &job.text)?));
+        }
+        if job.mode == "parameters" {
+            return Ok(("parameters", self.parameters(job.id, &job.text)?));
+        }
         let doc = Document::parse(&job.text);
         let mut next = None;
         let (kind, markdown) = if job.mode == "data" {
@@ -198,6 +303,105 @@ impl Worker<'_> {
     }
 }
 
+// The R a script in this worker runs in: the selected one, then PATH, then on Windows the
+// registered one. Without any of them the tool looks for itself.
+fn selected_r() -> Option<PathBuf> {
+    let default = if cfg!(windows) { "Rterm.exe" } else { "R" };
+    std::env::args_os()
+        .nth(2)
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .map(|folder| folder.join(default))
+                .find(|path| path.is_file())
+        })
+        .or_else(crate::versions::registered)
+}
+
+// Quarto from its own setting, from PATH, or the one RStudio brings.
+fn quarto_programs() -> impl Iterator<Item = PathBuf> {
+    let bundled = if cfg!(windows) {
+        std::env::var_os("ProgramFiles").map(|folder| {
+            Path::new(&folder).join("RStudio/resources/app/bin/quarto/bin/quarto.exe")
+        })
+    } else if cfg!(target_os = "macos") {
+        Some("/Applications/RStudio.app/Contents/Resources/app/quarto/bin/quarto".into())
+    } else {
+        Some("/usr/lib/rstudio/resources/app/bin/quarto/bin/quarto".into())
+    };
+    std::env::var_os("QUARTO_PATH")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain([PathBuf::from("quarto")])
+        .chain(bundled)
+}
+
+// VS Code keeps one kind of line break and no byte order mark.
+fn unchanged(document: &Path, text: &str) -> io::Result<()> {
+    let disk = std::fs::read(document)?;
+    let disk = disk.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&disk);
+    let bytes = |text: &[u8]| {
+        text.iter()
+            .copied()
+            .filter(|b| *b != b'\r')
+            .collect::<Vec<_>>()
+    };
+    if bytes(disk) == bytes(text.as_bytes()) {
+        return Ok(());
+    }
+    Err(io::Error::other(
+        "The document on disk is not the version that was started. Save it as UTF-8 and try again.",
+    ))
+}
+
+// knitr names the lines of the chunk that failed, as "report.Rmd:6-8 [label]" or, before
+// version 1.45, "lines 6-8 [label] (report.Rmd)". A child document comes before its parent.
+fn failed(reason: &str, format: &str, latex: &str) -> io::Error {
+    // TeX gives the number and start of a line but not its file, which can be an included one.
+    // Only trust it when the document has that text on that line.
+    let in_tex = || {
+        let mut lines = reason.lines().filter_map(|line| line.strip_prefix("l."));
+        lines.find_map(|line| {
+            let (number, shown) = line.split_once(' ')?;
+            let number = number.parse::<usize>().ok()?;
+            let own = latex.lines().nth(number.checked_sub(1)?)?;
+            let shown = shown.trim();
+            let found = match shown.strip_prefix("...") {
+                Some(end) => !end.is_empty() && own.contains(end),
+                None => own.trim_start().starts_with(shown),
+            };
+            (found && !shown.is_empty()).then_some(number)
+        })
+    };
+    let line = reason
+        .lines()
+        .rev()
+        .filter_map(|line| line.trim().strip_prefix("Quitting from "))
+        .find_map(|place| {
+            let place = place.strip_prefix("lines ").unwrap_or_else(|| {
+                let label = place.find(" [").unwrap_or(place.len());
+                place[..label].rsplit(':').next().unwrap_or_default()
+            });
+            place.split('-').next()?.trim().parse::<usize>().ok()
+        })
+        .or_else(in_tex);
+    let reason = reason.replace("\r\n", "\n");
+    // Quarto, tinytex and a shell each say it their own way.
+    let no_tex = [
+        "No TeX installation",
+        "No LaTeX installation",
+        "latex\"' not found",
+        "latex: not found",
+    ];
+    io::Error::other(match line {
+        Some(line) => format!("Line {line} · Render failed\n{reason}"),
+        None if format == "pdf" && no_tex.iter().any(|text| reason.contains(text)) => {
+            format!("PDF needs TeX. Run tinytex::install_tinytex() in R to install it.\n{reason}")
+        }
+        None => format!("Render failed\n{reason}"),
+    })
+}
+
 struct Cache {
     key: Vec<String>,
     outputs: Vec<String>,
@@ -226,14 +430,17 @@ impl<'a> Document<'a> {
         let mut at = 0;
         let mut yaml = None;
         let mut whole = false;
+        // As in preview.R, blank lines can stand before the front matter.
+        let mut blank = true;
         for line in text.split_inclusive('\n') {
             let trimmed = line.trim();
             let end = at + line.len();
-            if at == 0 && trimmed == "---" {
+            if blank && trimmed == "---" {
                 yaml = Some(text.len());
             } else if yaml == Some(text.len()) && matches!(trimmed, "---" | "...") {
                 yaml = Some(end);
             }
+            blank &= trimmed.is_empty();
             if let Some((pos, fence, execute)) = start {
                 if trimmed == fence {
                     if execute {
@@ -431,7 +638,52 @@ pub fn run(scratch: &Path, marker: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::Document;
+    use super::{Document, failed};
+
+    #[test]
+    fn a_failed_chunk_is_found_in_both_knitr_wordings() {
+        for (log, line) in [
+            (
+                "x\nQuitting from 2026-12 æ.Rmd:6-8 [a]\nError: no",
+                "Line 6 · ",
+            ),
+            (
+                "Quitting from C:/r:1/b.qmd:12-14 [unnamed-chunk-1]\n",
+                "Line 12 · ",
+            ),
+            ("Quitting from lines 9-10 [a-1] (b.Rmd) \n", "Line 9 · "),
+            (
+                "Quitting from kid.Rmd:5-7 [k]\nQuitting from b.Rmd:1-2 [p]\n",
+                "Line 1 · ",
+            ),
+            ("pandoc missing", "Render failed\npandoc missing"),
+        ] {
+            let text = failed(log, "html", "").to_string();
+            assert!(text.starts_with(line), "{text}");
+        }
+        for log in [
+            "No TeX installation was detected.",
+            "'\"pdflatex\"' not found",
+        ] {
+            let text = failed(log, "pdf", "").to_string();
+            assert!(text.starts_with("PDF needs TeX."), "{text}");
+        }
+        for (shown, latex, start) in [
+            ("l.2 \\fejl", "a\n  \\fejl her\n", "Line 2 · "),
+            (
+                "l.2 ...æ \\fejl",
+                "a\nen lang linje æ \\fejl her\n",
+                "Line 2 · ",
+            ),
+            // The same number in an included file, and in the .tex Sweave wrote.
+            ("l.2 \\fejl", "a\nb\n", "Render failed"),
+            ("l.2 \\fejl", "", "Render failed"),
+        ] {
+            let log = format!("LaTeX errors:\n! Undefined control sequence.\n{shown}\n");
+            let text = failed(&log, "pdf", latex).to_string();
+            assert!(text.starts_with(start), "{text}");
+        }
+    }
 
     const REPORT: &str = "---\ntitle: \"Opgørelse\"\n---\n\nTekst æøå\n\n```{r sample}\nprint(6*7)\n```\n\n```r\nnot run\n```\n\n~~~{.python}\nnot run\n~~~\n\n````{r}\n```\ninside\n````\n";
 
@@ -449,6 +701,12 @@ mod tests {
         assert_eq!(doc.key[0], "---\ntitle: \"Opgørelse\"\n---\n");
         assert_eq!(&doc.key[1..], chunks);
         assert!(!doc.incomplete);
+        let later = format!("\n{REPORT}");
+        assert_eq!(
+            Document::parse(&later).key[0],
+            format!("\n{}", doc.key[0]),
+            "a changed parameter must not reuse old output"
+        );
         assert!(Document::parse("```{r}\nx\n").incomplete);
     }
 

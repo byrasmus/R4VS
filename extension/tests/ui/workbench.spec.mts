@@ -3711,6 +3711,7 @@ test('Chunk output keeps its place while plots arrive and R restarts', async ({p
   // Cutting the first of two chunks that open alike leaves the results of the second.
   await post({type: 'chunkRun', id: 8, version: 1, start: text.indexOf('2\n')});
   await post({type: 'chunkResult', id: 8, output: 'to\n', plots: []});
+  await expect(box.last()).toHaveText('to');
   await page.locator('#script').evaluate((e: HTMLTextAreaElement, end) => (e.focus(), e.setSelectionRange(0, end)), 20);
   await page.keyboard.press('Control+x');
   await expect(page.locator('#script')).toHaveValue(text.slice(20));

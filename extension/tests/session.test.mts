@@ -655,10 +655,23 @@ test.suite('R sessions', {concurrency}, () => {
     assert.ok(!themed.includes('ffffff'));
     // A plot recorded before the theme was known must not keep a white page that tints red edges pink.
     assert.ok(!themed.some(pixel => /^ff([1-9a-f][0-9a-f])\1$/.test(pixel)), 'no red edge blended with white');
-    r.send('plot(2:1)');
+    r.send(`plot(2:1)
+    draws <- 0L
+    recordGraphics(draws <<- draws + 1L, list(), .GlobalEnv)`);
     const next = await r.read();
     assert.equal(pixels(Buffer.from(next.image))[0], '1e1e1e', 'the next plot draws in the pane theme');
     assert.deepEqual(next.result.render.colors, colors, 'R reports the theme it drew with');
+    const pane = {plot: 'p2', width: 300, height: 200, scale: 1, pane: true};
+    r.send({render: {...pane, colors: [0, 0xffffff]}});
+    assert.equal(pixels(Buffer.from((await r.read()).image))[0], '000000');
+    r.send({render: {...pane, colors}});
+    assert.deepEqual((await r.read()).image, next.image);
+    r.send('cat(draws)');
+    assert.equal((await r.read()).output, '1', 'changing only the theme must not replay recorded R code');
+    r.send({render: {...pane, colors, width: 310}});
+    assert.equal(Buffer.from((await r.read()).image).readUInt32BE(16), 310);
+    r.send('cat(draws)');
+    assert.equal((await r.read()).output, '2', 'new geometry requires a fresh display list replay');
     r.send({render: {plot: 'p2', width: 300, height: 200, scale: 1, pane: false}});
     assert.equal(pixels(Buffer.from((await r.read()).image))[0], 'ffffff', 'without a theme the plot keeps white');
     const file = path.join(dir, 'p.png');

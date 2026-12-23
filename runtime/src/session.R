@@ -18,10 +18,17 @@ function(input) {
   # Older R installations without mutable hash tables still need plot replay.
   recordings <- if ("hashtab" %in% getNamespaceExports("utils")) utils::hashtab() else new.env(parent = emptyenv())
   plot_count <- 0L
+  # Retain only the latest transparent pane raster. A theme change can paint
+  # these same pixels without running the plot's display list again.
+  screen <- list(size = list(width = 672L, height = 504L, scale = 1, colors = NULL))
+  remember_pane <- function(id, size, raster) {
+    screen <<- if (is.null(size$colors)) list(size = size) else list(size = size, id = id, raster = raster)
+  }
   forget_plot <- function(name) {
     if (is.environment(recordings)) {
       if (!is.null(recordings[[name]])) rm(list = name, envir = recordings)
     } else utils::remhash(recordings, name)
+    if (identical(name, screen$id)) screen <<- list(size = screen$size)
   }
   retain_plot <- function(drawing) {
     next_id <- plot_count + 1L
@@ -31,8 +38,6 @@ function(input) {
     plot_count <<- next_id
     name
   }
-  # Device pixels, pixel ratio and theme of the last rendered pane. New plots draw like it.
-  screen <- list(width = 672L, height = 504L, scale = 1, colors = NULL)
   recorded <- function(name) {
     plot <- if (is.character(name) && length(name) == 1L) {
       if (is.environment(recordings)) recordings[[name]] else utils::gethash(recordings, name)
@@ -609,7 +614,7 @@ function(input) {
     table <- NULL
     owned <- capture <- NULL
     before <- plot_count
-    device_size <- screen
+    device_size <- screen$size
     old <- options(device = function(...) {
       # Draw in memory at the size of the visible Plots pane.
       if (!is.null(pane)) device_size <<- plot_size(pane)
@@ -691,11 +696,13 @@ function(input) {
             request <- command$render
             plot <- recorded(request$plot)
             size <- plot_size(request)
-            raster <- replay(
+            same_pane <- isTRUE(request$pane) && !is.null(size$colors) && identical(request$plot, screen$id) &&
+              size$width == screen$size$width && size$height == screen$size$height && size$scale == screen$size$scale
+            raster <- if (same_pane) screen$raster else replay(
               function() capture_device(size$width, size$height, size$scale, !is.null(size$colors)), plot,
               function(capture) capture(native = TRUE)
             )
-            if (isTRUE(request$pane)) screen <<- size
+            if (isTRUE(request$pane)) remember_pane(request$plot, size, raster)
             rendered <- c(list(raster = raster), size)
           },
           export = exported <- export_plot(command$export),
@@ -707,6 +714,7 @@ function(input) {
                 stop("Plot history changed. Check the remaining pages.")
               for (id in ids) recorded(id)
               if (is.environment(recordings)) recordings <<- new.env(parent = emptyenv()) else utils::clrhash(recordings)
+              screen <<- list(size = screen$size)
             } else forget_plot(command$forget[["plot"]])
           },
           table = {
@@ -753,7 +761,7 @@ function(input) {
               rendered <- c(list(raster = capture(native = TRUE)), device_size)
               image <- retain_plot(drawing)
               # Keep the last usable size if a tiny pane prevented drawing.
-              screen <<- device_size
+              remember_pane(image, device_size, rendered$raster)
             }
           },
           finally = grDevices::dev.off(owned)

@@ -269,6 +269,17 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     assert.match(stop.segment, /\[1\] 41/);
     assert.equal(binding('x').sample, '99');
     assert.match((await debugLine('c')).output, /\[1\] 41/);
+    // A stop shows the warnings so far, and none from an earlier command.
+    send('for (i in 1:55) warning(i)');
+    assert.match((await read()).output, /50/);
+    await run('{warning("tidlig"); browser()}');
+    stop = await read();
+    assert.match(stop.segment, /tidlig/);
+    assert.doesNotMatch(stop.segment, /5[0-5]/);
+    stop = await debugLine('as.numeric("a")');
+    assert.match(stop.segment, /\[1\] NA[^]*NAs introduced/);
+    assert.doesNotMatch(stop.segment, /tidlig/);
+    assert.doesNotMatch((await debugLine('c')).output, /tidlig[^]*tidlig|NAs[^]*NAs/);
     send('readline("private")', 'agent');
     assert.match((await read()).result.error, /No active Console/);
     async function withSocket(signal: AbortSignal, check: (peer: Socket) => Promise<void>) {

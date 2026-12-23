@@ -636,6 +636,62 @@ test.suite('R sessions', {concurrency}, () => {
     assert.equal(await run('cat(params$n)'), '1');
   });
 
+  test('warnings are shown after each expression and stay in warnings()', async t => {
+    const r = await start(t);
+    const run = async (code: string) => {
+      r.send(code);
+      const {output, result} = await r.read();
+      return (output ?? '').replaceAll('\r\n', '\n').trim() + (result.error ? '|' + result.error : '');
+    };
+    await run('Sys.setenv(LANGUAGE = "en"); invisible(bindtextdomain("R-base"))');
+    assert.equal(await run('warnings()'), '');
+    assert.match(
+      await run('as.numeric("a"); 2'),
+      /^\[1\] NA\nWarning message:\nNAs introduced by coercion ?\n\[1\] 2$/
+    );
+    assert.match(await run('warnings()'), /NAs introduced by coercion/);
+    assert.match(
+      await run('f <- function() { warning("obs æ"); 1 }; f()'),
+      /^\[1\] 1\nWarning message:\nIn f\(\) : obs æ$/
+    );
+    assert.match(await run('warning("før"); stop("nej")'), /^Warning message:\nfør ?\|nej$/);
+    assert.match(await run('{warning("samme"); stop("nej")}'), /^Warning message:\nsamme ?\|nej$/);
+    assert.equal(await run('for (i in 1:12) warning(i)'), 'There were 12 warnings (use warnings() to see them)');
+    assert.equal(
+      await run('for (i in 1:60) warning(i)'),
+      'There were 50 or more warnings (use warnings() to see the first 50)'
+    );
+    assert.equal(await run('cat(length(warnings()))'), '50');
+    // Handlers and options keep the last word, as in R.
+    assert.equal(await run('suppressWarnings(f())'), '[1] 1');
+    assert.equal(await run('tryCatch(f(), warning = function(w) "fanget")'), '[1] "fanget"');
+    assert.equal(await run('signalCondition(simpleWarning("tavs"))'), 'NULL');
+    assert.equal(await run('options(warn = -1); f()'), '[1] 1');
+    assert.match(await run('options(warn = 1); f()'), /^Warning in f\(\) : obs æ\n\[1\] 1$/);
+    assert.match(await run('options(warn = 2); f()'), /converted from warning/);
+    // R refuses a malformed warning, and the session goes on.
+    for (const message of ['c("a", "b")', '1L', 'NULL'])
+      assert.match(
+        await run(
+          `options(warn = 0); warning(structure(class = c("x", "warning", "condition"), list(message = ${message}, call = NULL)))`
+        ),
+        /\|/
+      );
+    assert.equal(await run('cat("lever")'), 'lever');
+  });
+
+  test('a printed value uses the methods the user defined', async t => {
+    const r = await start(t);
+    r.send('print.foo <- function(x, ...) cat("foo\\n"); structure(1, class = "foo")');
+    assert.equal((await r.read()).output.trim(), 'foo');
+    r.send(
+      'setClass("P", representation(a = "numeric")); setMethod("show", "P", function(object) cat("P\\n")); new("P", a = 1)'
+    );
+    assert.equal((await r.read()).output.trim(), 'P');
+    r.send('print <- function(...) cat("forkert"); 1');
+    assert.equal((await r.read()).output.trim(), '[1] 1');
+  });
+
   test('the pane draws grey in the editor theme and exports keep the plot colours', async t => {
     const r = await start(t);
     const dir = await fs.mkdtemp(path.join(tmpdir(), 'r4vs-theme-'));

@@ -413,6 +413,9 @@ function(input) {
       title = label, open = TRUE
     )
     invisible()
+  }, warnings = function(...) {
+    # base::warnings() reads what R stores when it prints, and here R does not print.
+    if (!is.null(shown_warnings)) structure(shown_warnings, dots = list(...)) else invisible()
   }), name = "tools:r4vs", warn.conflicts = FALSE)
 
   # NA stays missing. NaN, Inf and the text "NA" stay text.
@@ -620,6 +623,61 @@ function(input) {
     defined <<- front
   }
 
+  # Print like R's own prompt does, from an environment that finds the user's methods.
+  print_value <- function(x) {
+    env <- new.env(parent = .GlobalEnv)
+    env$x <- x
+    eval(as.call(list(base::print, quote(x))), env)
+  }
+
+  # R prints deferred warnings when it returns to its own prompt, which this helper never does.
+  # Keep them like R does, up to nwarnings, and show them after each expression.
+  caught <- list()
+  shown_warnings <- NULL
+  keep_warning <- function(w) {
+    # With another level of options(warn) R itself prints, drops or raises it at once.
+    if (!isTRUE(getOption("warn") == 0)) return()
+    # R raises its own error for a message that is not one text.
+    text <- conditionMessage(w)
+    if (!is.character(text) || length(text) != 1L) return()
+    # signalCondition() gives a warning without the restart, and R prints nothing for it.
+    restart <- findRestart("muffleWarning", w)
+    if (is.null(restart)) return()
+    # R drops those beyond the limit too. None may reach R's own store, which it prints when a
+    # later command stops in the debugger.
+    if (length(caught) < getOption("nwarnings", 50L)) {
+      call <- conditionCall(w)
+      # Code at top level has no call of its own.
+      if (identical(call, quote(eval(expr, .GlobalEnv)))) call <- NULL
+      caught[[length(caught) + 1L]] <<- list(text, call)
+    }
+    invokeRestart(restart)
+  }
+  show_warnings <- function() {
+    kept <- caught
+    caught <<- list()
+    count <- length(kept)
+    if (!count) return(invisible())
+    shown_warnings <<- structure(
+      lapply(kept, `[[`, 2L),
+      names = vapply(kept, `[[`, "", 1L), class = "warnings"
+    )
+    # R's own messages, in the user's language.
+    text <- if (count <= 10L) {
+      utils::capture.output(print(shown_warnings))
+    } else if (count < getOption("nwarnings", 50L)) {
+      sprintf(ngettext(
+        count, "There was %d warning (use warnings() to see it)",
+        "There were %d warnings (use warnings() to see them)",
+        domain = "R"
+      ), count)
+    } else {
+      many <- "There were %d or more warnings (use warnings() to see the first %d)"
+      sprintf(gettext(many, domain = "R"), count, count)
+    }
+    writeLines(text, stderr())
+  }
+
   # Instantiate this fixed dispatcher once per request. Reusing the closure can make R
   # compile every branch on the second request, even for a single plot redraw.
   dispatch <- quote(function(command, line) {
@@ -705,17 +763,24 @@ function(input) {
             # Capture before the inspection helper and its error handlers add frames.
             frames <- as.list(sys.frames())
             calls <- as.list(sys.calls())
+            # Like R, show what the code warned about before it stops for the user.
+            tryCatch(show_warnings(), error = function(e) NULL)
             debug_scope(frame, frames, calls, source_line, parsed, index)
           })
-          for (index in seq_along(parsed)) {
-            expr <- parsed[[index]]
-            value <- withVisible(eval(expr, .GlobalEnv))
-            if (!value$visible) next
-            if (inherits(value$value, "help_files_with_topic") && length(value$value))
-              help <- help_page(attr(value$value, "topic"), as.character(value$value))
-            else if (inherits(value$value, "packageInfo")) help <- help_index(value$value$name)
-            else print(value$value)
-          }
+          withCallingHandlers(
+            for (index in seq_along(parsed)) {
+              expr <- parsed[[index]]
+              value <- withVisible(eval(expr, .GlobalEnv))
+              if (value$visible) {
+                if (inherits(value$value, "help_files_with_topic") && length(value$value))
+                  help <- help_page(attr(value$value, "topic"), as.character(value$value))
+                else if (inherits(value$value, "packageInfo")) help <- help_index(value$value$name)
+                else print_value(value$value)
+              }
+              show_warnings()
+            },
+            warning = keep_warning
+          )
           if (isTRUE(view$open)) {
             reading_view <<- TRUE
             table <- tryCatch(cells(open = TRUE), finally = reading_view <<- FALSE)
@@ -771,6 +836,8 @@ function(input) {
       finally = if (callbacks) .Call("r4vs_console", FALSE)
     )
 
+    # The reply must follow even if a warning cannot be shown.
+    tryCatch(show_warnings(), error = function(e) NULL)
     if (!is.null(cpu)) {
       used <- sum(unclass(base::proc.time())[1:2] - cpu)
       cpu <- if (is.finite(used) && used >= 0) round(1000 * used)

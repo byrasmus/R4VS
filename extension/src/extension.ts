@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import {Shiny} from './shiny';
 import {Build, buildActions} from './build';
-import {documentKind, formatOf, isPreviewAction} from './preview';
+import {documentKind, formatOf, isPreviewAction, frontMatter, isParameters} from './preview';
 import {readReplies, protocolVersion, Reply} from './reply';
 import {spawn} from 'node:child_process';
 import {existsSync, realpathSync} from 'node:fs';
@@ -125,7 +125,7 @@ export function activate(context: vscode.ExtensionContext) {
   let id = 0;
   let readCapacity = 0;
   let approvalRevision = 0;
-  type Operation = 'read' | 'forget' | 'wait' | 'execute' | 'cancel' | 'respond' | 'interrupt';
+  type Operation = 'read' | 'forget' | 'define' | 'wait' | 'execute' | 'cancel' | 'respond' | 'interrupt';
   // Reads, such as a plot redraw, never change R state. Only other requests make R busy.
   const busy = () => [...pending.values()].some(p => p.operation !== 'read');
   const pending = new Map<
@@ -488,6 +488,34 @@ export function activate(context: vscode.ExtensionContext) {
       if (failure) throw new Error(failure);
       return reply;
     }
+    const declared = source && (selection || approvedSource !== undefined) ? frontMatter(source) : undefined;
+    if (source && declared !== undefined) {
+      const {version} = source;
+      const answer = dispatch({parameters: declared}, origin, 'define');
+      ui.setRunning(id);
+      ui.status('busy', label, session);
+      const cancellation = interruptOnCancel(origin, token);
+      try {
+        const reply = await answer.finally(() => cancellation?.dispose());
+        if (reply.output) ui.log({type: 'output', text: reply.output});
+        const failure = reply.rejected ?? reply.result.error;
+        if (failure)
+          throw new Error('The parameters of the report could not be defined. The code did not run.\n' + failure);
+        if (
+          session !== target ||
+          source.version !== version ||
+          project !== selectedProject() ||
+          !vscode.workspace.isTrusted ||
+          (sender && !ui.connected(sender, source)) ||
+          token?.isCancellationRequested ||
+          (approvedSource !== undefined && approvedSource !== ui.sourceId)
+        )
+          throw new Error('Source or session changed before execution. Review the current target again.');
+      } catch (error) {
+        if (session === target) ui.status('ready', label, session);
+        throw error;
+      }
+    }
     const start = performance.now();
     const text = typeof command === 'string' ? command : command.console;
     // Results of a report's code also show under its chunk, in every view of that document.
@@ -595,6 +623,7 @@ export function activate(context: vscode.ExtensionContext) {
   type Inspect = {
     preview?: number;
     previewAction?: import('./preview').PreviewAction;
+    parameters?: import('./preview').Parameters;
     feedback?: number;
     fixDelimiter?: boolean;
     session: string;
@@ -626,6 +655,15 @@ export function activate(context: vscode.ExtensionContext) {
         ui.report?.status.id !== input.preview
       )
         throw new Error('Missing or stale report. Refresh status and select the intended document.');
+      if (input.previewAction === 'parameters')
+        throw new Error('Read params in the document and pass parameters with html, pdf or word.');
+      if (
+        input.parameters !== undefined &&
+        (!isParameters(input.parameters) ||
+          !formatOf(input.previewAction) ||
+          documentKind(ui.report.doc.uri.path) !== 'markdown')
+      )
+        throw new Error('Pass parameters as an object with html, pdf or word of an .Rmd or .qmd document.');
       if (!ui.report.accepts(input.previewAction))
         throw new Error('This kind of document only compiles to PDF. Use pdf, inspect, open or cancel.');
     }
@@ -1130,7 +1168,10 @@ export function activate(context: vscode.ExtensionContext) {
                       ? 'Writes the ' +
                         format +
                         ' file beside the document or in the project output folder, replaces an earlier one and opens it. No output is shared by this action.'
-                      : files)
+                      : files) +
+                    (input.parameters
+                      ? '\nParameters for this run: ' + JSON.stringify(input.parameters, undefined, 2)
+                      : '')
                   : action === 'data'
                     ? 'Run the saved document in a clean R process with your permissions, including file and network access. No output is shared by this action.'
                     : action === 'inspect'
@@ -1239,7 +1280,7 @@ export function activate(context: vscode.ExtensionContext) {
           if (input.previewAction) {
             const report = ui.report!;
             const approval = approvalRevision;
-            const result = await report.act(input.previewAction, true);
+            const result = await report.act(input.previewAction, true, input.parameters);
             if (
               token.isCancellationRequested ||
               approval !== approvalRevision ||
@@ -1306,8 +1347,16 @@ export function activate(context: vscode.ExtensionContext) {
     }),
     vscode.lm.registerTool<Execution>('r4vs_execute', {
       prepareInvocation({input}) {
-        const {code, whole} = checkExecution(input);
+        const {code, whole, doc} = checkExecution(input);
+        const declared = doc && frontMatter(doc);
         const selected = ui.plotId ? ui.plotTarget() : undefined;
+        const message = new vscode.MarkdownString();
+        if (declared)
+          message
+            .appendText(
+              'Without a params of your own, defines it from the top of the report first. That runs any code written there:'
+            )
+            .appendCodeblock(declared, 'yaml');
         return {
           confirmationMessages: {
             title: whole
@@ -1315,7 +1364,7 @@ export function activate(context: vscode.ExtensionContext) {
               : input.create
                 ? 'Create ' + input.create + ' in the live R Environment?'
                 : 'Run R with your account permissions?',
-            message: new vscode.MarkdownString()
+            message: message
               .appendText(
                 label +
                   (selected ? ' · Plot ' + selected.page + ' of ' + selected.total : '') +

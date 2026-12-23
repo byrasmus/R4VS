@@ -56,7 +56,7 @@ enum Command {
 impl Command {
     fn is_read(&self) -> bool {
         match self {
-            Self::Query(Query::Forget(_)) => false,
+            Self::Query(Query::Forget(_) | Query::Parameters(_)) => false,
             Self::Query(_) | Self::Table { .. } => true,
             _ => false,
         }
@@ -103,6 +103,8 @@ enum Query {
         path: String,
     },
     Forget(PlotRemoval),
+    // The front matter of a report, whose params R defines before code from the report runs.
+    Parameters(String),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -877,7 +879,12 @@ fn supervise(
         // A Console line must first receive its boolean parse reply. An interrupt
         // snapshot in place of that reply would break the session protocol.
         // A confirmed removal cannot be interrupted between releasing pages and acknowledgement.
-        session.flight = (session.reading || matches!(command, Command::Code { .. })).then(flight);
+        session.flight = (session.reading
+            || matches!(
+                command,
+                Command::Code { .. } | Command::Query(Query::Parameters(_))
+            ))
+        .then(flight);
         let reply = match &command {
             Command::Console {
                 frame,

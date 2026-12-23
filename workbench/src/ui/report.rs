@@ -19,6 +19,8 @@ pub(super) struct Preview {
     running: bool,
     saved: bool,
     data: bool,
+    #[serde(default)]
+    asking: bool,
     stale: bool,
     // The file being written, then the latest one written.
     format: Option<String>,
@@ -163,10 +165,16 @@ impl Preview {
         }
         disabled("preview-data", busy);
         // A file saves the document first, like the button.
-        for id in ["preview-html", "preview-pdf", "preview-word"] {
+        for id in [
+            "preview-html",
+            "preview-pdf",
+            "preview-word",
+            "preview-parameters",
+        ] {
             disabled(id, self.running && self.data);
         }
         el("format-title").set_inner_text(&format!("{label} to a file"));
+        el("parameters-label").set_inner_text(&format!("{label} with Parameters…"));
         let open = el("preview-open");
         open.set_hidden(self.file.is_none() || self.running);
         if let Some(file) = &self.file {
@@ -201,6 +209,8 @@ impl Preview {
                 }
             } else if self.data {
                 "Running in clean R…"
+            } else if self.asking {
+                "Reading parameters…"
             } else {
                 "Rendering…"
             }
@@ -549,6 +559,7 @@ pub(super) fn mount() {
         ("preview-html", "html"),
         ("preview-pdf", "pdf"),
         ("preview-word", "word"),
+        ("preview-parameters", "parameters"),
     ] {
         click(id, move || {
             close_menu("render-menu", true);

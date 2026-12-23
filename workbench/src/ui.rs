@@ -30,6 +30,17 @@ enum Action<'a> {
     Preview {
         action: &'a str,
     },
+    // VS Code's file dialog for one field of the parameter form.
+    Browse {
+        version: u32,
+        index: usize,
+    },
+    // A report written with chosen parameters, bound to the version the form was made for.
+    Knit {
+        action: &'a str,
+        version: u32,
+        values: Vec<(String, parameters::Value)>,
+    },
     Feedback {
         snapshot: u32,
         version: u32,
@@ -626,6 +637,8 @@ enum Message {
     },
     #[serde(rename = "chunkPlot")]
     ChunkPlot(output::Drawn),
+    Parameters(parameters::Form),
+    Picked(parameters::Picked),
     #[serde(rename = "plotStatus")]
     PlotStatus {
         text: String,
@@ -741,6 +754,7 @@ struct Ui {
     folds: Vec<usize>,
     // The chunk options being edited, and whether new ones become #| lines.
     options: Option<options::Draft>,
+    form: Option<parameters::Form>,
     find: find::Find,
     quarto: bool,
     outline: String,
@@ -979,6 +993,7 @@ mod find;
 mod fold;
 mod options;
 mod output;
+mod parameters;
 mod report;
 mod viewer;
 use viewer::{column_tools, mode, step, viewer_events};
@@ -2892,6 +2907,8 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             plots,
         } => ui.chunk_result(id, output, error, plots),
         Message::ChunkPlot(reply) => ui.chunk_plot(reply),
+        Message::Parameters(form) => parameters::open(ui, form),
+        Message::Picked(file) => parameters::picked(ui, file),
         Message::History { mut commands } => {
             // After Clear Console the host can restore more than one local window.
             commands.drain(..commands.len().saturating_sub(HISTORY_LIMIT));
@@ -3476,6 +3493,7 @@ fn keyboard(event: KeyboardEvent) {
             focus("expand-data");
         }
         (_, "Escape") if !el("chunk-options").hidden() => options::close(false),
+        (_, "Escape") if !el("parameters").hidden() => parameters::close(),
         ("chunk-name" | "chunk-width" | "chunk-height", "Enter") => {
             if !el("chunk-options-apply").has_attribute("disabled") {
                 options::close(true);
@@ -3978,6 +3996,7 @@ pub fn mount() {
     output::mount();
     fold::mount();
     options::mount();
+    parameters::mount();
     find::mount();
     report::mount();
     build::mount();

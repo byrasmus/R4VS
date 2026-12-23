@@ -4,6 +4,7 @@ import * as path from 'node:path';
 
 let serial = 0;
 const editCancelled = 'Data run cancelled because the document changed. Save and run it again.';
+const formCancelled = 'The form did not open because the document changed. Save and choose it again.';
 // Each format runs all code in a clean process and writes a file beside the document.
 const formats = {html: 'HTML', pdf: 'PDF', word: 'Word'} as const;
 type Format = keyof typeof formats;
@@ -19,6 +20,7 @@ const previewActions = [
   'html',
   'pdf',
   'word',
+  'parameters',
   'open'
 ] as const;
 export type PreviewAction = (typeof previewActions)[number];
@@ -26,6 +28,11 @@ export const isPreviewAction = (action: unknown): action is PreviewAction =>
   previewActions.includes(action as PreviewAction);
 export const formatOf = (action: unknown): Format | undefined =>
   Object.hasOwn(formats, String(action)) ? (action as Format) : undefined;
+
+/** Values for what the document declares under params. */
+export type Parameters = Record<string, unknown>;
+export const isParameters = (values: unknown): values is Parameters =>
+  typeof values === 'object' && values !== null && !Array.isArray(values);
 
 /** What the file name says about how the document is written. Rust holds the grammar of each kind. */
 export function documentKind(file: string) {
@@ -36,10 +43,21 @@ export function documentKind(file: string) {
   return extension && 'markdown';
 }
 
+/** The front matter of a report that declares parameters, for R to read. */
+export function frontMatter(doc: vscode.TextDocument) {
+  if (documentKind(doc.uri.path) !== 'markdown') return;
+  const text = doc.getText().replaceAll('\r\n', '\n');
+  const front = /^\s*---[ \t]*\n[^]*?\n(?:---|\.\.\.)[ \t]*(?=\n|$)/.exec(text)?.[0].trimStart();
+  return front && /^params[ \t]*:/m.test(front) ? front : undefined;
+}
+
 export class DocumentPreview {
   private worker?: ChildProcessWithoutNullStreams;
-  private running?: {id: number; version: number; data: boolean; format?: Format};
-  private output?: {version: number; format: Format; path: string};
+  private running?: {id: number; version: number; data: boolean; format?: Format; given?: Parameters; asks?: boolean};
+  private output?: {version: number; format: Format; path: string; parameters?: string[]};
+  // What the form showed and what the user chose last, for this window only.
+  private secret = new Set<string>();
+  private chosen: Parameters = {};
   private readonly document = ++serial;
   private job?: number;
   private last?: {id: number; version: number; kind: string; html: string};
@@ -94,6 +112,7 @@ export class DocumentPreview {
       file: this.output && {
         name: path.basename(this.output.path),
         format: this.output.format,
+        parameters: this.output.parameters,
         version: this.output.version
       },
       artifact: this.last?.id,
@@ -115,6 +134,7 @@ export class DocumentPreview {
       type: 'preview',
       ...this.status,
       data: this.running?.data ?? false,
+      asking: this.running?.asks ?? false,
       html: includePage ? this.last?.html : undefined,
       error: this.error,
       name: path.basename(this.doc.uri.fsPath)
@@ -133,15 +153,16 @@ export class DocumentPreview {
       this.dirty = this.doc.isDirty;
       return this.publish();
     }
-    if (this.dirty && this.doc.isDirty && !this.running && (!this.error || this.error === editCancelled)) {
+    const told = [editCancelled, formCancelled].find(text => text === this.error);
+    if (this.dirty && this.doc.isDirty && !this.running && (!this.error || told)) {
       this.invalidate();
       return;
     }
-    // An edit cancels a running data run. Say so until the next render instead of only showing stale.
-    const cancelled = this.running?.data || this.error === editCancelled;
+    // An edit cancels a running data run or the form. Say so until the next render instead of only showing stale.
+    const cancelled = this.running?.data ? editCancelled : this.running?.asks ? formCancelled : told;
     this.dirty = this.doc.isDirty;
     this.stop();
-    this.error = cancelled ? editCancelled : undefined;
+    this.error = cancelled;
     this.publish();
   }
 
@@ -218,10 +239,11 @@ export class DocumentPreview {
         if (!job || job.id !== Number(id)) continue;
         if (job.format && kind === job.format) {
           this.running = undefined;
-          this.output = {version: job.version, format: job.format, path: body};
+          const parameters = job.given && Object.keys(job.given);
+          this.output = {version: job.version, format: job.format, path: body, parameters};
           this.publish();
           this.show(body).catch(error => vscode.window.showWarningMessage(String(error)));
-          if (this.auto && !this.doc.isDirty && this.last?.version !== this.doc.version) this.render();
+          this.update();
           continue;
         }
         if (job.format) {
@@ -232,8 +254,18 @@ export class DocumentPreview {
           this.fail('Document changed. Refresh the saved version.');
           continue;
         }
-        if (!kind || !['data', 'cached', 'draft', 'changed'].includes(kind)) {
+        if (!kind || !['data', 'cached', 'draft', 'changed', 'parameters'].includes(kind)) {
           this.fail(body || 'The preview could not be generated.');
+          continue;
+        }
+        if (kind === 'parameters') {
+          this.running = undefined;
+          const fields: {name: string; input: string}[] = JSON.parse(body);
+          this.secret = new Set(fields.filter(field => field.input === 'password').map(field => field.name));
+          this.publish();
+          const values = Object.entries(this.chosen);
+          void this.panel.webview.postMessage({type: 'parameters', version: job.version, fields, values});
+          this.update();
           continue;
         }
         this.running = undefined;
@@ -254,7 +286,12 @@ export class DocumentPreview {
     else if (!(await vscode.env.openExternal(uri))) void vscode.window.showWarningMessage('Could not open ' + file);
   }
 
-  private render(run?: 'data' | Format) {
+  // A run for a file or the form can have taken the place of an automatic update.
+  private update() {
+    if (this.auto && !this.doc.isDirty && this.last?.version !== this.doc.version) this.render();
+  }
+
+  private render(run?: 'data' | 'parameters' | Format, given?: Parameters) {
     if (this.closed) return;
     if (this.doc.uri.scheme !== 'file') {
       this.fail('Preview requires a file on the workspace host.');
@@ -265,7 +302,8 @@ export class DocumentPreview {
       return;
     }
     const format = formatOf(run);
-    const job = {id: ++serial, version: this.doc.version, data: !!run, format};
+    const asks = run === 'parameters';
+    const job = {id: ++serial, version: this.doc.version, data: !!run && !asks, format, given, asks};
     // An earlier file must not look like the result of this run.
     if (format) this.output = undefined;
     this.job = job.id;
@@ -275,7 +313,8 @@ export class DocumentPreview {
     try {
       const worker = this.worker ?? this.start();
       // A tool that writes a file reads the document itself. The worker checks it is this text.
-      const text = (format ? path.basename(this.doc.uri.fsPath) + '\n' : '') + this.doc.getText();
+      const text =
+        (format ? `${path.basename(this.doc.uri.fsPath)}\n${JSON.stringify(given ?? {})}\n` : '') + this.doc.getText();
       const mode = run ?? (this.reuse ? 'reuse' : 'draft');
       worker.stdin.write(job.id + ' ' + mode + ' ' + Buffer.byteLength(text) + '\n');
       worker.stdin.write(text);
@@ -284,10 +323,38 @@ export class DocumentPreview {
     }
   }
 
-  async act(action: PreviewAction, agent = false) {
+  /** Writes the file with the values from the form, made for this version of the document. */
+  async knit(action: unknown, version: unknown, values: unknown) {
+    const given = Array.isArray(values) ? Object.fromEntries(values) : undefined;
+    const format = formatOf(action);
+    if (!format || !given) throw new Error('Invalid parameters.');
+    if (this.doc.isDirty || this.doc.version !== version)
+      throw new Error('The document changed while the form was open. Open the parameters again.');
+    this.chosen = Object.fromEntries(Object.entries(given).filter(([name]) => !this.secret.has(name)));
+    return this.act(format, false, given);
+  }
+
+  /** Lets the user pick the file for one field. Code in the report runs from the report's folder. */
+  async browse(version: unknown, index: number) {
+    const folder = path.dirname(this.doc.uri.fsPath);
+    const [file] =
+      (await vscode.window.showOpenDialog({defaultUri: vscode.Uri.file(folder), openLabel: 'Choose'})) ?? [];
+    if (!file || this.closed) return;
+    const inside = path.relative(folder, file.fsPath);
+    const outside = inside.startsWith('..') || path.isAbsolute(inside);
+    const name = (outside ? file.fsPath : inside).replaceAll(path.sep, '/');
+    void this.panel.webview.postMessage({type: 'picked', version, index, path: name});
+  }
+
+  async act(action: PreviewAction, agent = false, given?: Parameters) {
     if (this.closed || !this.current() || !this.panel.active || !vscode.workspace.isTrusted)
       throw new Error('The active report or project changed.');
     if (!this.accepts(action)) throw new Error('This kind of document only compiles to PDF.');
+    if (given && !formatOf(action)) throw new Error('Parameters belong to html, pdf or word.');
+    if (agent && action === 'parameters')
+      throw new Error(
+        'The form belongs to the user. Read params in the document and pass values with html, pdf or word.'
+      );
     if (action === 'inspect') return {...this.status, output: this.last?.html, error: this.error};
     if (action === 'open') {
       if (!this.output) throw new Error('Knit or render the report to a file first.');
@@ -303,7 +370,10 @@ export class DocumentPreview {
       if (!isPreviewAction(action)) throw new Error('Unknown preview action.');
       const format = formatOf(action);
       const free = () => {
-        if (this.running && (action === 'data' || this.running.format || (format && this.running.data)))
+        if (
+          this.running &&
+          (action === 'data' || this.running.format || ((format || action === 'parameters') && this.running.data))
+        )
           throw new Error('Wait for the current preview or cancel it first.');
       };
       free();
@@ -333,7 +403,7 @@ export class DocumentPreview {
           throw new Error('Report changed while waiting. Review it and try again.');
       }
       if (action === 'draft' || action === 'reuse') this.reuse = action === 'reuse';
-      this.render(format ?? (action === 'data' ? action : undefined));
+      this.render(format ?? (action === 'data' || action === 'parameters' ? action : undefined), given);
     }
     return this.status;
   }

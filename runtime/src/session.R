@@ -587,6 +587,39 @@ function(input) {
   # The viewer library stops R only while it evaluates the line the supervisor names.
   disarm <- function() if (interruptible) .Call(routines()$disarm)
 
+  # Like RStudio, code from a report finds its declared parameters in the global environment. The
+  # class is RStudio's and tells rmarkdown that it may replace them. An object the user made stays,
+  # and so does a value the user changed until the front matter is another.
+  defined <- NULL
+  define_params <- function(front) {
+    if (exists("params", envir = .GlobalEnv, inherits = FALSE) &&
+      (identical(front, defined) || !inherits(get("params", envir = .GlobalEnv), "knit_param_list")))
+      return(invisible())
+    if (!requireNamespace("knitr", quietly = TRUE)) stop("Install knitr in the selected R library.")
+    # A plot drawn by a default belongs to no code the user ran.
+    before <- grDevices::dev.cur()
+    open <- grDevices::dev.list()
+    old <- options(device = function(...) grDevices::pdf(NULL))
+    grDevices::pdf(NULL)
+    on.exit({
+      options(old)
+      for (device in setdiff(grDevices::dev.list(), open)) grDevices::dev.off(device)
+      if (before %in% grDevices::dev.list()) grDevices::dev.set(before)
+    })
+    # yaml only warns when a default written as code fails, and gives the code itself as the value.
+    declared <- withCallingHandlers(
+      knitr::knit_params(strsplit(front, "\n", fixed = TRUE)[[1L]]),
+      warning = function(w) {
+        if (startsWith(conditionMessage(w), "an error occurred when handling type"))
+          stop("A default value written as code failed.", call. = FALSE)
+      }
+    )
+    if (!length(declared)) return(invisible())
+    values <- lapply(declared, function(param) param$value)
+    assign("params", structure(values, class = "knit_param_list"), envir = .GlobalEnv)
+    defined <<- front
+  }
+
   # Instantiate this fixed dispatcher once per request. Reusing the closure can make R
   # compile every branch on the second request, even for a single plot redraw.
   dispatch <- quote(function(command, line) {
@@ -706,6 +739,7 @@ function(input) {
             rendered <- c(list(raster = raster), size)
           },
           export = exported <- export_plot(command$export),
+          parameters = define_params(command$parameters),
           forget = {
             ids <- command$forget[["plots"]]
             if (!is.null(ids)) {

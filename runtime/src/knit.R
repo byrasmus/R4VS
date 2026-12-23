@@ -12,6 +12,56 @@ local({
   setwd(dirname(job[[1]]))
   file <- basename(job[[1]])
 
+  # The values the user chose, as JSON. Each gets the type of the default it replaces.
+  chosen <- function() {
+    given <- jsonlite::fromJSON(job[[3]])
+    if (!length(given)) {
+      return(NULL)
+    }
+    text <- readLines(file, encoding = "UTF-8", warn = FALSE)
+    declared <- knitr::knit_params(text, evaluate = FALSE)
+    # Only a default written as code has to run before its type is known.
+    if (any(vapply(declared[names(given)], function(param) !is.null(param$expr), NA))) {
+      declared <- knitr::knit_params(text)
+    }
+    typed <- function(value, name) {
+      like <- declared[[name]]$value
+      # The message leaves out the value, which can be a password.
+      refuse <- function(e) stop("The value given for ", name, " does not fit that parameter.", call. = FALSE)
+      tryCatch(
+        {
+          several <- length(like) > 1 || isTRUE(declared[[name]]$multiple)
+          if (is.null(value) || (is.list(value) && length(value)) || (length(value) != 1 && !several)) stop("shape")
+          # R reads 31-12-2025 as a day in the year 31.
+          day <- "^[0-9]{4}-[0-9]{2}-[0-9]{2}"
+          new <- if (inherits(like, "POSIXct")) {
+            if (!all(grepl(paste0(day, "([ T][0-9]{2}:[0-9]{2}(:[0-9]{2})?)?$"), value))) stop("date")
+            zone <- attr(like, "tzone")
+            as.POSIXct(sub("T", " ", value, fixed = TRUE), tz = if (length(zone)) zone[[1]] else "")
+          } else if (inherits(like, "Date")) {
+            if (!all(grepl(paste0(day, "$"), value))) stop("date")
+            as.Date(value)
+          } else if (is.integer(like) && all(as.numeric(value) %% 1 == 0)) {
+            as.integer(value)
+          } else if (is.numeric(like)) {
+            as.numeric(value)
+          } else if (is.logical(like)) {
+            as.logical(value)
+          } else if (is.character(like)) {
+            as.character(value)
+          } else {
+            value
+          }
+          if (anyNA(new)) stop("missing")
+          new
+        },
+        error = refuse,
+        warning = refuse
+      )
+    }
+    Map(typed, given, names(given))
+  }
+
   # RStudio's choices in the document itself, such as "% !Rnw weave = knitr".
   choice <- function(key, known) {
     pattern <- paste0("^\\s*%+\\s*!\\s*", key, "\\s*=\\s*(\\S+).*$")
@@ -130,7 +180,7 @@ local({
       snw = pdf(TRUE),
       {
         need("rmarkdown")
-        rmarkdown::render(file, job[[2]], encoding = "UTF-8", quiet = TRUE, envir = new.env(parent = globalenv()))
+        rmarkdown::render(file, job[[2]], params = chosen(), encoding = "UTF-8", quiet = TRUE, envir = new.env(parent = globalenv()))
       }
     ),
     finally = sink()

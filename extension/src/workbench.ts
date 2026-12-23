@@ -115,6 +115,7 @@ export type Query =
   | {table: Window}
   | {object: {name: string; limit?: number}}
   | {render: {plot: string; pane: boolean} & PlotSize}
+  | {parameters: string}
   | {forget: {plot: string} | {plots: string[]}}
   | {export: {plot: string; format: PlotFormat; path: string} & PlotSize};
 export type ConsoleInput =
@@ -1792,10 +1793,15 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             await start;
             break;
           }
+          case 'browse':
+            if (report && Number.isSafeInteger(message.index)) await report.browse(message.version, message.index);
+            break;
+          case 'knit':
           case 'preview':
             if (report && panel.active && this.connected(panel, doc)) {
               try {
-                await report.act(message.action);
+                if (message.type === 'knit') await report.knit(message.action, message.version, message.values);
+                else await report.act(message.action);
               } catch (error) {
                 void vscode.window.showWarningMessage(String(error));
               }

@@ -559,6 +559,10 @@
               ],
               "description": "Inspect the approved preview or error. Data runs all saved code in separate R only on an explicit request. Html, pdf and word do the same and write that file beside the document or in the project output folder. Open shows it. Verify file.name, file.format and file.version via fresh status. Refresh, draft and reuse never execute code. Pause or resume automatic save previews. Verify new job, version, kind, failed and stale via fresh status."
             },
+            "parameters": {
+              "type": "object",
+              "description": "Only with html, pdf or word of an .Rmd or .qmd. Values by name for what the document declares under params, for this run only. Read the names and types there first. Give changed values only, dates as YYYY-MM-DD. The user sees every value. Verify the names in file.parameters."
+            },
             "fixDelimiter": {
               "type": "boolean",
               "description": "Only for a requested correction with feedback.canFix. Show the exact single delimiter edit for approval and check fresh diagnostics afterwards."

@@ -1059,18 +1059,61 @@ textarea {
 #chunk-options {
   right: calc(var(--outline, 0px) + 16px);
 }
-#chunk-options .fields {
+#parameters {
+  top: 34px;
+  max-height: calc(100% - 42px);
+  overflow: hidden auto;
+}
+#parameters > * {
+  flex-shrink: 0;
+}
+#parameter-fields {
+  display: contents;
+}
+#source .fields {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
   align-items: center;
   gap: 8px 12px;
 }
-#chunk-options :is(input, select) {
+#source .fields :is(input, select) {
   width: 100%;
   min-width: 0;
   height: 24px;
 }
-#chunk-options .size {
+#source .fields textarea {
+  width: 100%;
+  min-width: 0;
+  resize: vertical;
+  outline: revert;
+}
+#source .fields output {
+  min-width: 3ch;
+  text-align: right;
+}
+#source .fields .size > code {
+  flex: none;
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--dim);
+}
+#source .fields .size > code:empty {
+  display: none;
+}
+#source .fields .size > button {
+  flex: none;
+  height: 24px;
+  padding: 0 10px;
+}
+#source .fields input[type='checkbox'] {
+  width: 16px;
+  height: 16px;
+}
+#source .fields select[multiple] {
+  height: auto;
+}
+#source .fields .size {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -1085,7 +1128,8 @@ textarea {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-#chunk-options-error {
+#chunk-options-error,
+#parameters-error {
   color: var(--error);
 }
 #chunk-actions {
@@ -2348,7 +2392,8 @@ button.row:hover code {
   min-width: 0;
   height: 20px;
 }
-input {
+input,
+#source .fields textarea {
   font: inherit;
   border-radius: 4px;
   background: var(--vscode-input-background, var(--raised));

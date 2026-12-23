@@ -10,6 +10,7 @@ type Json = any;
 // VS Code loads this file with require, which rules out a top-level await.
 const require = createRequire(import.meta.url);
 const {Workbench}: Json = require('../../out/workbench.js');
+const {DocumentPreview}: Json = require('../../out/preview.js');
 const {reopenStartupFiles}: Json = require('../../out/extension.js');
 const invoke = async (...args: Parameters<typeof vscode.lm.invokeTool>): Promise<Json> => vscode.lm.invokeTool(...args);
 
@@ -1172,6 +1173,68 @@ export async function run() {
       await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
     } finally {
       await vscode.workspace.fs.delete(slow);
+    }
+  }
+  // The form and Copilot give values for one run. Neither changes the report, and a password is not kept.
+  const given = vscode.Uri.file(path.join(path.dirname(fixture), 'r4vs-given-' + process.pid + '.Rmd'));
+  const declared = '---\nparams:\n  n: 5\n  kode: {value: "", input: password}\n---\n\n`r params$n * 6` slut\n';
+  await vscode.workspace.fs.writeFile(given, Buffer.from(declared));
+  // The written page must not open outside the test.
+  const {show} = DocumentPreview.prototype;
+  DocumentPreview.prototype.show = async () => {};
+  try {
+    await vscode.commands.executeCommand('vscode.open', given, {preview: false});
+    const settled = async (check: (preview: Json) => boolean) => {
+      const deadline = Date.now() + 30000;
+      for (;;) {
+        const current = (await status()).preview;
+        if (current?.job && !current.running && check(current)) return current;
+        assert.ok(Date.now() < deadline, 'The report did not settle: ' + JSON.stringify(current));
+      }
+    };
+    await settled(() => true);
+    const shown = live.report;
+    assert.equal(shown.doc.uri.path, given.path);
+    await shown.act('parameters');
+    await settled(() => shown.secret.size > 0);
+    const {version} = shown.doc;
+    await assert.rejects(shown.knit('html', version - 1, []), /changed while the form was open/);
+    await assert.rejects(shown.knit('data', version, []), /Invalid parameters/);
+    const written = async (number: string) => {
+      const {file} = await settled(p => p.file || p.failed);
+      assert.ok(file, shown.error);
+      const page = await vscode.workspace.fs.readFile(vscode.Uri.file(given.fsPath.replace(/Rmd$/, 'html')));
+      assert.match(Buffer.from(page).toString(), new RegExp(number + ' slut'));
+      return file.parameters;
+    };
+    const values = [
+      ['n', 7],
+      ['kode', 'hemmelig']
+    ];
+    await shown.knit('html', version, values);
+    assert.deepEqual(await written('42'), ['n', 'kode']);
+    assert.deepEqual(shown.chosen, {n: 7});
+    assert.doesNotMatch(JSON.stringify(await status()), /hemmelig/);
+    const agent = async (input: Json) => inspect({surface: 'source', preview: (await status()).preview.id, ...input});
+    await assert.rejects(agent({previewAction: 'parameters'}), /Read params in the document/);
+    await assert.rejects(agent({previewAction: 'refresh', parameters: {n: 9}}), /Pass parameters as an object/);
+    await assert.rejects(agent({previewAction: 'html', parameters: [9]}), /Pass parameters as an object/);
+    await agent({previewAction: 'html', parameters: {n: 9}});
+    assert.deepEqual(await written('54'), ['n']);
+    assert.equal(shown.doc.getText(), declared);
+    // Run Chunk defines them first, as in RStudio.
+    const target = {owner: live.nextOwner, console: 'stopifnot(params$n == 5)', sourceLine: 7};
+    const ran = await live.run(target, shown.doc, (await status()).session, shown.panel);
+    assert.equal(ran.error, null);
+  } finally {
+    Object.assign(DocumentPreview.prototype, {show});
+    try {
+      await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+    } finally {
+      await vscode.workspace.fs.delete(given);
+      try {
+        await vscode.workspace.fs.delete(vscode.Uri.file(given.fsPath.replace(/Rmd$/, 'html')));
+      } catch {}
     }
   }
   // Sweave and LaTeX compile only on request. Opening and saving run nothing, and a page is refused.

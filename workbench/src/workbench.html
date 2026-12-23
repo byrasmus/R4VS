@@ -216,6 +216,9 @@
       <button id="preview-word" role="menuitem" aria-describedby="format-note"
         ><svg><use href="#i-word" /></svg>Word</button
       >
+      <button id="preview-parameters" role="menuitem" aria-describedby="format-note"
+        ><svg><use href="#i-gear" /></svg><span id="parameters-label">Knit with Parameters…</span></button
+      >
       <p id="format-note" role="presentation"
         >A file runs all code in a clean process, replaces an earlier file and opens when it is done. Saving updates the
         preview and never runs code.</p
@@ -241,6 +244,30 @@
       <button role="menuitem" data-outputs="collapse">Collapse All Output</button>
       <button role="menuitem" data-outputs="clear">Clear Output</button>
       <button role="menuitem" data-outputs="clear-all">Clear All Output</button>
+    </div>
+    <div id="parameters" class="popover" role="dialog" aria-labelledby="parameters-title" hidden>
+      <strong id="parameters-title">Knit with Parameters</strong>
+      <p id="parameters-none"
+        >This report declares no parameters. Add them under <code>params:</code> at the top of the document.</p
+      >
+      <div id="parameters-form" class="fields">
+        <div id="parameter-fields"></div>
+        <label for="parameters-format">Output</label>
+        <select id="parameters-format"
+          ><option value="html">HTML</option
+          ><option value="pdf">PDF</option
+          ><option value="word">Word</option></select
+        >
+      </div>
+      <p id="parameters-note"
+        >Runs all code in a clean process with these values, replaces an earlier file and opens it. The report itself
+        stays unchanged.</p
+      >
+      <p id="parameters-error" role="alert" hidden></p>
+      <div class="actions">
+        <button id="parameters-cancel">Cancel</button>
+        <button id="parameters-knit" class="primary">Knit</button>
+      </div>
     </div>
     <div id="chunk-options" class="popover" role="dialog" aria-labelledby="chunk-options-title" hidden>
       <strong id="chunk-options-title">Chunk Options</strong>

@@ -73,6 +73,8 @@ test.beforeEach(async ({page}) => {
             'findInFiles',
             'selection',
             'place',
+            'knit',
+            'browse',
             'preview',
             'execute',
             'chunkPlot',
@@ -249,7 +251,8 @@ test('report preview keeps the last page, blocks active markup and toggles in So
   await expect(page.locator('#render-more')).toBeFocused();
   await page.keyboard.press('Enter');
   await page.keyboard.press('End');
-  await expect(menu.getByRole('menuitem', {name: 'Word'})).toBeFocused();
+  await expect(menu.getByRole('menuitem', {name: 'with Parameters'})).toBeFocused();
+  await page.keyboard.press('ArrowUp');
   await page.keyboard.press('Enter');
   await expect(menu).toBeHidden();
   expect(await page.evaluate(() => window.preview.action)).toBe('word');
@@ -2312,6 +2315,133 @@ test('Chunk results show under the chunk without changing the text or its undo h
   await page.getByRole('button', {name: 'Clear output'}).click();
   await expect(result).toHaveCount(0);
   await expect(page.locator('#editor')).not.toHaveClass(/spaced/);
+});
+
+test('Knit with Parameters lists the declared values and sends only the changed ones', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  await post({type: 'document', text: '# A\n', crlf: false, kind: 'markdown', version: 3});
+  const preview = {type: 'preview', version: 3, name: 'r.Rmd', saved: true, auto: true, reuse: false};
+  await post({...preview, running: false, data: false, stale: false});
+  await page.locator('#render-more').click();
+  await page.getByRole('menuitem', {name: 'Knit with Parameters…'}).click();
+  await expect.poll(() => page.evaluate(() => window.preview)).toEqual({type: 'preview', action: 'parameters'});
+  const field = (name: string, input: string, rest: object = {}) => ({
+    name,
+    label: name,
+    input,
+    value: null,
+    code: null,
+    multiple: false,
+    choices: [],
+    min: null,
+    max: null,
+    ...rest
+  });
+  const choices = ['a', 'b', 'c'].map(value => ({label: value.toUpperCase(), value}));
+  const fields = [
+    field('n', 'numeric', {value: 5, min: 1, max: 10}),
+    field('navn', 'text', {value: '<b>Åse</b>'}),
+    field('dato', 'text', {code: 'Sys.Date()'}),
+    field('til', 'checkbox', {value: true}),
+    field('by', 'select', {value: 'a', choices}),
+    field('flere', 'select', {value: ['a', 'b'], multiple: true, choices}),
+    field('kode', 'password', {value: ''}),
+    field('tal', 'none', {value: [1, 2]})
+  ];
+  const form = page.getByRole('dialog', {name: 'Knit with Parameters'});
+  const open = (values: Json[] = []) => post({type: 'parameters', version: 3, fields, values});
+  const knit = async () => {
+    await form.getByRole('button', {name: 'Knit'}).click();
+    await expect(form).toBeHidden();
+    return page.evaluate(() => window.knit);
+  };
+  await open();
+  await expect(form.getByLabel('n', {exact: true})).toBeFocused();
+  await expect(form.getByLabel('navn')).toHaveValue('<b>Åse</b>');
+  await expect(form.getByLabel('dato')).toHaveAttribute('placeholder', 'Sys.Date()');
+  expect(await knit()).toEqual({type: 'knit', action: 'html', version: 3, values: []});
+  await expect(page.locator('#parameter-fields')).toBeEmpty();
+
+  // A number outside the limits stays in the form. Enter knits.
+  await open();
+  await form.getByLabel('n', {exact: true}).fill('11');
+  await page.keyboard.press('Enter');
+  await expect(form.getByRole('alert')).toHaveText('Give a number within the limits for n.');
+  await expect(form.getByLabel('n', {exact: true})).toBeFocused();
+  await form.getByLabel('n', {exact: true}).fill('7.5');
+  await form.getByLabel('navn').fill('Bo');
+  await form.getByLabel('dato').fill('2025-12-31');
+  await form.getByLabel('til').uncheck();
+  await form.getByLabel('by').selectOption({label: 'B'});
+  await form.getByLabel('flere').selectOption([{label: 'C'}]);
+  await form.getByLabel('kode').fill('hemmelig');
+  await form.getByLabel('Output').selectOption('word');
+  const values = [
+    ['n', 7.5],
+    ['navn', 'Bo'],
+    ['dato', '2025-12-31'],
+    ['til', false],
+    ['by', 'b'],
+    ['flere', ['c']],
+    ['kode', 'hemmelig']
+  ];
+  expect(await knit()).toEqual({type: 'knit', action: 'word', version: 3, values});
+
+  // Earlier choices return. Escape sends nothing and gives Source the focus.
+  await open([['n', 7.5]]);
+  await expect(form.getByLabel('n', {exact: true})).toHaveValue('7.5');
+  await page.evaluate(() => (window.knit = undefined));
+  await page.keyboard.press('Escape');
+  await expect(form).toBeHidden();
+  await expect(page.locator('#script')).toBeFocused();
+  expect(await page.evaluate(() => window.knit)).toBeUndefined();
+
+  // A control that cannot hold the report's value says nothing until the user changes it.
+  const odd = [
+    field('tal', 'none'),
+    field('linjer', 'text', {value: 'a\nb'}),
+    field('by', 'select', {value: 'z', choices}),
+    field('na', 'checkbox'),
+    field('uden', 'numeric'),
+    field('dag', 'date', {code: 'Sys.Date()'}),
+    field('trin', 'slider', {value: 5, min: 1, max: 9, step: 2}),
+    field('fil', 'file', {value: 'a.csv'})
+  ];
+  await post({type: 'parameters', version: 3, fields: odd, values: [['na', true]]});
+  await expect(form.getByLabel('linjer')).toBeFocused();
+  await expect(form.getByLabel('linjer')).toHaveValue('a\nb');
+  await expect(form.getByLabel('by')).toHaveValue('');
+  expect((await knit()).values).toEqual([['na', true]]);
+  await post({type: 'parameters', version: 3, fields: odd, values: []});
+  await expect(form.getByRole('status')).toHaveText('5');
+  await form.getByRole('slider').press('ArrowRight');
+  await expect(form.getByRole('status')).toHaveText('7');
+  await form.getByLabel('dag').fill('2026-01-02');
+  await form.getByLabel('dag').press('Delete');
+  await form.getByRole('button', {name: 'Knit'}).click();
+  await expect(form.getByRole('alert')).toHaveText('Give a whole date for dag, or clear it.');
+  await form.getByLabel('dag').fill('2026-01-02');
+  await form.getByRole('button', {name: 'Browse for fil'}).click();
+  await expect.poll(() => page.evaluate(() => window.browse)).toEqual({type: 'browse', version: 3, index: 7});
+  await post({type: 'picked', version: 2, index: 7, path: 'gammel.csv'});
+  await post({type: 'picked', version: 3, index: 7, path: 'data/ø.csv'});
+  await expect(form.getByRole('textbox', {name: 'fil', exact: true})).toHaveValue('data/ø.csv');
+
+  // An edit in Source keeps what the user typed.
+  await post({type: 'document', text: '# B\n', crlf: false, kind: 'markdown', version: 4});
+  await form.getByRole('button', {name: 'Knit'}).click();
+  await expect(form.getByRole('alert')).toContainText('The document changed after this form opened');
+  await expect(form.getByLabel('dag')).toHaveValue('2026-01-02');
+  await post({type: 'document', text: '# A\n', crlf: false, kind: 'markdown', version: 3});
+  expect((await knit()).values).toEqual([
+    ['dag', '2026-01-02'],
+    ['trin', 7],
+    ['fil', 'data/ø.csv']
+  ]);
+
+  await post({type: 'parameters', version: 3, fields: [], values: []});
+  await expect(form).toContainText('This report declares no parameters');
+  await expect(form.getByRole('button', {name: 'Knit'})).toBeHidden();
 });
 
 test('The Chunk menu expands, collapses and clears output like RStudio', async ({page}) => {

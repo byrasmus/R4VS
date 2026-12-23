@@ -607,6 +607,35 @@ test.suite('R sessions', {concurrency}, () => {
     assert.equal((await r.read()).output, '1 0', 'no open devices or files remain');
   });
 
+  test("code from a report finds the report's parameters, but never replaces the user's own", async t => {
+    const r = await start(t);
+    const run = async (code: string) => {
+      r.send(code);
+      return (await r.read()).output;
+    };
+    if ((await run('cat(requireNamespace("knitr", quietly = TRUE))')) !== 'TRUE') return t.skip('knitr is required.');
+    const define = async (front: string) => {
+      r.send({parameters: front});
+      return (await r.read()).result.error;
+    };
+    assert.ifError(await define('---\nparams:\n  n: 5\n  dag: !r as.Date("2026-01-02")\n---'));
+    assert.equal(await run('cat(params$n, class(params$dag), class(params))'), '5 Date knit_param_list');
+    assert.ifError(await define('---\nparams:\n  n: 6\n---'));
+    assert.equal(await run('cat(params$n)'), '6');
+    assert.match((await define('---\nparams:\n  n: !r stop("nej")\n---')) ?? '', /written as code failed/);
+    // A default can draw, use random numbers or take long. Unchanged front matter runs it once.
+    const draws = '---\nparams:\n  n: !r "{plot(1); dev.new(); plot(2); runif(1)}"\n---';
+    r.send({parameters: draws});
+    const drawn = await r.read();
+    assert.deepEqual([drawn.result.error, drawn.result.plot, drawn.image?.length ?? 0], [null, null, 0]);
+    assert.equal(await run('cat(length(dev.list())); params$n <- 10; set.seed(1); a <- runif(1); set.seed(1)'), '0');
+    assert.ifError(await define(draws));
+    assert.equal(await run('cat(params$n, identical(a, runif(1)))'), '10 TRUE');
+    assert.equal(await run('params <- list(n = 1); cat(params$n)'), '1');
+    assert.ifError(await define('---\nparams:\n  n: 7\n---'));
+    assert.equal(await run('cat(params$n)'), '1');
+  });
+
   test('the pane draws grey in the editor theme and exports keep the plot colours', async t => {
     const r = await start(t);
     const dir = await fs.mkdtemp(path.join(tmpdir(), 'r4vs-theme-'));

@@ -95,23 +95,23 @@ test(
       const shell = process.platform === 'win32' ? 'cmd /c echo hej' : 'echo hej';
       let text = '---\ntitle: Øl\n---\n\n```{r}\ninvisible(system("' + shell + '"))\ncat(6 * 7, "støj")\n```\n';
       fs.writeFileSync(file, text);
-      const page = await render('html', name + '\n' + text, 'html');
+      const page = await render('html', name + '\n{}\n' + text, 'html');
       assert.match(fs.readFileSync(page, 'utf8'), /42 støj/);
       assert.equal(path.dirname(page), fs.realpathSync.native(cwd));
-      const word = await render('word', name + '\n' + text, 'word');
+      const word = await render('word', name + '\n{}\n' + text, 'word');
       assert.equal(fs.readFileSync(word).subarray(0, 2).toString(), 'PK');
       // Only the approved text may run, and only it may be reported as written.
-      assert.match(await render('html', name + '\n' + text + 'nyt', 'error'), /not the version that was started/);
+      assert.match(await render('html', name + '\n{}\n' + text + 'nyt', 'error'), /not the version that was started/);
       const edits = text + '\n```{r}\ncat("x", file = "' + name + '", append = TRUE)\n```\n';
       fs.writeFileSync(file, edits);
-      assert.match(await render('html', name + '\n' + edits, 'error'), /not the version that was started/);
+      assert.match(await render('html', name + '\n{}\n' + edits, 'error'), /not the version that was started/);
       text += '\n```{r}\nstop("ikke i dag")\n```\n';
       fs.writeFileSync(file, text);
-      assert.match(await render('html', name + '\n' + text, 'error'), /^Line \d+ · Render failed[^]*ikke i dag/);
+      assert.match(await render('html', name + '\n{}\n' + text, 'error'), /^Line \d+ · Render failed[^]*ikke i dag/);
       // Last, because rmarkdown then leaves its copy of a name with spaces behind.
       const quits = '```{r}\nquit(save = "no")\n```\n';
       fs.writeFileSync(file, quits);
-      assert.match(await render('html', name + '\n' + quits, 'error'), /stopped before the file was written/);
+      assert.match(await render('html', name + '\n{}\n' + quits, 'error'), /stopped before the file was written/);
     }
     // The code sees the report's parameters, also when inline code marks the whole report.
     const given = '---\nparams:\n  n: 6\n  navn: Åse\n  dato: !r as.Date("2026-01-02")\n---\n\n';
@@ -221,7 +221,7 @@ test('Sweave and LaTeX become a PDF, and a failure or Stop claims none', {timeou
   const {cwd, send, render, watch} = worker(t, env);
   const compile = (name: string, text: string, expected = 'pdf') => {
     fs.writeFileSync(path.join(cwd, name), text);
-    return render('pdf', name + '\n' + text, expected);
+    return render('pdf', name + '\n{}\n' + text, expected);
   };
   const tex = '\\documentclass{article}\n\\begin{document}\nÆ\n\\end{document}\n';
   const pdf = await compile('artikel æ.tex', tex);
@@ -283,7 +283,7 @@ test('Sweave and LaTeX become a PDF, and a failure or Stop claims none', {timeou
   const waits = tex.replace('Æ', 'vent');
   fs.writeFileSync(path.join(cwd, 'v.tex'), waits);
   const changes = fs.promises.watch(cwd, {signal: AbortSignal.timeout(15000)});
-  send('pdf', 'v.tex\n' + waits);
+  send('pdf', 'v.tex\n{}\n' + waits);
   let pid = 0;
   for await (const {filename} of changes) {
     pid = Number(/^running-(\d+)$/.exec(filename ?? '')?.[1] ?? 0);
@@ -293,4 +293,123 @@ test('Sweave and LaTeX become a PDF, and a failure or Stop claims none', {timeou
   send('stop');
   await compile('artikel æ.tex', tex);
   assert.throws(() => process.kill(pid, 0), {code: 'ESRCH'}, 'Stop left the engine running');
+});
+
+test('A report is written with the parameters the user chose', {timeout: 120000}, async t => {
+  const probe = 'quit(status=as.integer(!requireNamespace("rmarkdown",quietly=TRUE)))';
+  if (spawnSync('Rscript', ['--vanilla', '-e', probe]).status !== 0) return t.skip('rmarkdown is required.');
+  const {cwd, render} = worker(t);
+  const front = `---
+params:
+  n: 5
+  andel: 0.5
+  navn: Åse
+  tom: x
+  dato: !r 'as.Date({file.create("ran"); "2026-01-02"})'
+  til: true
+  by:
+    label: Vælg by
+    value: aarhus
+    choices: {Århus: aarhus, Vejle: vejle}
+  flere: {value: [a, b], multiple: true, choices: [a, b, c], input: select}
+  kode: {value: "", input: password}
+  tal: [1, 2]
+---
+`;
+  const code = '\n```{r, echo=FALSE, comment=""}\ncat(params$n, class(params$n), "slut")\n```\n';
+  const all =
+    '\n```{r, echo=FALSE, comment=""}\nwriteLines(as.character(jsonlite::toJSON(c(params, klasser = list(lapply(params, function(p) class(p)[1]))), auto_unbox = TRUE)), "svar.json")\n```\n';
+
+  // Reading the declarations runs none of the report's code.
+  const fields = JSON.parse(await render('parameters', front + all, 'parameters'));
+  assert.equal(fs.existsSync(path.join(cwd, 'ran')), false);
+  assert.deepEqual(
+    fields.map((f: {name: string; input: string}) => f.name + ' ' + f.input),
+    'n numeric,andel numeric,navn text,tom text,dato date,til checkbox,by select,flere select,kode password,tal none'.split(
+      ','
+    )
+  );
+  assert.equal(fields[0].value, 5);
+  assert.match(fields[4].code, /as\.Date/);
+  assert.equal(fields[4].value, null);
+  assert.equal(fields[6].label, 'Vælg by');
+  assert.deepEqual(fields[6].choices[0], {label: 'Århus', value: 'aarhus'});
+  assert.deepEqual(JSON.parse(await render('parameters', 'Ingen\n', 'parameters')), []);
+  // Code in a limit or a choice, and values without a control, leave the rest of the form usable.
+  const odd = `---
+params:
+  n: {value: 5, min: !r file.create("ran"), max: 9, label: !r file.create("ran")}
+  by: {value: a, choices: !r 'c("a", "b")'}
+  valg: {value: a, choices: [a, !r file.create("ran")]}
+  kort: {value: {a: 1, b: 2}}
+  uden: {value: .na.real, input: numeric}
+  uendelig: .inf
+  skyder: {value: 5, min: 1, max: 9, step: 2}
+  fil: {value: a.csv, input: file, label: [x, y]}
+---
+`;
+  const strange = JSON.parse(await render('parameters', odd, 'parameters'));
+  assert.equal(fs.existsSync(path.join(cwd, 'ran')), false);
+  assert.deepEqual(
+    strange.map((f: {name: string; input: string}) => f.name + ' ' + f.input),
+    'n numeric,by none,valg none,kort none,uden numeric,uendelig numeric,skyder slider,fil file'.split(',')
+  );
+  assert.deepEqual([strange[0].min, strange[0].max, strange[0].label], [null, 9, 'n']);
+  assert.deepEqual([strange[3].value, strange[4].value, strange[5].value], [null, null, null]);
+  assert.equal(strange[6].step, 2);
+  assert.equal(strange[7].label, 'fil');
+
+  const file = path.join(cwd, 'r.Rmd');
+  const knit = (values: object, expected = 'html', text = front + all) => {
+    fs.writeFileSync(file, text);
+    return render('html', 'r.Rmd\n' + JSON.stringify(values) + '\n' + text, expected);
+  };
+  const answer = () => JSON.parse(fs.readFileSync(path.join(cwd, 'svar.json'), 'utf8'));
+  await knit({});
+  assert.equal(answer().n, 5);
+  const chosen = {
+    n: 7,
+    andel: 2,
+    navn: 'Bo "Ø" \\ \'x\'\nny linje',
+    tom: '',
+    dato: '2025-12-31',
+    til: false,
+    by: 'vejle',
+    flere: ['c'],
+    kode: 'hemmelig'
+  };
+  await knit(chosen);
+  const {klasser, tal, ...rest} = answer();
+  assert.deepEqual(rest, {...chosen, flere: 'c'});
+  assert.deepEqual(tal, [1, 2]);
+  assert.deepEqual([klasser.n, klasser.andel, klasser.dato, klasser.til].join(), 'integer,numeric,Date,logical');
+
+  // Nothing runs with a name the report does not declare, and a refusal never repeats the value.
+  fs.rmSync(path.join(cwd, 'svar.json'));
+  assert.match(await knit({m: 1}, 'error'), /declares no parameter named m/);
+  const refused = await knit({n: 'hemmelig'}, 'error');
+  assert.match(refused, /given for n does not fit/);
+  assert.doesNotMatch(refused, /hemmelig/);
+  // R reads a Danish date as a day in the year 31.
+  for (const value of ['31-12-2025', '2026-02-31', null, ['2026-01-02', '2026-01-03']])
+    assert.match(await knit({dato: value}, 'error'), /given for dato does not fit/);
+  for (const value of [null, [1, 2], {a: 1}]) assert.match(await knit({n: value}, 'error'), /given for n does not fit/);
+  assert.equal(fs.existsSync(path.join(cwd, 'svar.json')), false);
+  const clock = `---
+params:
+  tid: !r as.POSIXct("2026-01-01 08:00", tz = "UTC")
+---
+
+\`r format(params$tid, "%H:%M", tz = "UTC")\` slut
+`;
+  assert.match(fs.readFileSync(await knit({tid: '2026-01-02T10:00'}, 'html', clock), 'utf8'), /10:00 slut/);
+  await knit({n: 6}, 'html', odd + all);
+  assert.equal(answer().n, 6);
+
+  // Quarto takes the same values.
+  const report = '---\nparams:\n  n: 5\n---\n' + code;
+  fs.writeFileSync(path.join(cwd, 'q.qmd'), report);
+  const response = await render('html', 'q.qmd\n{"n":7}\n' + report, 'html').catch(String);
+  if (response.includes('Install Quarto')) return t.diagnostic('Quarto is not installed.');
+  assert.match(fs.readFileSync(response, 'utf8'), /7 integer slut/);
 });

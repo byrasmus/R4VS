@@ -65,6 +65,21 @@ The Render menu writes HTML, PDF or Word beside the document and opens it, like 
 
 Copilot: “knit min rapport til Word” resolves through `preview.id` and `previewAction: word`, the same `act`. The epoch rejects a changed report while approval waits. Fresh status carries `format` while running and `file` with name, format and version afterwards, which is what Copilot checks instead of a return code. Viewer shows the same file to the user.
 
+### Knit with Parameters
+
+RStudio opens rmarkdown’s Shiny app for this. That needs a listening port and a page outside the workbench, so R4VS draws its own form from the same declarations.
+
+- **Reading.** The preview worker runs `knitr::knit_params(evaluate = FALSE)` on the saved text and returns name, label, control, default and choices as JSON. No code from the report runs. A default written as code shows as that code, and a blank field leaves it to R.
+- **Form.** Rust draws the fields: number, slider, text, switch, list, date, file and password. A control says something only after the user changed it, because it cannot always hold the report's own value. A parameter the form cannot show, and a limit, label or choice written as code, stays as the report sets it. Browse uses VS Code's file dialog on the workspace host and gives a path relative to the report. An edit in Source keeps what the user typed and refuses Knit.
+- **Run.** The values belong to the document version the form was made for. An edit in between refuses them. They go as JSON over the worker’s private pipe, never into R code. The worker refuses a name the report does not declare. `knit.R` gives each value the type of the default it replaces and refuses one of another shape, or a date that is not YYYY-MM-DD. Quarto applies its own rules and reads the same JSON through `--execute-params` from a scratch file that is removed after the run.
+- **Memory.** The host keeps the last values for the open document and leaves passwords out. Nothing is written beside the report.
+
+Copilot: “knit rapporten for Vejle med n = 100”. Copilot reads `params` in the document and passes changed values as `parameters` with `html`, `pdf` or `word`, through the same `act`. The approval shows every value. The epoch rejects a changed report. `file.parameters` in fresh status names what was given, without values. The form itself belongs to the user, and passwords are never asked for in Chat.
+
+**Run Chunk and a selection.** As in RStudio, code from a report finds `params` in the global environment. The host sends the front matter of the current document in a request of its own just before the code. R evaluates defaults written as code there and gives the list RStudio's class `knit_param_list`. It replaces only a list with that class, never the user's own `params`. Unchanged front matter is not evaluated again, so a changed `params$n` stays and a slow or random default runs once. A plot drawn by a default is dropped. As in RStudio, the list stays when code from a report without `params` runs. If a default fails, or the document changes meanwhile, the code does not run. Stop works during this step. Copilot uses the same path, and the approval shows the front matter.
+
+Open: the signed-in Copilot trial.
+
 ## Document kinds in the report editor
 
 The owner asked on 2026-12-22 for Sweave and LaTeX beside Quarto and R Markdown. Neither is in PRODUCT_SPEC. RStudio Desktop 2026.11.0 with the same `.Rnw` and `.tex` is the reference.

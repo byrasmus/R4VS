@@ -110,17 +110,51 @@ impl Worker<'_> {
     // Writes the saved document as a file and returns the path. The tools read the document
     // themselves, so it must hold the approved text both before and after.
     fn produce(&self, id: u64, format: &str, request: &str) -> io::Result<String> {
-        let (name, text) = request.split_once('\n').unwrap_or((request, ""));
+        let mut parts = request.splitn(3, '\n');
+        let mut part = || parts.next().unwrap_or_default();
+        let (name, chosen, text) = (part(), part(), part());
         let folder = std::env::current_dir()?;
         let document = folder.join(name);
         unchanged(&document, text)?;
-        let result = self.write_file(id, format, &document, text);
+        self.declared(id, chosen, text)?;
+        let result = self.write_file(id, format, &document, chosen, text);
         unchanged(&document, text)?;
         result
     }
 
+    fn parameters(&self, id: u64, text: &str) -> io::Result<String> {
+        self.r(id, include_str!("parameters.R"), text)
+    }
+
+    // Quarto would ignore a name the document does not declare.
+    fn declared(&self, id: u64, chosen: &str, text: &str) -> io::Result<()> {
+        #[derive(serde::Deserialize)]
+        struct Field {
+            name: String,
+        }
+        let chosen: serde_json::Map<String, serde_json::Value> = serde_json::from_str(chosen)?;
+        if chosen.is_empty() {
+            return Ok(());
+        }
+        let fields: Vec<Field> = serde_json::from_str(&self.parameters(id, text)?)?;
+        let unknown = |name: &&String| !fields.iter().any(|field| field.name == **name);
+        match chosen.keys().find(unknown) {
+            Some(name) => Err(io::Error::other(format!(
+                "The report declares no parameter named {name}."
+            ))),
+            None => Ok(()),
+        }
+    }
+
     // Quarto goes through its own command, like in RStudio. knit.R picks the tool for the rest.
-    fn write_file(&self, id: u64, format: &str, document: &Path, text: &str) -> io::Result<String> {
+    fn write_file(
+        &self,
+        id: u64,
+        format: &str,
+        document: &Path,
+        chosen: &str,
+        text: &str,
+    ) -> io::Result<String> {
         let is = |name| {
             document
                 .extension()
@@ -129,7 +163,7 @@ impl Worker<'_> {
         let quarto = is("qmd");
         let latex = if is("tex") { text } else { "" };
         if !quarto {
-            let input = format!("{}\n{format}_document\n", document.display());
+            let input = format!("{}\n{format}_document\n{chosen}\n", document.display());
             // A run that quits early must not hand over the path of an earlier one.
             let written = self.scratch.join("knitted");
             let _ = std::fs::remove_file(&written);
@@ -138,6 +172,11 @@ impl Worker<'_> {
             let path = std::fs::read_to_string(written)
                 .map_err(|_| io::Error::other("R stopped before the file was written."))?;
             return Ok(path.trim_end().to_owned());
+        }
+        // JSON is also YAML. It can hold a password, so it is gone again after the run.
+        let values = self.scratch.join("parameters.yml");
+        if chosen != "{}" {
+            std::fs::write(&values, chosen)?;
         }
         let mut result = Err(io::Error::from(io::ErrorKind::NotFound));
         for program in quarto_programs() {
@@ -150,11 +189,15 @@ impl Worker<'_> {
                 .arg("render")
                 .arg(document)
                 .args(["--to", if format == "word" { "docx" } else { format }]);
+            if chosen != "{}" {
+                command.arg("--execute-params").arg(&values);
+            }
             result = self.convert(id, command, "");
             if !matches!(&result, Err(e) if e.kind() == io::ErrorKind::NotFound) {
                 break;
             }
         }
+        let _ = std::fs::remove_file(&values);
         let (_, log) = result.map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => {
                 io::Error::other("Install Quarto on the workspace host, or set QUARTO_PATH to it.")
@@ -214,6 +257,9 @@ impl Worker<'_> {
     fn render(&self, job: &Job, cache: &mut Option<Cache>) -> io::Result<(&'static str, String)> {
         if let Some(format) = ["html", "pdf", "word"].into_iter().find(|f| *f == job.mode) {
             return Ok((format, self.produce(job.id, format, &job.text)?));
+        }
+        if job.mode == "parameters" {
+            return Ok(("parameters", self.parameters(job.id, &job.text)?));
         }
         let doc = Document::parse(&job.text);
         let mut next = None;
@@ -384,14 +430,17 @@ impl<'a> Document<'a> {
         let mut at = 0;
         let mut yaml = None;
         let mut whole = false;
+        // As in preview.R, blank lines can stand before the front matter.
+        let mut blank = true;
         for line in text.split_inclusive('\n') {
             let trimmed = line.trim();
             let end = at + line.len();
-            if at == 0 && trimmed == "---" {
+            if blank && trimmed == "---" {
                 yaml = Some(text.len());
             } else if yaml == Some(text.len()) && matches!(trimmed, "---" | "...") {
                 yaml = Some(end);
             }
+            blank &= trimmed.is_empty();
             if let Some((pos, fence, execute)) = start {
                 if trimmed == fence {
                     if execute {
@@ -652,6 +701,12 @@ mod tests {
         assert_eq!(doc.key[0], "---\ntitle: \"Opgørelse\"\n---\n");
         assert_eq!(&doc.key[1..], chunks);
         assert!(!doc.incomplete);
+        let later = format!("\n{REPORT}");
+        assert_eq!(
+            Document::parse(&later).key[0],
+            format!("\n{}", doc.key[0]),
+            "a changed parameter must not reuse old output"
+        );
         assert!(Document::parse("```{r}\nx\n").incomplete);
     }
 

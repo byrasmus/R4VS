@@ -78,6 +78,7 @@ test.beforeEach(async ({page}) => {
             'preview',
             'execute',
             'chunkPlot',
+            'chunks',
             'respond',
             'detail',
             'clearEnvironment',
@@ -3360,6 +3361,75 @@ test('Messages and warnings have their own color under a chunk and in the Consol
     await expect(shown.locator('.warned')).toHaveText('adv');
     expect((await shown.textContent())?.trim()).toBe(output.trim());
   }
+});
+
+test('Chunk results return when the report opens again, only to the same code', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const held = () => page.evaluate(() => window.chunks?.chunks);
+  const a = '```{r}\na\n```\n';
+  const text = `${a}\n\`\`\`{r}\nb\n\`\`\`\n\n${a}`;
+  await post({type: 'document', text, crlf: false, kind: 'markdown', version: 1});
+  await post({type: 'chunkRun', id: 1, version: 1, start: text.indexOf('b\n')});
+  await expect.poll(held).toMatchObject([{pending: 1}]);
+  await post({type: 'chunkResult', id: 1, output: 'svar b\n', plots: ['p1']});
+  await expect.poll(held).toMatchObject([{at: text.indexOf('```{r}\nb'), shows: 1, same: true, folded: false}]);
+  // The code went once, with the run. An edit above moves the chunk and sends no code.
+  await post({type: 'document', text: 'Ny\n' + text, crlf: false, kind: 'markdown', version: 2});
+  await expect.poll(held).toMatchObject([{at: text.indexOf('```{r}\nb') + 3, shows: 1, same: true}]);
+  expect((await held())[0].text).toBeUndefined();
+  expect(await page.evaluate(() => window.chunks.codes)).toEqual([]);
+  await post({type: 'document', text, crlf: false, kind: 'markdown', version: 3});
+  await page.getByRole('button', {name: 'Clear output', exact: true}).click();
+  await expect.poll(held).toEqual([]);
+
+  const block = (code: string) => '```{r}\n' + code + '\n```';
+  const kept = (id: number, code: string, at: number, more = {}) => ({
+    at,
+    text: block(code),
+    folded: false,
+    shows: [id, block(code)],
+    pending: null,
+    result: {id, output: `svar ${id}\r\n`, marks: [[0, 4, 1]], plots: [], ended: false},
+    ...more
+  });
+  await post({
+    type: 'chunks',
+    chunks: [
+      // Moved, but the only one with this text.
+      kept(2, 'b', 900, {folded: true}),
+      // Two chunks read the same. Only the place tells them apart.
+      kept(3, 'a', text.lastIndexOf('```{r}\na')),
+      kept(4, 'a', 900),
+      // Edited while the report was closed.
+      kept(5, 'c', 0)
+    ]
+  });
+  await expect.poll(held).toMatchObject([
+    {shows: 2, folded: true},
+    {shows: 3, folded: false}
+  ]);
+  await expect(page.locator('#chunk-outputs section')).toHaveCount(2);
+  await expect(page.locator('.output-text .warned')).toHaveText('svar');
+
+  // A changed chunk still says so, a run goes on, and a plot from an ended session explains itself.
+  await post({type: 'document', text: a + block('ny'), crlf: false, kind: 'markdown', version: 4});
+  await expect(page.locator('#chunk-outputs section')).toHaveCount(0);
+  const ended = {id: 6, output: '', plots: ['p9'], ended: true};
+  await post({
+    type: 'chunks',
+    chunks: [
+      kept(7, 'a', 0, {shows: null, pending: [7, block('a')], result: undefined}),
+      kept(6, 'ny', a.length, {shows: [6, block('gammel')], result: ended})
+    ]
+  });
+  await expect(page.locator('.output-plot')).toContainText('R has ended since');
+  await expect(page.locator('.output-head [role=status]')).toHaveText('Chunk changed since this run');
+  // A line break after the last fence is not a change of the chunk.
+  await expect.poll(held).toMatchObject([{pending: 7}, {shows: 6, same: false, text: block('ny')}]);
+  await post({type: 'document', text: a + block('ny') + '\nEfter', crlf: false, kind: 'markdown', version: 5});
+  await expect(page.locator('#chunk-outputs section')).toHaveCount(2);
+  await post({type: 'chunkResult', id: 7, output: 'færdig\n', plots: []});
+  await expect(page.locator('.output-text')).toHaveText('færdig');
 });
 
 test('Chunk plots draw one at a time and wait for a busy R', async ({page}) => {

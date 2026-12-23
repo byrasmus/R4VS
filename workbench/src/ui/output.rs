@@ -1,5 +1,6 @@
 //! Results of report chunks, shown under the chunk that ran like RStudio.
 use super::*;
+use std::hash::{Hash, Hasher};
 
 struct Plot {
     id: String,
@@ -29,6 +30,8 @@ struct Run {
     session: String,
     // The whole chunk as it ran.
     code: String,
+    // The host has the code.
+    told: bool,
 }
 
 struct Output {
@@ -197,6 +200,8 @@ pub(super) struct Outputs {
     list: Vec<Output>,
     // One plot is drawn at a time, so a run waits for at most one.
     drawing: bool,
+    // The last report to the host, so an edit that changes nothing here sends nothing.
+    reported: u64,
     colors: Option<[u32; 2]>,
 }
 
@@ -207,12 +212,13 @@ impl Ui {
             return;
         };
         let at = self.source.offset(block.start);
-        let code = self.source.text[block].to_owned();
+        let code = self.source.chunk(block).to_owned();
         let session = self.session.clone();
         let pending = Some(Run {
             command,
             session,
             code,
+            told: false,
         });
         if let Some(output) = self.outputs.list.iter_mut().find(|o| o.at == at) {
             output.pending = pending;
@@ -259,40 +265,17 @@ impl Ui {
         } else if version == self.version && !self.pending {
             self.chunk_started(self.source.byte(start), Some(id));
         }
+        self.report_outputs();
     }
 
-    pub(super) fn chunk_result(
-        &mut self,
-        id: u32,
-        text: String,
-        marks: Vec<Mark>,
-        error: Option<String>,
-        plots: Vec<String>,
-    ) {
-        let waits = |o: &&mut Output| o.pending.as_ref().is_some_and(|r| r.command == Some(id));
+    pub(super) fn chunk_result(&mut self, result: Results) {
+        let id = Some(result.id);
+        let waits = |o: &&mut Output| o.pending.as_ref().is_some_and(|r| r.command == id);
         let Some(output) = self.outputs.list.iter_mut().find(waits) else {
             return;
         };
         output.shows = output.pending.take();
-        output.text = text;
-        output.marks = marks;
-        output.error = error;
-        output.folded = false;
-        output.plots = plots
-            .into_iter()
-            .map(|id| Plot {
-                id,
-                url: None,
-                colors: None,
-                error: None,
-            })
-            .collect();
-        // An error matters most, then the newest plot.
-        output.shown = if output.error.is_some() {
-            0
-        } else {
-            (output.console() + output.plots.len()).saturating_sub(1)
-        };
+        output.fill(result);
         output.draw();
         let at = output.at;
         self.place_rows();
@@ -375,7 +358,7 @@ impl Ui {
                 let run = output.pending.as_ref().or(output.shows.as_ref());
                 let ran = |byte: &usize| {
                     let block = source.block(*byte).filter(|block| block.start == *byte);
-                    block.is_some_and(|b| run.is_some_and(|run| source.text[b] == run.code))
+                    block.is_some_and(|b| run.is_some_and(|run| source.chunk(b) == run.code))
                 };
                 let row = Some(output.at).filter(|at| *at < edit.from);
                 let row = row.or_else(|| source.follow(output.at));
@@ -402,7 +385,7 @@ impl Ui {
         let current = |output: &Output| {
             let block = source.block(source.byte(output.at as u32));
             let run = output.pending.as_ref().or(output.shows.as_ref());
-            run.map(|run| run.code.as_str()) == block.map(|block| &source.text[block])
+            run.map(|run| run.code.as_str()) == block.map(|block| source.chunk(block))
         };
         let list = &mut self.outputs.list;
         let ordered = list.is_sorted_by_key(|output| output.at);
@@ -440,7 +423,7 @@ impl Ui {
                 .set_hidden(block.is_none() || output.height == 0);
             let Some(block) = block else { continue };
             let code = output.shows.as_ref().map(|run| run.code.as_str());
-            let stale = code.is_some_and(|code| self.source.text[block.clone()] != *code);
+            let stale = code.is_some_and(|code| self.source.chunk(block.clone()) != code);
             if stale != output.stale {
                 output.stale = stale;
                 output.label();
@@ -462,6 +445,94 @@ impl Ui {
             gaps.spaces.push((row, output.height));
         }
         self.set_gaps(gaps);
+        self.report_outputs();
+    }
+
+    /// Tells the host which run each chunk shows, so an editor opened later can show it again.
+    fn report_outputs(&mut self) {
+        let chunks: Vec<_> = self
+            .outputs
+            .list
+            .iter()
+            .map(|output| {
+                let start = self.source.byte(output.at as u32);
+                let block = self.source.block(start).filter(|b| b.start == start);
+                let text = block.map(|block| self.source.chunk(block));
+                let run = output.shows.as_ref().or(output.pending.as_ref());
+                let same = text.is_some() && text == run.map(|run| run.code.as_str());
+                Kept {
+                    at: output.at,
+                    same,
+                    text: text.filter(|_| !same).map(str::to_owned),
+                    folded: output.folded,
+                    shows: output.shows.as_ref().and_then(|run| run.command),
+                    pending: output.pending.as_ref().and_then(|run| run.command),
+                }
+            })
+            .collect();
+        let mut hash = std::hash::DefaultHasher::new();
+        chunks.hash(&mut hash);
+        let hash = if chunks.is_empty() { 0 } else { hash.finish() };
+        if hash != self.outputs.reported {
+            self.outputs.reported = hash;
+            // This runs for each edit, and the host can be far away. Send a run's code only once.
+            let runs = self.outputs.list.iter_mut();
+            let runs = runs.flat_map(|o| [&mut o.shows, &mut o.pending]).flatten();
+            let mut codes = Vec::new();
+            for run in runs {
+                if let Some(id) = run.command.filter(|_| !run.told) {
+                    run.told = true;
+                    codes.push((id, run.code.as_str()));
+                }
+            }
+            send(Action::Chunks { chunks, codes });
+        }
+    }
+
+    /// Shows results from an earlier editor of this report. Each needs a chunk with the text it
+    /// had then: at the same place, or the only one.
+    pub(super) fn restore_outputs(&mut self, chunks: Vec<Restored>) {
+        for chunk in chunks {
+            let same = |byte: &usize| {
+                let block = self.source.block(*byte).filter(|b| b.start == *byte);
+                block.is_some_and(|b| self.source.chunk(b) == chunk.text)
+            };
+            let there = Some(self.source.byte(chunk.at as u32)).filter(same);
+            let only = || {
+                let whole = 0..self.source.text.len();
+                let mut every = self.source.chunk_starts(whole).filter(same);
+                every.next().filter(|_| every.next().is_none())
+            };
+            let Some(byte) = there.or_else(only) else {
+                continue;
+            };
+            let at = self.source.offset(byte);
+            if self.outputs.list.iter().any(|output| output.at == at) {
+                continue;
+            }
+            let session = self.session.clone();
+            let run = |(id, code): (u32, String)| Run {
+                command: Some(id),
+                session: session.clone(),
+                code,
+                told: true,
+            };
+            self.chunk_started(byte, None);
+            let Some(output) = self.outputs.list.iter_mut().find(|o| o.at == at) else {
+                continue;
+            };
+            output.pending = chunk.pending.map(run);
+            if let (Some(shows), Some(result)) = (chunk.shows, chunk.result) {
+                output.shows = Some(run(shows));
+                output.fill(result);
+                output.folded = chunk.folded;
+                output.draw();
+            }
+        }
+        self.place_rows();
+        self.draw_source();
+        self.publish_selection(assistance::selection());
+        self.draw_next_plot();
     }
 
     pub(super) fn resize_outputs(&mut self) {
@@ -647,6 +718,31 @@ impl Ui {
 }
 
 impl Output {
+    fn fill(&mut self, result: Results) {
+        self.text = result.output;
+        self.marks = result.marks;
+        self.error = result.error;
+        self.folded = false;
+        self.plots = result
+            .plots
+            .into_iter()
+            .map(|id| Plot {
+                id,
+                url: None,
+                colors: None,
+                error: result.ended.then(|| {
+                    "R has ended since, and the plot with it. Run the chunk again.".into()
+                }),
+            })
+            .collect();
+        // An error matters most, then the newest plot.
+        self.shown = if self.error.is_some() {
+            0
+        } else {
+            (self.console() + self.plots.len()).saturating_sub(1)
+        };
+    }
+
     fn focus(&self, action: &str) {
         if let Ok(Some(button)) = self
             .view
@@ -655,6 +751,45 @@ impl Output {
             let _ = button.unchecked_into::<HtmlElement>().focus();
         }
     }
+}
+
+/// What a run gave: the complete text, the error and the IDs of its plots.
+#[derive(Deserialize)]
+pub(super) struct Results {
+    id: u32,
+    output: String,
+    #[serde(default)]
+    marks: Vec<Mark>,
+    error: Option<String>,
+    plots: Vec<String>,
+    // Its R session is gone, and with it the plots.
+    #[serde(default)]
+    ended: bool,
+}
+
+/// A chunk with a run. The host keeps it while no editor shows the report.
+#[derive(Hash, Serialize)]
+pub(super) struct Kept {
+    at: usize,
+    // It reads as it did in the run shown, or else in the pending one.
+    same: bool,
+    // What it reads now if not. Neither while a fence is broken.
+    text: Option<String>,
+    folded: bool,
+    // Commands. The code of each follows once.
+    shows: Option<u32>,
+    pending: Option<u32>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Restored {
+    at: usize,
+    text: String,
+    folded: bool,
+    // The command and the whole chunk as it ran.
+    shows: Option<(u32, String)>,
+    pending: Option<(u32, String)>,
+    result: Option<Results>,
 }
 
 #[derive(Deserialize)]

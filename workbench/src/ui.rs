@@ -189,6 +189,10 @@ enum Action<'a> {
         topic: &'a str,
         package: Option<&'a str>,
     },
+    Chunks {
+        chunks: Vec<output::Kept>,
+        codes: Vec<(u32, &'a str)>,
+    },
     // Draws one plot of a chunk's results at the report's width.
     #[serde(rename = "chunkPlot")]
     ChunkPlot {
@@ -629,13 +633,9 @@ enum Message {
         submitted: bool,
     },
     #[serde(rename = "chunkResult")]
-    ChunkResult {
-        id: u32,
-        output: String,
-        #[serde(default)]
-        marks: Vec<Mark>,
-        error: Option<String>,
-        plots: Vec<String>,
+    ChunkResult(output::Results),
+    Chunks {
+        chunks: Vec<output::Restored>,
     },
     #[serde(rename = "chunkPlot")]
     ChunkPlot(output::Drawn),
@@ -2934,13 +2934,8 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             start,
             submitted,
         } => ui.chunk_run(id, version, start, submitted),
-        Message::ChunkResult {
-            id,
-            output,
-            marks,
-            error,
-            plots,
-        } => ui.chunk_result(id, output, marks, error, plots),
+        Message::ChunkResult(result) => ui.chunk_result(result),
+        Message::Chunks { chunks } => ui.restore_outputs(chunks),
         Message::ChunkPlot(reply) => ui.chunk_plot(reply),
         Message::Parameters(form) => parameters::open(ui, form),
         Message::Picked(file) => parameters::picked(ui, file),

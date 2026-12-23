@@ -575,8 +575,7 @@ export function activate(context: vscode.ExtensionContext) {
     if (reply.output) ui.log({type: 'output', text: reply.output, marks: reply.marks});
     if (reply.result.error) ui.log({type: 'error', text: reply.result.error});
     if (source && chunk !== undefined)
-      ui.showChunk(source, {
-        type: 'chunkResult',
+      ui.chunkResult(source, {
         id: entry.id,
         output: reply.output ?? '',
         marks: reply.marks,

@@ -320,6 +320,22 @@ type Command = {
   status: 'running' | 'completed' | 'error' | 'rejected' | 'stopped';
   durationMs?: number;
 };
+type ChunkResult = {
+  id: number;
+  output: string;
+  marks?: Mark[];
+  error?: string;
+  plots: string[];
+  session: string;
+};
+type KeptChunk = {at: number; same: boolean; text?: string; folded: boolean; shows?: number; pending?: number};
+// The code of each run is the whole chunk as it ran. The last is the newest run a view reported.
+type KeptChunks = {
+  chunks: KeptChunk[];
+  codes: Map<number, string>;
+  results: Map<number, ChunkResult>;
+  last: number;
+};
 type Entry = Command | {type: 'output' | 'error'; text: string; marks?: Mark[]};
 
 export class Workbench implements vscode.CustomTextEditorProvider {
@@ -546,6 +562,75 @@ export class Workbench implements vscode.CustomTextEditorProvider {
     return this.selectedSource()?.range.start;
   }
 
+  /** Keeps what a chunk's run gave, so an editor opened later can show it, and shows it now. */
+  chunkResult(doc: vscode.TextDocument, result: Omit<ChunkResult, 'session'>) {
+    const {session} = this.state;
+    this.keptChunks(doc).results.set(result.id, {...result, session});
+    // A report opened again since the run started is another document object.
+    const uri = doc.uri.toString();
+    for (const [panel, owner] of this.panels)
+      if (owner.uri.toString() === uri && this.chunked.has(panel))
+        void panel.webview.postMessage({type: 'chunkResult', ...result});
+  }
+
+  private keptChunks(doc: vscode.TextDocument) {
+    const key = doc.uri.toString();
+    let kept = this.kept.get(key);
+    if (!kept) this.kept.set(key, (kept = {chunks: [], codes: new Map(), results: new Map(), last: 0}));
+    return kept;
+  }
+
+  /** The view says which runs its chunks show. What no chunk shows any more is dropped. */
+  keepChunks(doc: vscode.TextDocument, chunks: unknown, codes: unknown) {
+    // Rust leaves out what a chunk does not have.
+    const id = (value: unknown) => value === undefined || Number.isSafeInteger(value);
+    if (
+      !Array.isArray(chunks) ||
+      !chunks.every(
+        c =>
+          Number.isSafeInteger(c?.at) &&
+          typeof c.same === 'boolean' &&
+          (c.text === undefined || typeof c.text === 'string') &&
+          typeof c.folded === 'boolean' &&
+          id(c.shows) &&
+          id(c.pending)
+      ) ||
+      !Array.isArray(codes) ||
+      !codes.every(c => Array.isArray(c) && Number.isSafeInteger(c[0]) && typeof c[1] === 'string')
+    )
+      throw new Error('Invalid chunk results.');
+    const kept = this.keptChunks(doc);
+    kept.chunks = chunks;
+    for (const [id, code] of codes) kept.codes.set(id, code);
+    const held = new Set(kept.chunks.flatMap(c => [c.shows, c.pending]));
+    for (const id of held) kept.last = Math.max(kept.last, id ?? 0);
+    // A newer result can be on its way to a view that has not reported it yet.
+    for (const runs of [kept.results, kept.codes])
+      for (const id of runs.keys()) if (id <= kept.last && !held.has(id)) runs.delete(id);
+  }
+
+  /** What an editor of this report that opens now should show under its chunks. */
+  restoredChunks(doc: vscode.TextDocument) {
+    const kept = this.kept.get(doc.uri.toString());
+    if (!kept) return [];
+    const run = (id = 0): [number, string] | undefined => {
+      const code = kept.codes.get(id);
+      return code === undefined ? undefined : [id, code];
+    };
+    return kept.chunks.flatMap(({at, same, text, folded, ...ids}) => {
+      const now = same ? run(ids.shows ?? ids.pending)?.[1] : text;
+      // The run can have finished, or ended without a result, while no editor was open.
+      const done = kept.results.has(ids.pending ?? 0);
+      const shows = run(done ? ids.pending : ids.shows);
+      const pending = !done && ids.pending === this.running?.id ? run(ids.pending) : undefined;
+      const found = shows && kept.results.get(shows[0]);
+      if (now === undefined || (!found && !pending)) return [];
+      const {session, ...result} = found ?? {session: ''};
+      const ended = !session || session !== this.state.session;
+      return [{at, text: now, folded, shows, pending, result: found && {...result, ended}}];
+    });
+  }
+
   /** Tells every view of a report about a run of one of its chunks. */
   showChunk(doc: vscode.TextDocument, message: object, sender?: vscode.WebviewPanel) {
     for (const [panel, owner] of this.panels)
@@ -572,6 +657,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   }
 
   private entries: Entry[] = [];
+  private kept = new Map<string, KeptChunks>();
   private history: Command[] = [];
   private state = {type: 'state', phase: 'off', label: '', session: '', keepConsole: false};
   private prompt?: {panel: vscode.WebviewPanel; id: number};
@@ -1733,6 +1819,8 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       if (this.expansion) send({type: 'detail', ...this.expansion});
       if (this.plotId) send(this.plotMessage());
       send(this.build.message());
+      const chunks = this.chunked.has(panel) ? this.restoredChunks(doc) : [];
+      if (chunks.length) send({type: 'chunks', chunks});
     };
     let detached = false;
     const folders = vscode.workspace.onDidChangeWorkspaceFolders(() => {
@@ -1856,6 +1944,9 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             await vscode.workspace.fs.writeFile(file, Buffer.from(message.text, 'utf8'));
             break;
           }
+          case 'chunks':
+            if (this.chunked.has(panel)) this.keepChunks(doc, message.chunks, message.codes);
+            break;
           case 'chunkPlot': {
             const {id, plot} = message;
             try {

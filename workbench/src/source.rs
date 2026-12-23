@@ -1203,6 +1203,11 @@ impl Source {
         blocks.take_while(move |start| *start < part.end)
     }
 
+    // A chunk's text. The line break after its closing fence is missing at the end of a file.
+    pub fn chunk(&self, block: Range<usize>) -> &str {
+        self.text[block].trim_end_matches('\n')
+    }
+
     // The chunk holding this byte, from its opening to its closing fence.
     pub fn block(&self, byte: usize) -> Option<Range<usize>> {
         self.blocks
@@ -3317,6 +3322,9 @@ mod tests {
         let (a, b) = (s.lines[8].byte, s.lines[19].byte);
         assert_eq!(s.chunk_starts(a..b + 1).collect::<Vec<_>>(), [a, b]);
         assert_eq!(s.chunk_starts(a + 1..b).count(), 0);
+        // The same chunk with and without a line below it.
+        let whole = s.chunk(s.block(a).unwrap());
+        assert!(whole.starts_with("```{r a}") && whole.ends_with("```"));
         assert_eq!((s.line(8), s.line(26)), ("```{r a}", ""));
     }
 

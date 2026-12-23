@@ -193,6 +193,38 @@ export async function run() {
   chunks.showChunk(reportDoc, {type: 'chunkRun', id: 4}, caret);
   chunks.showChunk({}, {type: 'chunkRun', id: 5});
   assert.deepEqual(posted, [{type: 'chunkRun', id: 4, submitted: true}]);
+  // The host keeps results for an editor opened later, also of a run that ends while none is open.
+  const held = (id: number, more = {}) => ({at: 0, same: true, folded: false, shows: id, ...more});
+  const gave = (id: number) => chunks.chunkResult(reportDoc, {id, output: `svar ${id}`, plots: []});
+  const restored = () =>
+    chunks.restoredChunks(reportDoc).map((c: any) => [c.shows?.[0], c.pending?.[0], c.result?.output]);
+  chunks.keepChunks(reportDoc, [held(1, {shows: undefined, pending: 1})], [[1, 'x']]);
+  assert.deepEqual(restored(), [], 'a run that ended without a result leaves nothing');
+  chunks.setRunning(1);
+  assert.deepEqual(restored(), [[undefined, 1, undefined]]);
+  // A report opened again is another document object with the same address.
+  chunks.panels.set(caret, {uri: reportDoc.uri, version: 1});
+  posted.length = 0;
+  gave(1);
+  assert.equal((posted[0] as any).type, 'chunkResult');
+  chunks.panels.set(caret, reportDoc);
+  assert.deepEqual(restored(), [[1, undefined, 'svar 1']]);
+  assert.equal(chunks.restoredChunks(reportDoc)[0].result.ended, true, 'no session is running');
+  // A report from before the newest result must not drop it. Clearing does.
+  gave(2);
+  chunks.keepChunks(reportDoc, [held(1)], []);
+  chunks.keepChunks(reportDoc, [held(2, {same: false, text: 'nu'})], [[2, 'da']]);
+  assert.deepEqual(restored(), [[2, undefined, 'svar 2']]);
+  const [changed] = chunks.restoredChunks(reportDoc);
+  assert.deepEqual([changed.text, changed.shows], ['nu', [2, 'da']]);
+  chunks.keepChunks(reportDoc, [held(2, {same: false})], []);
+  assert.deepEqual(restored(), [], 'a broken fence has no place to show it');
+  chunks.keepChunks(reportDoc, [], []);
+  const {results, codes} = chunks.kept.get(reportDoc.uri.toString());
+  assert.deepEqual([restored(), results.size, codes.size], [[], 0, 0]);
+  assert.throws(() => chunks.keepChunks(reportDoc, [{at: 0}], []), /Invalid chunk results/);
+  chunks.running = undefined;
+  posted.length = 0;
   chunks.history.push({id: 4, status: 'error', plotPages: 2});
   chunks.selectSource(caret, {...wholeChunk, output: 4, stale: true});
   assert.equal(chunks.currentChunk().output, undefined, 'results follow Console sharing');

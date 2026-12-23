@@ -2240,6 +2240,14 @@ button.row:hover code {
   padding: 6px;
   gap: 2px;
 }
+/* A long menu scrolls inside a low Source pane. */
+#source > .menu {
+  max-height: calc(100% - 42px);
+  overflow: hidden auto;
+}
+.menu > * {
+  flex-shrink: 0;
+}
 .popover.menu > :is(strong, code, p) {
   padding: 2px 8px;
 }

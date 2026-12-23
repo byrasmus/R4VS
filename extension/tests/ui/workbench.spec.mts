@@ -2314,6 +2314,83 @@ test('Chunk results show under the chunk without changing the text or its undo h
   await expect(page.locator('#editor')).not.toHaveClass(/spaced/);
 });
 
+test('The Chunk menu expands, collapses and clears output like RStudio', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const fence = '```';
+  const text = `${fence}{r}\na\n${fence}\n\n${fence}{r}\nb\n${fence}\n\n${fence}{r}\nc\n${fence}\n`;
+  const script = page.locator('#script');
+  const results = page.locator('#chunk-outputs section:visible');
+  const caret = (find: string) =>
+    script.evaluate((e: HTMLTextAreaElement, at) => {
+      e.focus();
+      e.setSelectionRange(at, at);
+    }, text.indexOf(find));
+  const start = (id: number, code: string) =>
+    post({type: 'chunkRun', id, version: 1, start: text.indexOf(code), submitted: false});
+  const run = async (id: number, code: string) => {
+    await start(id, code);
+    await post({type: 'chunkResult', id, output: `[${code.trim()}]\n`, plots: []});
+  };
+  const item = (name: string) => page.getByRole('menuitem', {name, exact: true});
+  const choose = async (name: string) => {
+    await page.locator('#chunk-more').click();
+    await item(name).click();
+    await expect(page.locator('#chunk-menu')).toBeHidden();
+    await expect(script).toBeFocused();
+  };
+  await post({type: 'document', text, crlf: false, kind: 'markdown', version: 1});
+  await expect(script).toHaveValue(text);
+
+  // Without results there is nothing to change.
+  await page.locator('#chunk-more').click();
+  for (const name of ['Expand All Output', 'Collapse All Output', 'Clear Output', 'Clear All Output'])
+    await expect(item(name)).toBeDisabled();
+  // A low pane scrolls the menu instead of cutting it.
+  const bottom = (selector: string) => page.locator(selector).evaluate(e => e.getBoundingClientRect().bottom);
+  await page.setViewportSize({width: 1000, height: 420});
+  expect(await bottom('#chunk-menu')).toBeLessThanOrEqual(await bottom('#source'));
+  expect(await page.locator('#chunk-menu').evaluate(e => e.scrollHeight > e.clientHeight)).toBe(true);
+  await page.keyboard.press('End');
+  await expect(item('All Chunks')).toBeFocused();
+  expect(await bottom('#chunks-all')).toBeLessThanOrEqual(await bottom('#chunk-menu'));
+  await page.setViewportSize({width: 1280, height: 900});
+  await page.keyboard.press('Escape');
+
+  // A run that printed nothing has nothing to clear either.
+  await start(9, 'a\n');
+  await post({type: 'chunkResult', id: 9, output: '', plots: []});
+  await caret('a\n');
+  await page.locator('#chunk-more').click();
+  for (const name of ['Clear Output', 'Clear All Output']) await expect(item(name)).toBeDisabled();
+  await page.keyboard.press('Escape');
+
+  await run(1, 'a\n');
+  await run(2, 'b\n');
+  await run(3, 'c\n');
+  await expect(results.locator('pre')).toHaveText(['[a]', '[b]', '[c]']);
+  await choose('Collapse All Output');
+  await expect(results).toHaveCount(3);
+  await expect(results.locator('pre')).toHaveCount(0);
+  await choose('Expand All Output');
+  await expect(results.locator('pre')).toHaveText(['[a]', '[b]', '[c]']);
+
+  // Clear Output takes the chunk at the caret only.
+  await caret('b\n');
+  await choose('Clear Output');
+  await expect(results.locator('pre')).toHaveText(['[a]', '[c]']);
+
+  // A chunk that still runs keeps its place, so its result can arrive.
+  await start(4, 'a\n');
+  await choose('Clear All Output');
+  await expect(results.locator('pre')).toHaveText(['[a]']);
+  await post({type: 'chunkResult', id: 4, output: 'ny\n', plots: []});
+  await expect(results.locator('pre')).toHaveText(['ny']);
+  await choose('Clear All Output');
+  await expect(results).toHaveCount(0);
+  await expect(page.locator('#editor')).not.toHaveClass(/spaced/);
+  await expect(script).toHaveValue(text);
+});
+
 test('Scripts fold sections, functions and braces and have an outline like RStudio', async ({page}) => {
   const text =
     '# Data ----\nx <- 1\nif (x) {\n  2\n}\n## Under ----\nf <- function(a) {\n  a\n}\n# Model ----\nlapply(1, {\n  3\n})\n';

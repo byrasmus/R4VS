@@ -40,6 +40,8 @@ RStudio shows text, errors and plots under the chunk that ran. The reference was
 4. An edit, a moved caret or another session expires `chunk.id`. New results alone do not, so approval for the same code stays valid.
 5. Open: a signed-in Copilot trial in both directions with denial, a stale chunk and recovery.
 
+The Chunk menu has RStudio’s Expand All Output, Collapse All Output, Clear Output for the chunk at the caret and Clear All Output. Clearing changes only what the report shows. The Console, its history and R keep the results, and a chunk that still runs keeps its place. Copilot loses `chunk.output` in status with the result. It has no command of its own to clear, which is open.
+
 Open: results are kept in the page, so closing the editor clears them, while RStudio stores them. Show in New Window, chunk options such as `fig.width`, HTML widgets and paged data frames are not shown under the chunk.
 
 ## Report toolbar

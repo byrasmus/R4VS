@@ -562,6 +562,54 @@ impl Ui {
         }
     }
 
+    // The results a command of the Chunk menu changes. A run without a result keeps its place.
+    fn output_targets(&self, action: &str) -> impl Fn(&Output) -> bool + use<> {
+        let block = self.source.block(self.source.byte(assistance::head()));
+        let here = block.map(|block| self.source.offset(block.start));
+        let action = action.to_owned();
+        move |output| match action.as_str() {
+            "expand" => output.folded,
+            "collapse" => !output.folded && output.height > 0,
+            // A run that printed nothing shows nothing to clear, and Copilot can still find it.
+            _ if output.pending.is_some() || output.height == 0 => false,
+            "clear" => Some(output.at) == here,
+            _ => true,
+        }
+    }
+
+    /// Opens the Chunk menu with only the output commands that would change something.
+    pub(super) fn offer_outputs(&self) {
+        let items = el("chunk-menu")
+            .query_selector_all("[data-outputs]")
+            .unwrap();
+        for item in (0..items.length()).filter_map(|i| items.get(i)) {
+            let item = item.unchecked_into::<web_sys::Element>();
+            let target = self.output_targets(&item.get_attribute("data-outputs").unwrap());
+            let idle = !self.outputs.list.iter().any(target);
+            item.toggle_attribute_with_force("disabled", idle).unwrap();
+        }
+    }
+
+    pub(super) fn change_outputs(&mut self, action: &str) {
+        let target = self.output_targets(action);
+        let clear = action.starts_with("clear");
+        self.outputs.list.retain_mut(|output| {
+            if !target(output) {
+                return true;
+            }
+            if clear {
+                output.view.remove();
+            } else {
+                output.folded = !output.folded;
+                output.draw();
+            }
+            !clear
+        });
+        self.place_rows();
+        self.publish_selection(assistance::selection());
+        self.draw_next_plot();
+    }
+
     fn output_action(&mut self, view: &HtmlElement, action: &str) {
         let Some(index) = self.outputs.list.iter().position(|o| o.view == *view) else {
             return;

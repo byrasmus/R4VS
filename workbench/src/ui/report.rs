@@ -489,13 +489,23 @@ pub(super) fn mount() {
         }
     });
     click("insert-chunk", || insert_chunk("r"));
-    click("chunk-more", || source_menu("chunk-menu", "chunk-more"));
+    click("chunk-more", || {
+        UI.with_borrow(|ui| ui.offer_outputs());
+        source_menu("chunk-menu", "chunk-more");
+    });
     listen(&el("chunk-menu"), "click", |e: MouseEvent| {
-        let item = e.target().unwrap().unchecked_into::<HtmlElement>();
-        let item = item.closest("[data-language]").unwrap();
-        if let Some(language) = item.and_then(|item| item.get_attribute("data-language")) {
+        let target = e.target().unwrap().unchecked_into::<HtmlElement>();
+        let chosen = |name: &str| {
+            let item = target.closest(&format!("[{name}]")).unwrap()?;
+            item.get_attribute(name)
+        };
+        if let Some(language) = chosen("data-language") {
             close_menu("chunk-menu", false);
             insert_chunk(&language);
+        } else if let Some(action) = chosen("data-outputs") {
+            close_menu("chunk-menu", false);
+            focus("script");
+            UI.with_borrow_mut(|ui| ui.change_outputs(&action));
         }
     });
     let runs: [(&str, fn()); 3] = [

@@ -39,6 +39,7 @@ struct Output {
     at: usize,
     stale: bool,
     text: String,
+    marks: Vec<Mark>,
     error: Option<String>,
     plots: Vec<Plot>,
     // The Console text comes first, then each plot.
@@ -110,7 +111,12 @@ impl Output {
                 None => {
                     html.push_str("<div class='output-text' tabindex='0' role='group' aria-label='R Console'>");
                     if !self.text.is_empty() {
-                        write!(html, "<pre>{}</pre>", escape(self.text.trim_end())).unwrap();
+                        write!(
+                            html,
+                            "<pre>{}</pre>",
+                            marked(self.text.trim_end(), &self.marks)
+                        )
+                        .unwrap();
                     }
                     if let Some(error) = &self.error {
                         write!(
@@ -230,6 +236,7 @@ impl Ui {
                 at,
                 stale: false,
                 text: String::new(),
+                marks: Vec::new(),
                 error: None,
                 plots: Vec::new(),
                 shown: 0,
@@ -258,6 +265,7 @@ impl Ui {
         &mut self,
         id: u32,
         text: String,
+        marks: Vec<Mark>,
         error: Option<String>,
         plots: Vec<String>,
     ) {
@@ -267,6 +275,7 @@ impl Ui {
         };
         output.shows = output.pending.take();
         output.text = text;
+        output.marks = marks;
         output.error = error;
         output.folded = false;
         output.plots = plots

@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import {Shiny} from './shiny';
 import {Build, buildActions} from './build';
 import {documentKind, formatOf, isPreviewAction, frontMatter, isParameters} from './preview';
-import {readReplies, protocolVersion, Reply} from './reply';
+import {type Mark, readReplies, protocolVersion, Reply} from './reply';
 import {spawn} from 'node:child_process';
 import {existsSync, realpathSync} from 'node:fs';
 import {homedir} from 'node:os';
@@ -134,7 +134,7 @@ export function activate(context: vscode.ExtensionContext) {
       operation: Operation;
       origin: 'user' | 'agent';
       target?: ConsoleOwner;
-      segments?: string[];
+      segments?: {output: string; marks?: Mark[]}[];
       resolve: (value: Reply) => void;
       reject: (error: Error) => void;
       parsed?: () => void;
@@ -337,7 +337,7 @@ export function activate(context: vscode.ExtensionContext) {
         const target = request.target;
         if (!trial || request.parsed || !target || target.owner !== reply.owner || !ui.callback(target, reply))
           return disconnected();
-        if (reply.segment) (request.segments ??= []).push(reply.segment);
+        if (reply.segment) (request.segments ??= []).push({output: reply.segment, marks: reply.marks});
         return;
       }
       if (reply.continuation !== undefined) {
@@ -360,8 +360,14 @@ export function activate(context: vscode.ExtensionContext) {
       }
       if (request.target) ui.endCallback(reply.id);
       if (request.segments && reply.result) {
-        request.segments.push(reply.output);
-        reply.output = request.segments.join('');
+        request.segments.push({output: reply.output, marks: reply.marks});
+        let output = '';
+        reply.marks = request.segments.flatMap(part => {
+          const at = output.length;
+          output += part.output;
+          return (part.marks ?? []).map(([start, end, warning]): Mark => [at + start, at + end, warning]);
+        });
+        reply.output = output;
       }
       // A new plot comes only from code. A render belongs to a read.
       if (reply.result && (reply.result.plot != null) !== (request.operation === 'execute' && !!reply.image))
@@ -497,7 +503,7 @@ export function activate(context: vscode.ExtensionContext) {
       const cancellation = interruptOnCancel(origin, token);
       try {
         const reply = await answer.finally(() => cancellation?.dispose());
-        if (reply.output) ui.log({type: 'output', text: reply.output});
+        if (reply.output) ui.log({type: 'output', text: reply.output, marks: reply.marks});
         const failure = reply.rejected ?? reply.result.error;
         if (failure)
           throw new Error('The parameters of the report could not be defined. The code did not run.\n' + failure);
@@ -566,13 +572,14 @@ export function activate(context: vscode.ExtensionContext) {
       ui.status('ready', label, session);
       throw new Error(reply.rejected);
     }
-    if (reply.output) ui.log({type: 'output', text: reply.output});
+    if (reply.output) ui.log({type: 'output', text: reply.output, marks: reply.marks});
     if (reply.result.error) ui.log({type: 'error', text: reply.result.error});
     if (source && chunk !== undefined)
       ui.showChunk(source, {
         type: 'chunkResult',
         id: entry.id,
         output: reply.output ?? '',
+        marks: reply.marks,
         error: reply.result.error ?? undefined,
         plots: [...(reply.result.pages ?? []), ...(reply.result.plot ? [reply.result.plot] : [])]
       });

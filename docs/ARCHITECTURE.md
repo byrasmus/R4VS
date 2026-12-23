@@ -382,13 +382,21 @@ The R helper suppresses unchanged binding descriptions and attached packages bef
 
 ### Warnings
 
-R prints deferred warnings when it returns to its own prompt. The session helper never returns there, so until 2026-12-23 they were lost: `as.numeric("a")` gave only `NA`. The helper now keeps them while user code runs and shows them after each expression and after an error, in R's own format and with R's limits of 10 and `nwarnings`. A handler in the user's code and every other level of `options(warn)` keep the last word. They also appear before each debugger stop. A handler set with `globalCallingHandlers()` does not see deferred warnings, `immediate. = TRUE` waits for the end of the expression, and View, table reads, plot redraws and defaults of report parameters do not show theirs. yaml evaluates such a default outside every handler.
+R prints deferred warnings when it returns to its own prompt. The session helper never returns there, so until 2026-12-23 they were lost: `as.numeric("a")` gave only `NA`. The helper now keeps them while user code runs and shows them after each expression and after an error, in R's own format and with R's limits of 10 and `nwarnings`. A handler in the user's code and every other level of `options(warn)` keep the last word. They also appear before each debugger stop. `immediate. = TRUE` waits for the end of the expression, and View, table reads, plot redraws and defaults of report parameters do not show theirs. yaml evaluates such a default outside every handler.
 
 Values print from a child of the global environment, as at R's own prompt, so S3 methods from the Console are found. While the debugger is stopped inside such a print method it shows no frames or variables, because `debug_scope` starts at the global environment.
 
 `warnings()` finds them through `tools:r4vs`, because R creates `last.warning` in base only when it prints itself. `base::warnings()` therefore stays empty.
 
 They are part of the output, so Console, chunk results and `r4vs_execute` get the same text. Copilot: “hvorfor er der NA?” reads the warning from the run it made or from Console.
+
+### Color for messages and warnings
+
+RStudio colors what R writes to stderr. Here output, messages and warnings share one stream so that their order holds. session.R therefore puts the private frame marker around each message and warning, and Rust takes the marks out before anything leaves the runtime. The text for the view, Copilot and the history is unchanged. `marks` beside it gives start, end and kind in UTF-16 units. A reply without them has no field.
+
+Text written straight to `stderr()` or by C code, and messages in a sink of the user's own stay uncolored. The debugger's own output pane shows no colors either. Color is never the only sign: a warning carries R's heading. `globalCallingHandlers()` cannot be set here, because R refuses it while any handler is active, and the session starts without a profile. If the user's own handler signals a new condition while a message is on its way, that text replaces the original.
+
+Both depend on the message sink from the start of the session. `capture.output(type = "message")` removes it, so it is restored before each expression and before each message or warning. What `try()` prints later in the same expression as such a capture is still lost.
 
 ### Producing the approved table
 

@@ -680,6 +680,35 @@ test.suite('R sessions', {concurrency}, () => {
     assert.equal(await run('cat("lever")'), 'lever');
   });
 
+  test('messages and warnings are marked beside unchanged output', async t => {
+    const r = await start(t);
+    r.send('Sys.setenv(LANGUAGE = "en"); message("Læser 😀"); cat("ud\\n"); message("to"); warning("adv")');
+    const {output, marks} = await r.read();
+    assert.doesNotMatch(output, /[\u0001]/);
+    const parts = marks.map(([start, end, warning]: number[]) => [output.slice(start, end).trim(), warning]);
+    assert.deepEqual(parts.slice(0, 2), [
+      ['Læser 😀', 0],
+      ['to', 0]
+    ]);
+    assert.match(parts[2][0], /^Warning message:\s+adv$/);
+    assert.equal(parts[2][1], 1);
+    r.send('suppressMessages(message("x")); tryCatch(message("y"), message = function(m) cat("fanget"))');
+    const quiet = await r.read();
+    assert.deepEqual([quiet.output, quiet.marks], ['fanget', undefined]);
+    r.send('if (requireNamespace("rlang", quietly = TRUE)) rlang::inform("q") else message("q"); cat("x")');
+    assert.equal((await r.read()).output.replaceAll('\r', ''), 'q\nx');
+    // Capturing messages must not cost the later ones.
+    r.send('x <- capture.output(message("i"), type = "message"); message("a"); cat("b\\n", file = stderr())');
+    assert.equal((await r.read()).output.replaceAll('\r', ''), 'a\nb\n');
+    r.send('{ x <- capture.output(message("i"), type = "message"); message("c") }');
+    assert.equal((await r.read()).output.replaceAll('\r', ''), 'c\n');
+    // The user's own sink gets the text alone.
+    r.send(
+      'f <- tempfile(); con <- file(f, "w"); sink(con, type = "message"); message("fil"); sink(type = "message"); close(con); cat(readLines(f))'
+    );
+    assert.equal((await r.read()).output, 'fil');
+  });
+
   test('a printed value uses the methods the user defined', async t => {
     const r = await start(t);
     r.send('print.foo <- function(x, ...) cat("foo\\n"); structure(1, class = "foo")');

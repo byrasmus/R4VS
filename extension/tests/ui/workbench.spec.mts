@@ -3343,6 +3343,25 @@ test('A folded report scrolls to both ends and results keep their place', async 
   await expect(page.locator('#folds code')).toHaveCount(0);
 });
 
+test('Messages and warnings have their own color under a chunk and in the Console', async ({page}) => {
+  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  await post({type: 'document', text: '```{r}\n1\n```\n', crlf: false, kind: 'markdown', version: 1});
+  await post({type: 'chunkRun', id: 7, version: 1, start: 7});
+  const output = 'ø😀 <b>\nadv\ntekst\n10%\r20%\n';
+  const marks = [
+    [1, 8, 0],
+    [8, 12, 1]
+  ];
+  await post({type: 'chunkResult', id: 7, output, marks, plots: []});
+  await post({type: 'output', text: output, marks});
+  for (const place of ['.output-text', '#log .output']) {
+    const shown = page.locator(place).last();
+    await expect(shown.locator('.said')).toHaveText('😀 <b>');
+    await expect(shown.locator('.warned')).toHaveText('adv');
+    expect((await shown.textContent())?.trim()).toBe(output.trim());
+  }
+});
+
 test('Chunk plots draw one at a time and wait for a busy R', async ({page}) => {
   const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
   const png = Buffer.from(

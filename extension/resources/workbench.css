@@ -1712,6 +1712,12 @@ section > .output-text:nth-child(2) {
 .error {
   color: var(--error);
 }
+.warned {
+  color: var(--warn);
+}
+.said {
+  color: var(--dim);
+}
 .c {
   color: var(--dim);
   font-style: italic;

@@ -1,6 +1,7 @@
 use crate::window::Window;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::num::NonZeroU32;
@@ -228,11 +229,45 @@ struct Reply<'a> {
     id: u32,
     origin: Origin,
     output: &'a str,
+    #[serde(skip_serializing_if = "<[Mark]>::is_empty")]
+    marks: &'a [Mark],
     result: &'a Snapshot<'a>,
     #[serde(rename = "tableBytes", skip_serializing_if = "Option::is_none")]
     table_bytes: Option<usize>,
     #[serde(rename = "imageBytes", skip_serializing_if = "Option::is_none")]
     image_bytes: Option<usize>,
+}
+
+// Start and end in UTF-16 units, as both the host and the view count, and 1 for a warning.
+type Mark = (usize, usize, u8);
+
+// Takes out the marks that session.R puts around messages and warnings.
+fn unmark<'a>(text: Cow<'a, str>, marker: &str) -> (Cow<'a, str>, Vec<Mark>) {
+    let token = format!("\u{1}{marker}");
+    if !text.contains(&token) {
+        return (text, Vec::new());
+    }
+    let mut parts = text.split(&token);
+    let mut plain = parts.next().unwrap_or_default().to_owned();
+    let mut at = plain.encode_utf16().count();
+    let mut marks: Vec<Mark> = Vec::new();
+    for part in parts {
+        let mut rest = part.chars();
+        let kind = rest.next();
+        let start = at;
+        at += rest.as_str().encode_utf16().count();
+        plain.push_str(rest.as_str());
+        let kind = match kind {
+            Some('m') => 0,
+            Some('w') => 1,
+            _ => continue,
+        };
+        match marks.last_mut() {
+            Some(last) if last.1 == start && last.2 == kind => last.1 = at,
+            _ => marks.push((start, at, kind)),
+        }
+    }
+    (Cow::Owned(plain), marks)
 }
 
 enum Event {
@@ -488,6 +523,7 @@ struct Session<'a, W> {
     image: usize,
     events: Receiver<Event>,
     id: &'a str,
+    marker: &'a str,
     last_request: u32,
     reading: bool,
     waiting: VecDeque<(u32, Origin, Command)>,
@@ -738,10 +774,12 @@ impl<W: Write> Session<'_, W> {
                         question: &'a str,
                         #[serde(skip_serializing_if = "Option::is_none")]
                         segment: Option<&'a str>,
+                        #[serde(skip_serializing_if = "<[Mark]>::is_empty")]
+                        marks: &'a [Mark],
                         #[serde(skip_serializing_if = "Option::is_none")]
                         scope: Option<DebugScope>,
                     }
-                    let text = String::from_utf8_lossy(&output);
+                    let (text, marks) = unmark(String::from_utf8_lossy(&output), self.marker);
                     control(Prompt {
                         v: VERSION,
                         session: self.id,
@@ -751,6 +789,7 @@ impl<W: Write> Session<'_, W> {
                         kind: event.kind,
                         question: &question,
                         segment: exec.debugging.then_some(&text),
+                        marks: &marks,
                         scope: event.scope,
                     })?;
                 }
@@ -837,6 +876,7 @@ fn supervise(
     input: impl Write,
     events: Receiver<Event>,
     id: &str,
+    marker: &str,
     callbacks: Option<io::PipeWriter>,
     interrupts: &std::path::Path,
 ) -> io::Result<()> {
@@ -850,6 +890,7 @@ fn supervise(
         image: 0,
         events,
         id,
+        marker,
         last_request: 0,
         reading: false,
         waiting: VecDeque::new(),
@@ -990,6 +1031,7 @@ fn supervise(
                 }
                 _ => None,
             };
+            let (output, marks) = unmark(String::from_utf8_lossy(output), marker);
             let mut stdout = BufWriter::new(io::stdout().lock());
             serde_json::to_writer(
                 &mut stdout,
@@ -998,7 +1040,8 @@ fn supervise(
                     session: id,
                     id: request_id,
                     origin,
-                    output: &String::from_utf8_lossy(output),
+                    output: &output,
+                    marks: &marks,
                     result: &result,
                     table_bytes: table.map(str::len),
                     image_bytes: image,
@@ -1047,7 +1090,7 @@ pub(super) fn run(
         }
     });
     writeln!(input, "{}\n{marker}", crate::HELPER.trim_end())
-        .and_then(|_| supervise(input, rx, session, writer, interrupts))
+        .and_then(|_| supervise(input, rx, session, marker, writer, interrupts))
 }
 
 #[cfg(test)]
@@ -1062,6 +1105,7 @@ fn test_session(events: Receiver<Event>) -> Session<'static, io::Sink> {
         frame: Vec::new(),
         image: 0,
         id: "s",
+        marker: "marker",
         last_request: 0,
         reading: false,
         waiting: VecDeque::new(),
@@ -1223,7 +1267,7 @@ fn read_queue_is_bounded_and_never_queues_mutations() {
     }
     tx.send(Event::Closed).unwrap();
     let mut pipe = vec![];
-    supervise(&mut pipe, rx, "a", None, std::path::Path::new("")).unwrap();
+    supervise(&mut pipe, rx, "a", "marker", None, std::path::Path::new("")).unwrap();
     let topics: Vec<_> = pipe
         .lines()
         .map(|line| {
@@ -1257,7 +1301,7 @@ fn busy_session_never_writes_a_second_command_to_r() {
     }
     tx.send(Event::Closed).unwrap();
     let mut pipe = vec![];
-    supervise(&mut pipe, rx, "a", None, std::path::Path::new("")).unwrap();
+    supervise(&mut pipe, rx, "a", "marker", None, std::path::Path::new("")).unwrap();
     assert_eq!(pipe, b"\"1\"\n");
 }
 
@@ -1281,4 +1325,15 @@ fn image_payload_follows_its_line_and_may_contain_line_breaks() {
     assert!(rx.try_recv().is_err());
     assert_eq!(image_size(br#"{"image":,"count":0}"#), None);
     assert_eq!(image_size(br#"{"image":12}"#), None);
+}
+
+#[test]
+fn marks_leave_the_output_and_count_utf16() {
+    let wire = "ø😀\u{1}Kmbesked\n\u{1}K)[1] 1\n\u{1}Kwa\u{1}K)\u{1}Kwb\u{1}K)";
+    let (text, marks) = unmark(wire.into(), "K");
+    assert_eq!(text, "ø😀besked\n[1] 1\nab");
+    assert_eq!(marks, [(3, 10, 0), (16, 18, 1)]);
+    // Stop can end a message before its closing mark.
+    assert_eq!(unmark("\u{1}Kmhalv".into(), "K").1, [(0, 4, 0)]);
+    assert!(matches!(unmark("plain".into(), "K").0, Cow::Borrowed(_)));
 }

@@ -623,6 +623,30 @@ function(input) {
     defined <<- front
   }
 
+  # capture.output(type = "message") ends by sending messages to the process's own stderr, which
+  # nobody reads. Bring them back.
+  listen <- function() if (sink.number(type = "message") == 2L) sink(control, type = "message")
+
+  # Mark what is not output, so the Console can color it. Rust takes the marks out again. Text for
+  # a sink of the user's own stays plain.
+  say <- function(text, kind) {
+    listen()
+    # One write, because stderr() is not buffered.
+    if (sink.number(type = "message") == 1L) text <- paste0(opening, kind, text, closing)
+    cat(text, file = stderr())
+  }
+  opening <- paste0("\001", marker)
+  closing <- paste0(opening, ")")
+  keep_message <- function(m) {
+    text <- conditionMessage(m)
+    if (!is.character(text) || length(text) != 1L) return()
+    restart <- findRestart("muffleMessage", m)
+    if (is.null(restart)) return()
+    # rlang adds the line break when it prints, so ggplot2 and others leave it out here.
+    if (inherits(m, "rlang_message")) text <- paste0(text, "\n")
+    say(text, "m")
+    invokeRestart(restart)
+  }
   # Print like R's own prompt does, from an environment that finds the user's methods.
   print_value <- function(x) {
     env <- new.env(parent = .GlobalEnv)
@@ -675,7 +699,7 @@ function(input) {
       many <- "There were %d or more warnings (use warnings() to see the first %d)"
       sprintf(gettext(many, domain = "R"), count, count)
     }
-    writeLines(text, stderr())
+    say(paste0(text, "\n", collapse = ""), "w")
   }
 
   # Instantiate this fixed dispatcher once per request. Reusing the closure can make R
@@ -770,6 +794,7 @@ function(input) {
           withCallingHandlers(
             for (index in seq_along(parsed)) {
               expr <- parsed[[index]]
+              listen()
               value <- withVisible(eval(expr, .GlobalEnv))
               if (value$visible) {
                 if (inherits(value$value, "help_files_with_topic") && length(value$value))
@@ -779,7 +804,8 @@ function(input) {
               }
               show_warnings()
             },
-            warning = keep_warning
+            warning = keep_warning,
+            message = keep_message
           )
           if (isTRUE(view$open)) {
             reading_view <<- TRUE

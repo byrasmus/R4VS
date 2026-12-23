@@ -8,6 +8,8 @@ type DebugScope = {
   objects: {name: string; kind: string; sample: string | null}[];
 };
 
+/** A message or a warning in the output: start, end in UTF-16 units and 1 for a warning. */
+export type Mark = [start: number, end: number, warning: number];
 export type Reply = {
   v: number;
   id: number;
@@ -27,6 +29,7 @@ export type Reply = {
   prompt?: number;
   kind?: 'input' | 'code' | 'debug';
   segment?: string;
+  marks?: Mark[];
   scope?: DebugScope;
   question?: string;
   turn?: boolean;
@@ -173,6 +176,15 @@ export function parseReply(header: string, table?: TableFrame): Reply {
     ('rejected' in reply && (typeof reply.rejected !== 'string' || !reply.rejected))
   )
     throw new Error('Invalid R reply.');
+  if (
+    'marks' in reply &&
+    (!Array.isArray(reply.marks) ||
+      !reply.marks.every(
+        (mark: unknown) =>
+          Array.isArray(mark) && mark.length === 3 && mark.every(value => Number.isSafeInteger(value) && value >= 0)
+      ))
+  )
+    throw new Error('Invalid output marks.');
   if ('scope' in reply) {
     const scope: DebugScope = reply.scope;
     if (

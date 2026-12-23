@@ -1342,7 +1342,7 @@ fn accept(index: usize) {
     if text.is_empty() {
         let doc: web_sys::HtmlDocument = script.owner_document().unwrap().unchecked_into();
         if !doc.exec_command("delete").unwrap_or(false) {
-            append("error", "Could not remove the delimiter.");
+            append("error", "Could not remove the delimiter.", &[]);
         }
     } else {
         type_text(&script, &text, "apply this suggestion");

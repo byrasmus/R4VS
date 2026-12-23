@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import type {Reply} from './reply';
+import type {Mark, Reply} from './reply';
 import {EmbeddedTerminal} from './terminal';
 import {type Build, buildActions} from './build';
 import {documentKind, DocumentPreview} from './preview';
@@ -320,7 +320,7 @@ type Command = {
   status: 'running' | 'completed' | 'error' | 'rejected' | 'stopped';
   durationMs?: number;
 };
-type Entry = Command | {type: 'output' | 'error'; text: string};
+type Entry = Command | {type: 'output' | 'error'; text: string; marks?: Mark[]};
 
 export class Workbench implements vscode.CustomTextEditorProvider {
   private reports = new Map<vscode.WebviewPanel, DocumentPreview>();
@@ -1419,7 +1419,9 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       case 'console':
         return {
           entries: this.entries.map(entry =>
-            entry.type === 'command' ? {type: entry.type, id: entry.id, origin: entry.origin, text: entry.text} : entry
+            entry.type === 'command'
+              ? {type: entry.type, id: entry.id, origin: entry.origin, text: entry.text}
+              : {type: entry.type, text: entry.text}
           )
         };
       case 'environment': {

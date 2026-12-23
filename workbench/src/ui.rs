@@ -632,6 +632,8 @@ enum Message {
     ChunkResult {
         id: u32,
         output: String,
+        #[serde(default)]
+        marks: Vec<Mark>,
         error: Option<String>,
         plots: Vec<String>,
     },
@@ -698,6 +700,8 @@ enum Message {
     },
     Output {
         text: String,
+        #[serde(default)]
+        marks: Vec<Mark>,
     },
     Error {
         text: String,
@@ -946,7 +950,35 @@ fn show_console() {
     });
 }
 
-fn append(class: &str, text: &str) {
+// A message or a warning in R's output: start and end in UTF-16 units, and 1 for a warning.
+type Mark = (usize, usize, u8);
+
+fn marked(text: &str, marks: &[Mark]) -> String {
+    let mut html = String::with_capacity(text.len());
+    let (mut byte, mut unit) = (0, 0);
+    // Marks come in order, so one walk finds every border.
+    let mut take = |until: usize| {
+        let from = byte;
+        for c in text[from..].chars() {
+            if unit >= until {
+                break;
+            }
+            unit += c.len_utf16();
+            byte += c.len_utf8();
+        }
+        // HTML would read a carriage return as a line break. Plain text does not.
+        escape(&text[from..byte]).replace('\r', "&#13;")
+    };
+    for &(start, end, warning) in marks {
+        html.push_str(&take(start));
+        let class = if warning == 1 { "warned" } else { "said" };
+        write!(html, "<span class='{class}'>{}</span>", take(end)).unwrap();
+    }
+    html.push_str(&take(usize::MAX));
+    html
+}
+
+fn append(class: &str, text: &str, marks: &[Mark]) {
     let session = el("session");
     let follow = session.scroll_top() + session.client_height() >= session.scroll_height() - 8;
     let log = el("log");
@@ -954,8 +986,10 @@ fn append(class: &str, text: &str) {
     line.set_class_name(class);
     if matches!(class, "command" | "agent") {
         line.set_inner_html(&format!("<div>{}</div>", highlight(text)));
-    } else {
+    } else if marks.is_empty() {
         line.set_text_content(Some(text));
+    } else {
+        line.set_inner_html(&marked(text, marks));
     }
     if log.child_element_count() >= 40 {
         log.first_element_child().unwrap().remove();
@@ -2903,9 +2937,10 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
         Message::ChunkResult {
             id,
             output,
+            marks,
             error,
             plots,
-        } => ui.chunk_result(id, output, error, plots),
+        } => ui.chunk_result(id, output, marks, error, plots),
         Message::ChunkPlot(reply) => ui.chunk_plot(reply),
         Message::Parameters(form) => parameters::open(ui, form),
         Message::Picked(file) => parameters::picked(ui, file),
@@ -2982,6 +3017,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                     "command"
                 },
                 &command.text,
+                &[],
             );
             ui.cursor = history_cursor(ui.cursor, ui.history.len(), submitted_prompt);
             if ui.history.len() == HISTORY_LIMIT {
@@ -3060,8 +3096,8 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             select("help");
             ui.visit(topic, package, html.as_deref(), error.as_deref());
         }
-        Message::Output { text } => append("output", &text),
-        Message::Error { text } => append("error", &text),
+        Message::Output { text, marks } => append("output", &text, &marks),
+        Message::Error { text } => append("error", &text, &[]),
         Message::Clear => el("log").set_inner_text(""),
         Message::Plot {
             view: Some(view),
@@ -3211,7 +3247,7 @@ fn type_text(editor: &HtmlTextAreaElement, text: &str, action: &str) -> bool {
     };
     UI.with_borrow_mut(|ui| ui.hints.typing = false);
     if !typed {
-        append("error", &format!("Could not {action} here."));
+        append("error", &format!("Could not {action} here."), &[]);
     }
     typed
 }

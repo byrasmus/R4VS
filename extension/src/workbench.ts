@@ -38,6 +38,7 @@ type SourceRange = {
   output?: number;
   stale?: boolean;
 };
+type Place = {version: number; line: number; part?: [number, number]};
 type Feedback = {
   version: number;
   environment: boolean;
@@ -346,6 +347,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   embedded = false;
   private panels = new Map<vscode.WebviewPanel, vscode.TextDocument>();
   private sourceRanges = new Map<vscode.WebviewPanel, SourceRange>();
+  private places = new Map<vscode.WebviewPanel, Place>();
   private applying = new WeakSet<vscode.WebviewPanel>();
   private sourceRevision = 0;
 
@@ -483,13 +485,45 @@ export class Workbench implements vscode.CustomTextEditorProvider {
   }
 
   get sourceId() {
+    if (this.inFront(this.selectedSource()?.doc)) return this.sourceRevision;
+  }
+
+  private inFront(doc?: vscode.TextDocument) {
     const tab = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
-    if (
+    return (
       tab instanceof vscode.TabInputCustom &&
       tab.viewType === 'r4vs.workbench' &&
-      tab.uri.toString() === this.selectedSource()?.doc.uri.toString()
-    )
-      return this.sourceRevision;
+      tab.uri.toString() === doc?.uri.toString()
+    );
+  }
+
+  /** Where the caret stands, as lines only. The names and the code stay in the document. */
+  get caret() {
+    const [shown, other] = [...this.places].filter(([panel]) => panel.active && panel.visible);
+    if (!shown || other) return;
+    const [panel, {version, line, part}] = shown;
+    const doc = this.panels.get(panel);
+    if (!doc || doc.isClosed || doc.version !== version || !this.belongs(doc) || !this.inFront(doc)) return;
+    // asRelativePath would give the whole path of a file outside the project.
+    const project = vscode.workspace.getWorkspaceFolder(doc.uri);
+    return {
+      document: project ? vscode.workspace.asRelativePath(doc.uri) : path.basename(doc.uri.path),
+      version,
+      saved: !doc.isDirty,
+      line,
+      part: part && {firstLine: part[0], lastLine: part[1]}
+    };
+  }
+
+  private setPlace(panel: vscode.WebviewPanel, {version, line, part}: Place) {
+    const doc = this.panels.get(panel);
+    const inside = (n: unknown) => Number.isSafeInteger(n) && Number(n) >= 1 && Number(n) <= doc!.lineCount;
+    if (!doc || version !== doc.version) return;
+    // A refused position must not leave the one before it.
+    this.places.delete(panel);
+    const whole = part == null || (part.length === 2 && part.every(inside) && part[0] <= line && line <= part[1]);
+    if (!inside(line) || !whole) throw new Error('Invalid Source position.');
+    this.places.set(panel, {version, line, part: part ?? undefined});
   }
 
   /** The R chunk at the caret and, where Console is shared, the run whose results show under it. */
@@ -1717,6 +1751,7 @@ export class Workbench implements vscode.CustomTextEditorProvider {
       clearFeedback();
       terminal.close(null);
       this.selectSource(panel);
+      this.places.delete(panel);
       this.panels.delete(panel);
       releasePrompt();
       if (this.previewPanel === panel) {
@@ -2140,6 +2175,9 @@ export class Workbench implements vscode.CustomTextEditorProvider {
             }
             break;
           }
+          case 'place':
+            if (!viewer) this.setPlace(panel, message);
+            break;
           case 'selection':
             if (!viewer && !this.applying.has(panel)) this.selectSource(panel, message);
             break;

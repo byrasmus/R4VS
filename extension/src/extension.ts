@@ -890,6 +890,7 @@ export function activate(context: vscode.ExtensionContext) {
           build: packageBuild,
           source: sharedSurfaces?.includes('source') && !chunk ? ui.sourceId : undefined,
           chunk,
+          caret: sharedSurfaces?.includes('source') ? ui.caret : undefined,
           feedback: sharedSurfaces?.includes('source') ? ui.feedbackStatus : undefined,
           preview,
           page: selected?.page,

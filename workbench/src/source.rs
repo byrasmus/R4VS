@@ -903,19 +903,57 @@ impl Source {
             || self.braces.iter().any(|pair| pair.name.is_some())
     }
 
+    /// The first and last row of the chunk, section, function or test that holds this byte.
+    pub fn part_at(&self, byte: usize) -> Option<(usize, usize)> {
+        if !self.literate() {
+            let scope = self.scope_around(byte, |_| true)?;
+            let row = self.row(scope.start);
+            // A section folds to the line above the brace that ends it, where the caret can be.
+            let last = match scope.section {
+                true => self.fold(row).unwrap_or(row).max(self.row(byte)),
+                false => self.row(scope.end),
+            };
+            return Some((row, last));
+        }
+        Some(match self.report_part(byte)? {
+            Ok(chunk) => {
+                let block = &self.blocks[chunk];
+                (self.row(block.start), self.row(block.end - 1))
+            }
+            Err(heading) => (self.row(self.headings[heading]), self.heading_end(heading)),
+        })
+    }
+
+    // The chunk that holds this byte, or else the heading above it.
+    fn report_part(&self, byte: usize) -> Option<Result<usize, usize>> {
+        let index = self.blocks.partition_point(|r| r.end <= byte);
+        if self.blocks.get(index).is_some_and(|r| r.start <= byte) {
+            return Some(Ok(index));
+        }
+        let above = self.headings.partition_point(|at| *at <= byte);
+        above.checked_sub(1).map(Err)
+    }
+
+    // The last row before the next heading on the same level or above.
+    fn heading_end(&self, i: usize) -> usize {
+        let level = |at: usize| Some(self.kind.heading(self.comment(at))?.0);
+        let own = level(self.headings[i]);
+        let mut below = self.headings[i + 1..].iter();
+        let next = below.find(|&&next| level(next) <= own);
+        next.map_or(self.lines.len(), |next| self.row(*next)) - 1
+    }
+
     /// The chunk, section or function that holds this byte, as its row and title.
     pub fn section_at(&self, byte: usize) -> Option<(usize, String)> {
         if !self.literate() {
             let scope = self.scope_around(byte, |_| true)?;
             return Some((self.row(scope.start), self.scope_title(&scope, true)?));
         }
-        let index = self.blocks.partition_point(|r| r.end <= byte);
-        if self.blocks.get(index).is_some_and(|r| r.start <= byte) {
-            return Some(self.chunk_title(index));
-        }
-        let above = self.headings.partition_point(|at| *at <= byte);
-        let at = self.headings[above.checked_sub(1)?];
-        let (_, title) = self.kind.heading(self.text[at..].lines().next()?)?;
+        let at = match self.report_part(byte)? {
+            Ok(chunk) => return Some(self.chunk_title(chunk)),
+            Err(heading) => self.headings[heading],
+        };
+        let (_, title) = self.kind.heading(self.comment(at))?;
         Some((self.row(at), title.to_owned()))
     }
 
@@ -975,11 +1013,7 @@ impl Source {
             if self.kind != Kind::Markdown {
                 return None;
             }
-            let level = |at: usize| self.text[at..].bytes().take_while(|b| *b == b'#').count();
-            let next = self.headings[i + 1..]
-                .iter()
-                .find(|&&next| level(next) <= level(at));
-            next.map_or(self.lines.len(), |next| self.row(*next)) - 1
+            self.heading_end(i)
         };
         (last > row).then_some(last)
     }
@@ -2467,6 +2501,37 @@ fn qualified(text: &str, name: Range<usize>) -> &str {
 mod tests {
     use super::*;
     #[test]
+    fn the_part_at_the_caret_always_holds_the_caret() {
+        let script = "x\n# A ----\nf <- function(a) {\n  # Inde ----\n  a\n}\n\ntest_that('b', {\n  1\n})\n# B ----";
+        let report = "---\na: 1\n---\næ\n# A\n\n```{r}\n1\n```\n## B\nx\n# C\n";
+        let tex = "a\n\\section{A}\ntekst\n\\subsection{B}\nmere\n\\section{C}\nx\n";
+        let rnw = "a\n\\section{A}\ntekst\n<<b>>=\n1\n@\n\\subsection{B}\nmere\n";
+        for (kind, text, row, part) in [
+            (Kind::Script, script, 5, (3, 5)),
+            (Kind::Markdown, report, 5, (4, 10)),
+            (Kind::Latex, tex, 2, (1, 4)),
+            (Kind::Sweave, rnw, 2, (1, 8)),
+        ] {
+            let mut s = Source {
+                kind,
+                ..Default::default()
+            };
+            s.update(text.into());
+            assert_eq!(s.part_at(s.lines[row].byte), Some(part), "{text}");
+            for (byte, _) in text.char_indices().chain([(text.len(), ' ')]) {
+                let row = s.row(byte);
+                if let Some((first, last)) = s.part_at(byte) {
+                    assert!(
+                        first <= row && row <= last,
+                        "{row} in {first}-{last}: {text}"
+                    );
+                    assert!(last < s.lines.len());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn sections_and_chunks_are_listed_in_order_and_found_from_the_caret() {
         let mut s = Source {
             kind: Kind::Markdown,
@@ -3181,6 +3246,11 @@ mod tests {
                 "test_that(\"a b\")",
                 "run()"
             ]
+        );
+        let part = |row: usize| s.part_at(s.lines[row].byte + 2);
+        assert_eq!(
+            [3, 6, 8, 13, 22, 25].map(part),
+            [(0, 9), (6, 9), (7, 8), (12, 14), (10, 27), (24, 26)].map(Some)
         );
         let mut names = Source::default();
         names.update(

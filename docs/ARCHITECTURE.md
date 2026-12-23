@@ -111,7 +111,13 @@ A script folds `# Section ----` and `{ }`. The ranges, the part Alt+L folds, the
 - **Keys.** Alt+L folds the section, function or `test_that` around the caret. Other braces, such as those of `if`, fold with their arrow only. Ctrl+PageUp and Ctrl+PageDown scroll, because RStudio turns its section keys off in scripts.
 - **Outline and status line.** They name sections, functions with braces and tests. The status line and its list add the arguments. The outline leaves out functions without a name.
 
-Copilot: for “gør funktionen jeg står i hurtigere” status gives the caret and the shared Source is the complete script, so Copilot finds the function itself. A fold changes no target. Open: status does not name the section or function, and no signed-in trial has run.
+### The caret for Copilot
+
+1. “Gør funktionen jeg står i hurtigere”, “hvad gør det her afsnit?” and “this test fails” point at the part around the caret.
+2. `caret` in session status gives the file’s path in the project, document version, whether it is saved, the line and the first and last line of the innermost section, chunk, function or test. It holds no names and no code, and is there only while Source is shared and its editor is in front.
+3. Rust finds the part once for the user and Copilot. Copilot reads and changes those lines with VS Code's own reviewable file edit, and the user sees the change in Source. It verifies the edit by reading the file and the function by running it, which is approved on its own.
+4. An edit changes the version and hides `caret` until Source has sent the new lines. Another editor in front hides it too. Copilot compares the version after an approval before it edits.
+5. Open: a signed-in trial in both directions. A fold changes no target.
 
 ## Chunk options in the report editor
 
@@ -127,7 +133,7 @@ Copilot: “skjul koden i den her chunk” resolves through `chunk.id` for R at 
 
 The line under Source shows the caret's line and column and the section or chunk that holds it, like RStudio's status bar. The name opens a list of every section and chunk to go to. The Rust `Source` finds the name by binary search in the index it already has and builds the list only when it opens. The Chunk menu also runs all chunks above, below or in the document through the same queue as the keys. Below leaves out the chunk that holds the caret. An error, Stop or an edit ends the run. RStudio gives this command no key, but `executeSubsequentChunks` can be bound.
 
-Copilot runs one approved chunk at a time and reads `chunk` from status. “Kør resten” means that it asks for each one in turn. It cannot yet read the section name or queue several chunks after one approval. That gap is open.
+Copilot runs one approved chunk at a time and reads `chunk` from status. “Kør resten” means that it asks for each one in turn. It finds the section through [the caret](#the-caret-for-copilot). It cannot queue several chunks after one approval. That gap is open.
 
 ## Find and replace in Source
 

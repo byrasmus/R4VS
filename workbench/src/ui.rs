@@ -65,6 +65,13 @@ enum Action<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         stale: Option<bool>,
     },
+    // The caret's line and the lines of the section, chunk or function around it, from one.
+    Place {
+        version: u32,
+        line: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        part: Lines,
+    },
     Clear {
         session: &'a str,
     },
@@ -693,6 +700,9 @@ enum PackageLoad {
     Reading,
 }
 
+/// The first and last line of a part of the document, from one.
+type Lines = Option<(usize, usize)>;
+
 #[derive(Default)]
 struct Ui {
     snapshot: u32,
@@ -703,6 +713,7 @@ struct Ui {
     selection: Option<(u32, u32, u32, bool)>,
     // The run shown under the selected chunk, and whether the chunk changed since.
     selected_output: Option<(u32, bool)>,
+    caret_lines: Option<(u32, usize, Lines)>,
     pending: bool,
     save: Option<Action<'static>>,
     // A build waits like Save, so it never runs files older than Source shows.
@@ -980,6 +991,25 @@ enum Submission<'a> {
 }
 
 impl Ui {
+    fn publish_place(&mut self) {
+        let at = self.source.byte(assistance::head());
+        let line = self.source.row(at) + 1;
+        let part = self
+            .source
+            .part_at(at)
+            .map(|(first, last)| (first + 1, last + 1));
+        let next = Some((self.version, line, part));
+        if self.caret_lines != next {
+            self.caret_lines = next;
+            let version = self.version;
+            send(Action::Place {
+                version,
+                line,
+                part,
+            });
+        }
+    }
+
     fn publish_selection(&mut self, (start, end): (u32, u32)) {
         let current = !self.pending && el("conflict").hidden();
         let whole = (current && start == end)
@@ -991,6 +1021,9 @@ impl Ui {
                 self.source.offset(body.end) as u32,
             )
         });
+        if current {
+            self.publish_place();
+        }
         let selected = current && from < to;
         // Selecting exactly the body and leaving a caret inside it have different scopes.
         let output = whole

@@ -207,6 +207,28 @@ export async function run() {
   assert.throws(() => chunks.sourceTarget(chunkId, true), /changed Source selection/);
   chunks.selectSource(caret, {...wholeChunk, version: reportDoc.version - 1});
   assert.equal(chunks.currentChunk(), undefined, 'an edited report needs a fresh target');
+  // The caret is lines only, and only for the document as it is now.
+  assert.equal(chunks.caret, undefined);
+  chunks.setPlace(caret, {version: reportDoc.version, line: 2, part: [1, 3]});
+  assert.deepEqual(chunks.caret, {
+    // This report lies outside the project folder, so its path stays private.
+    document: path.basename(report.fsPath),
+    version: reportDoc.version,
+    saved: true,
+    line: 2,
+    part: {firstLine: 1, lastLine: 3}
+  });
+  assert.throws(() => chunks.setPlace(caret, {version: reportDoc.version, line: 9e6}), /Invalid Source position/);
+  assert.throws(() => chunks.setPlace(caret, {version: reportDoc.version, line: 5, part: [1, 3]}), /Invalid/);
+  assert.equal(chunks.caret, undefined, 'a refused position leaves no older one');
+  chunks.setPlace(caret, {version: reportDoc.version, line: 2});
+  assert.equal(chunks.caret.line, 2);
+  chunks.panels.set(caret, {uri: reportDoc.uri, version: reportDoc.version + 1, lineCount: 9});
+  assert.equal(chunks.caret, undefined, 'an edit expires the position');
+  chunks.panels.set(caret, reportDoc);
+  caret.active = false;
+  assert.equal(chunks.caret, undefined, 'another editor is in front');
+  caret.active = true;
   try {
     await settings.update('rPath', fixture + '.missing', vscode.ConfigurationTarget.Global);
     const reset = (await status()).preview;

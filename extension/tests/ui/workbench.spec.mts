@@ -72,6 +72,7 @@ test.beforeEach(async ({page}) => {
           [
             'findInFiles',
             'selection',
+            'place',
             'preview',
             'execute',
             'chunkPlot',
@@ -2356,7 +2357,11 @@ test('Scripts fold sections, functions and braces and have an outline like RStud
   await expect(page.locator('#folds code')).toHaveText('f <- function(a) {⋯}');
   await page.keyboard.press('Alt+Shift+l');
   await expect(closed).toHaveCount(0);
+  // Copilot's status gets the lines around the caret, not the names.
+  const place = () => page.evaluate(() => window.place);
+  await expect.poll(place).toEqual({type: 'place', version: 3, line: 7, part: [7, 9]});
   await caret('  2\n');
+  await expect.poll(place).toEqual({type: 'place', version: 3, line: 4, part: [1, 9]});
   await page.keyboard.press('Alt+l');
   await expect(page.locator('#folds code')).toHaveText('# Data ----⋯');
   await page.keyboard.press('Alt+Shift+o');

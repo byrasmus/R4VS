@@ -7,14 +7,20 @@ import path from 'node:path';
 
 // Replies and messages are parsed JSON. The assertions check their shape.
 type Json = any;
-type Query = (command: Json, checkBusy?: boolean) => Promise<{ms: number; table: Json; text?: string; output: string}>;
+type Query = (
+  command: Json,
+  checkBusy?: boolean
+) => Promise<{ms: number; importPreview: Json; table: Json; text?: string; output: string}>;
 type Run = (request: Query, pid: number, runtime: number) => Promise<void>;
 const require = createRequire(import.meta.url);
-const {readReplies}: typeof import('../extension/src/reply.ts') = require('../extension/out/reply.js');
+const outDir = process.env.R4VS_TEST_OUT
+  ? path.resolve(process.env.R4VS_TEST_OUT)
+  : path.resolve(import.meta.dirname, '../extension/out');
+const {readReplies}: typeof import('../extension/src/reply.ts') = require(path.join(outDir, 'reply.js'));
 
 async function session(run: Run) {
   const runtime = process.platform === 'win32' ? 'r4vs-runtime.exe' : 'r4vs-runtime';
-  const child = spawn(path.resolve(import.meta.dirname, '../extension/out', runtime), [], {
+  const child = spawn(path.join(outDir, runtime), [], {
     stdio: ['pipe', 'pipe', 'inherit'],
     windowsHide: true
   });
@@ -29,7 +35,15 @@ async function session(run: Run) {
     const {session, ready, v} = await read();
     let id = 0;
     function frame(command: Json) {
-      return JSON.stringify({v, session, id: ++id, origin: command.table?.full ? 'agent' : 'user', command}) + '\n';
+      return (
+        JSON.stringify({
+          v,
+          session,
+          id: ++id,
+          origin: command.table?.full || process.argv[2] === 'import' ? 'agent' : 'user',
+          command
+        }) + '\n'
+      );
     }
     async function request(command: Json, checkBusy = false) {
       const start = performance.now();
@@ -48,7 +62,13 @@ async function session(run: Run) {
       assert.equal(reply.id, queryId);
       assert.equal(reply.rejected, undefined);
       assert.equal(reply.result.error, null);
-      return {ms, table: reply.result.table, text: reply.tableText, output: reply.output};
+      return {
+        ms,
+        importPreview: reply.result.importPreview,
+        table: reply.result.table,
+        text: reply.tableText,
+        output: reply.output
+      };
     }
     await run(request, ready!.pid, child.pid!);
     assert.equal((await request('cat(Sys.getpid())')).output, String(ready!.pid));
@@ -212,6 +232,46 @@ async function measureFacets() {
   });
 }
 
+// The headers of the seven columns a pane shows, whole and behind a filter.
+async function measureSummaries() {
+  await session(async request => {
+    await request(
+      'n <- 1e6; d <- data.frame(a = (1:n) / 3, b = rev(1:n), c = as.numeric((1:n) %% 97), d = rep(sprintf("g%04d", 1:1000), 1000), ' +
+        'e = factor(rep(c("x", "y"), n / 2)), f = as.Date("2020-01-01") + (1:n) %% 3000, g = (1:n) %% 2 == 0); View(d)'
+    );
+    const filters = [{col: 1, name: 'b', min: 1, max: 500_000, text: '', values: []}];
+    for (const [action, applied] of [
+      ['summaries', []],
+      ['summaries, filtered', filters]
+    ] as const) {
+      const cells: number[] = [],
+        first: number[] = [],
+        repeated: number[] = [];
+      const window = {row: 0, col: 0, down: false, search: '', filters: applied};
+      const headers = {table: {...window, summaries: [0, 1, 2, 3, 4, 5, 6]}};
+      for (let i = 0; i < 13; ++i) {
+        await request('invisible(NULL)');
+        const table = await request({table: window});
+        const a = await request(headers);
+        const b = await request(headers);
+        assert.equal(a.table.summaries.length, 7);
+        assert.deepEqual(a.table.summaries, b.table.summaries);
+        const {bins} = a.table.summaries[0];
+        assert.equal(
+          bins.reduce((sum: number, bin: {count: number}) => sum + bin.count, 0),
+          applied.length ? 500_000 : 1e6
+        );
+        if (i >= 3) {
+          cells.push(table.ms);
+          first.push(a.ms);
+          repeated.push(b.ms);
+        }
+      }
+      console.log({action, cells: stats(cells), first: stats(first), repeated: stats(repeated)});
+    }
+  });
+}
+
 async function measureFull(numbers: boolean, host?: typeof import('vscode')) {
   await session(async (request, pid, runtime) => {
     const values = numbers ? '(1:1000000) / 1000003 * 1000' : 'rep(sprintf("g%04d", 1:1000), 1000)';
@@ -261,9 +321,49 @@ async function measureFull(numbers: boolean, host?: typeof import('vscode')) {
   });
 }
 
+async function measureImport() {
+  await session(async request => {
+    const file = (
+      await request(`local({
+      file <- tempfile(fileext = ".rds")
+      set.seed(42)
+      saveRDS(data.frame(id = seq_len(1e6), value = runif(1e6), label = rep("Å🌊", 1e6)), file, compress = FALSE)
+      cat(normalizePath(file, winslash = "/"))
+    })`)
+    ).output;
+    const input = {path: file, name: 'imported', view: false};
+    const before: number[] = [],
+      after: number[] = [];
+    let approved: string | undefined;
+    for (let i = 0; i <= 20; i++) {
+      for (const plan of i % 2 ? [true, false] : [false, true]) {
+        const start = performance.now();
+        // Reproduce the former two previews and the current command-only request
+        // through the same release binary. The final Console read runs in both.
+        const first = await request({importPreview: {...input, scope: plan ? 'plan' : undefined}});
+        const command = plan ? first : await request({importPreview: input});
+        const code = command.importPreview.code;
+        approved ??= code;
+        assert.equal(code, approved);
+        assert.equal(first.importPreview.code, code);
+        await request(code);
+        const ms = performance.now() - start;
+        if (i) (plan ? after : before).push(ms);
+        assert.equal(
+          (await request('cat(nrow(imported), imported$id[1e6], imported$label[1e6])')).output,
+          '1000000 1000000 Å🌊'
+        );
+      }
+    }
+    console.log({action: 'native import runtime', rows: 1e6, before: stats(before), after: stats(after)});
+  });
+}
+
 async function main() {
+  if (process.argv[2] === 'import') return measureImport();
   if (['full', 'doubles'].includes(process.argv[2]!)) return measureFull(process.argv[2] === 'doubles');
   if (process.argv[2] === 'facet') return measureFacets();
+  if (process.argv[2] === 'summaries') return measureSummaries();
   if (process.argv[2] === 'text') {
     await measureText('text sort');
     return measureText('search');

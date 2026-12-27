@@ -29,12 +29,15 @@ try {
   copy('README.md');
   for (const file of ['workbench.css', 'live-r.instructions.md', 'icon.png', 'activity-icon.svg'])
     copy('resources/' + file);
+  for (const guide of manifest.contributes.walkthroughs) for (const step of guide.steps) copy(step.media.markdown);
   for (const file of fs.readdirSync(path.join(import.meta.dirname, 'src'))) {
     if (/\.m?ts$/.test(file) && !file.endsWith('.d.ts')) copy('out/' + file.replace(/ts$/, 'js'));
   }
   copy('out/r4vs_ui.js');
   copy('out/r4vs_ui_bg.wasm');
+  copy('out/plumber.json');
   copy(win ? 'out/r4vs-runtime.exe' : 'out/r4vs-runtime');
+  copy(win ? 'out/r4vs-embed.exe' : 'out/r4vs-embed');
   copy(win ? 'out/r4vsview.dll' : 'out/r4vsview.so');
   for (const name of ['xterm', 'addon-fit']) {
     const dir = 'node_modules/@xterm/' + name + '/';

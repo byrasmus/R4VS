@@ -1,30 +1,69 @@
 # R4VS
 
-Write R in Visual Studio Code. Your script, Console, objects and plots share one live R session. You can use the workbench without Copilot or a subscription.
+**Write R, explore tables and build reports in Visual Studio Code.** Keep your script above the R Console and your objects beside your plots. Run a line, inspect the result and try a different approach in the same live R session.
 
-## Start here
+R4VS brings familiar RStudio shortcuts to VS Code, with a Rust-powered Data Viewer and optional GitHub Copilot tools that work with the objects you already have.
 
-1. Install [R](https://cran.r-project.org/) on the machine where your project runs. This preview has been tested on Windows x64 with R 4.4.2 and VS Code 1.151.
-2. With the extension installed, open a saved `.R` file in a trusted project. If another editor opens, use **Reopen Editor With… → R4VS Workbench**.
-3. Look for the R version above **Console**. Type `x <- 1:4` in your script and press **Ctrl+Enter** (**Cmd+Return** on macOS). Check for `x` in **Environment**.
-4. Type `mean(x)` in **Console** and press **Enter**. You should see `2.5`. Try `plot(x)` to draw four points.
+## Open a project
 
-For this preview, use synthetic data. R runs with your account’s permissions.
+R4VS opens the panes and starts R when you open a trusted folder in VS Code. **File → Open Folder** sets the project root and R's initial working directory. With a package open, run `devtools::load_all()` in Console or choose **Build → Load All**. You need devtools installed in the selected R library. Opening the folder does not execute package code.
 
-## Work with your session
+An empty window starts R in your home directory with no active project. Scripts from different folders share that session and its working directory. For a workspace with several folders, open one folder in its own window to start R.
 
-| To do this | Try this |
-| --- | --- |
-| Run a selection without moving the caret | **Alt+Enter** or **Option+Return** |
-| Continue a Console expression | Enter `sum(`, then `1, 2)` at the `+` prompt |
-| Explore a table | Run `View(data.frame(x = 1:10))`. Click a column heading to sort, or open its filter to see the distribution |
-| Find documentation | Press **F1** on a function or run `?lm` |
-| Revisit a command | Open **History** with **Ctrl+4**. **Ctrl+L** clears the Console display and keeps History |
-| Switch to a shell | Choose **Terminal** beside **Console**. **Ctrl+2** returns to the R prompt |
+In VS Code Explorer, double-click a `.Rproj` file to open its folder in the same window. If R is running, choose **Switch Project** to end that session or **Cancel** to keep it. A switch starts a fresh session in the new trusted folder when enabled there. Opening the current project's file leaves R running. Previewing a file does nothing. With previews disabled, a single open can trigger the shortcut. R4VS leaves your system file associations unchanged.
+
+**R4VS: Auto Start** defaults to on. Set `"r4vs.autoStart": false` in User Settings (JSON) to opt out. Put `"r4vs.autoStart": true` in a project's `.vscode/settings.json` to enable it there. The folder setting also lets you opt out of a global default of `true`. Changes apply the next time the window opens. R scripts and reports still open in the workbench.
+
+## Your first plot
+
+1. Install [R](https://cran.r-project.org/) on the machine where your project runs. For plots, install `ragg` in R with `install.packages("ragg")`.
+2. Open a saved `.R` file in a trusted project. If another editor opens, choose **Reopen Editor With… → R4VS Workbench**.
+3. When the R version appears above **Console**, run each line with **Ctrl+Enter** (**Cmd+Return** on macOS).
+
+```r
+rides <- data.frame(km = c(2, 4, 6, 8, 10), minutes = c(9, 17, 26, 54, 42))
+plot(rides$km, rides$minutes, pch = 19, xlab = "Distance (km)", ylab = "Time (min)")
+```
+
+Look at the two points on the right. The shorter ride took longer. Type `View(rides)` in **Console** and press **Enter** to see the numbers behind the plot. Click a heading to sort, or open a column filter to narrow the table.
+
+## Ask Copilot about your work
+
+Open **Chat** using the speech bubble in the left Activity Bar. With GitHub Copilot enabled, try one of these prompts.
+
+- *“Which ride in my plot took the most minutes per kilometre? Show me the calculation in R.”*
+- *“Explain the error in my Console before changing anything.”*
+- *“Run my selection and check which objects it created.”*
+
+R4VS tools use your current R session. You can also use the workbench without Copilot.
+
+## Choose what Copilot sees
+
+Use `r4vs.sharedSurfaces` to choose which panes the tools can inspect. Set `r4vs.agentTools` to `false` to disable the tools. Review requests and any auto-approval settings in VS Code. R runs with your account’s permissions. Approved code can read files and return data independently of pane settings. Use synthetic data when trying R4VS. [Security and privacy](https://github.com/byrasmus/R4VS/blob/main/SECURITY.md)
+
+## Reports and figures
+
+- **Quarto and R Markdown** — Open a `.qmd` or `.Rmd` file and run an R chunk to see text, plots and errors beneath it. Preview the saved report in **Viewer**. Rendering with data runs code in a clean R process, separate from your interactive session.
+- **Plots** — Browse earlier figures, zoom in and export a plot to share.
+
+## Run a Shiny app
+
+With the `shiny` package installed, open a saved `app.R` and choose **Run App (Isolated Shiny)**. This command runs the selected file with that exact spelling. It skips Shiny’s directory search, which can select a different script such as `server.R`. The app opens in VS Code’s Integrated Browser in a separate window. You control **Share with Agent** on that page. Choose **Stop Shiny** in the status bar to end the app.
 
 ## RStudio shortcuts
 
-Shortcuts come with R4VS and work immediately in the workbench. Use **Ctrl+Enter** to run a line, **Ctrl+2** for Console and **Ctrl+1** to return to Source. On macOS, Run uses **Cmd+Return** and pane focus keeps **Ctrl**.
+| Action | Windows and Linux | macOS |
+| --- | --- | --- |
+| Run a line or selection | **Ctrl+Enter** | **Cmd+Return** |
+| Run and keep the caret in place | **Alt+Enter** | **Option+Return** |
+| Focus Source | **Ctrl+1** | **Ctrl+1** |
+| Focus Console | **Ctrl+2** | **Ctrl+2** |
+| Open History | **Ctrl+4** | **Ctrl+4** |
+| Look up a function in Help | **F1** | **F1** |
+
+Choose **Terminal** beside **Console** for a shell. Return to the R prompt with **Ctrl+2**.
+
+### Customize your keys
 
 To customize, run **R4VS: Open RStudio Shortcuts (JSON)** from the Command Palette. Edit `r4vs.rstudioBindings` in VS Code’s application `settings.json` and save. These overrides apply across projects and profiles. Keep your other settings. This Windows/Linux example adds Ctrl+R for Run and clears the Console with F8.
 
@@ -37,7 +76,7 @@ To customize, run **R4VS: Open RStudio Shortcuts (JSON)** from the Command Palet
 }
 ```
 
-An empty string unbinds a command. Remove a property to restore its default or set `r4vs.rstudioBindings` to `{}` to reset all overrides. Turn off `r4vs.rstudioKeys` to disable the profile. A conflicting or unsupported binding keeps the last valid map in an open workbench. A new workbench starts with built-in defaults. Use one chord per alternative. Ctrl+Alt with printable keys is reserved for AltGr on Windows and Linux. Multi-step sequences, editor bindings and Addins remain open.
+An empty string unbinds a command. Remove a property to restore its default or set `r4vs.rstudioBindings` to `{}` to reset all overrides. Turn off `r4vs.rstudioKeys` to disable the profile. A conflicting or unsupported binding keeps the last valid map in an open workbench. A new workbench starts with built-in defaults. Use one chord per alternative. Ctrl+Alt with printable keys is reserved for AltGr on Windows and Linux.
 
 | Action | RStudio IDs for settings.json |
 | --- | --- |
@@ -45,19 +84,10 @@ An empty string unbinds a command. Remove a property to restore its default or s
 | Edit code | `insertAssignmentOperator`, `insertPipeOperator`, `commentUncomment` |
 | Clear Console or switch between Source and Console | `consoleClear`, `switchFocusSourceConsole` |
 | Focus Source, Console, Terminal or native Explorer | `activateSource`, `activateConsole`, `activateTerminal`, `activateFiles` |
-| Select a workbench tab | `activateEnvironment`, `activateHistory`, `activatePlots`, `activatePackages`, `activateHelp` |
-| Focus a placeholder tab only | `activateBackgroundJobs`, `activateBuild`, `activateConnections`, `activateViewer` |
+| Select a workbench tab | `activateEnvironment`, `activateHistory`, `activatePlots`, `activatePackages`, `activateHelp`, `activateBuild`, `activateViewer` |
 | Navigate or zoom plots | `previousPlot`, `nextPlot`, `zoomPlot` |
 | Look up a function, search or navigate Help | `goToHelp`, `helpSearch`, `helpBack`, `helpForward` |
 | Reload the package list | `refreshPackages` |
-
-## Run a Shiny app
-
-With the `shiny` package installed, open a saved `app.R` and choose **Run App (Isolated Shiny)**. The app opens in the VS Code Integrated Browser in a separate window. You control **Share with Agent** on that page. Choose **Stop Shiny** in the status bar to end the app.
-
-## Choose what Copilot sees
-
-Native tools are enabled by default. Review inspection and execution requests in VS Code and check any auto-approval settings. Adjust `r4vs.sharedSurfaces` to choose what can be inspected or turn off `r4vs.agentTools`. Approved R code can access files and return output independently of those surface settings. [Security and privacy](https://github.com/byrasmus/R4VS/blob/main/SECURITY.md)
 
 ## If R does not start
 

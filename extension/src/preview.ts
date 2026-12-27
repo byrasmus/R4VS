@@ -1,10 +1,14 @@
 import * as vscode from 'vscode';
 import {spawn, ChildProcessWithoutNullStreams} from 'node:child_process';
 import * as path from 'node:path';
+import {isCurrent} from './panes';
+import {documentKind, errorMessage, frontMatterText, isOutsideRelative, runtimeBinary} from './runtime';
 
 let serial = 0;
-const editCancelled = 'Data run cancelled because the document changed. Save and run it again.';
-const formCancelled = 'The form did not open because the document changed. Save and choose it again.';
+const cancelledByEdit = {
+  data: 'Data run cancelled because the document changed. Save and run it again.',
+  form: 'The form did not open because the document changed. Save and choose it again.'
+};
 // Each format runs all code in a clean process and writes a file beside the document.
 const formats = {html: 'HTML', pdf: 'PDF', word: 'Word'} as const;
 type Format = keyof typeof formats;
@@ -27,46 +31,66 @@ export type PreviewAction = (typeof previewActions)[number];
 export const isPreviewAction = (action: unknown): action is PreviewAction =>
   previewActions.includes(action as PreviewAction);
 export const formatOf = (action: unknown): Format | undefined =>
-  Object.hasOwn(formats, String(action)) ? (action as Format) : undefined;
+  typeof action === 'string' && Object.hasOwn(formats, action) ? (action as Format) : undefined;
 
 /** Values for what the document declares under params. */
 export type Parameters = Record<string, unknown>;
 export const isParameters = (values: unknown): values is Parameters =>
   typeof values === 'object' && values !== null && !Array.isArray(values);
 
-/** What the file name says about how the document is written. Rust holds the grammar of each kind. */
-export function documentKind(file: string) {
-  const extension = /\.(r|qmd|rmd|rnw|snw|tex)$/i.exec(file)?.[1]?.toLowerCase();
-  if (extension === 'r') return 'script';
-  if (extension === 'tex') return 'latex';
-  if (extension === 'rnw' || extension === 'snw') return 'sweave';
-  return extension && 'markdown';
+/** Validate the JSON array of parameter field descriptors returned by the preview worker. */
+export function parseParameterFields(body: string): {name: string; input: string}[] {
+  const parsed: unknown = JSON.parse(body);
+  if (
+    !Array.isArray(parsed) ||
+    !parsed.every(
+      (field): field is {name: string; input: string} =>
+        isParameters(field) && typeof field.name === 'string' && typeof field.input === 'string'
+    )
+  )
+    throw new Error('Expected parameter list.');
+  return parsed;
 }
+
+export {documentKind};
 
 /** The front matter of a report that declares parameters, for R to read. */
 export function frontMatter(doc: vscode.TextDocument) {
-  if (documentKind(doc.uri.path) !== 'markdown') return;
-  const text = doc.getText().replaceAll('\r\n', '\n');
-  const front = /^\s*---[ \t]*\n[^]*?\n(?:---|\.\.\.)[ \t]*(?=\n|$)/.exec(text)?.[0].trimStart();
-  return front && /^params[ \t]*:/m.test(front) ? front : undefined;
+  return frontMatterText(documentKind(doc.uri.path), doc.getText());
 }
 
 export class DocumentPreview {
   private worker?: ChildProcessWithoutNullStreams;
-  private running?: {id: number; version: number; data: boolean; format?: Format; given?: Parameters; asks?: boolean};
+  private running?: {
+    id: number;
+    version: number;
+    data: boolean;
+    format?: Format;
+    given?: Parameters;
+    asks: boolean;
+  };
+  // Tracked separately from `running` so fetching post-compile LaTeX sections never marks the
+  // completed PDF compile as busy, stale, or cancellable.
+  private sectionsJob?: {id: number; version: number};
   private output?: {version: number; format: Format; path: string; parameters?: string[]};
   // What the form showed and what the user chose last, for this window only.
-  private secret = new Set<string>();
+  private form?: {id: number; version: number; inputs: Map<string, string>};
   private chosen: Parameters = {};
   private readonly document = ++serial;
   private job?: number;
   private last?: {id: number; version: number; kind: string; html: string};
-  private error?: string;
+  private failure?: string | {cancelled: keyof typeof cancelledByEdit};
+
+  private get error() {
+    return typeof this.failure === 'object' ? cancelledByEdit[this.failure.cancelled] : this.failure;
+  }
+
   private auto = true;
   private reuse = false;
   private epoch = ++serial;
   private closed = false;
   private dirty = false;
+  private autoTimer?: ReturnType<typeof setTimeout>;
   private readonly save: vscode.Disposable;
   // Sweave and LaTeX only become a PDF. There is no page of them to draft or update.
   private readonly kind: ReturnType<typeof documentKind>;
@@ -75,20 +99,30 @@ export class DocumentPreview {
     readonly doc: vscode.TextDocument,
     private readonly root: vscode.Uri,
     private readonly panel: vscode.WebviewPanel,
-    private readonly current: () => boolean
+    private readonly current: () => boolean,
+    private readonly onPublish?: (message: object) => void
   ) {
     this.kind = documentKind(doc.uri.path);
     this.auto = this.kind === 'markdown';
-    this.save = vscode.workspace.onDidSaveTextDocument(saved => {
-      if (saved !== doc) return;
-      this.dirty = false;
-      if (this.running?.format) {
-        if (this.running.version === doc.version) return;
-        this.stop();
-        this.fail('The document was saved while its file was written. Try again.');
-      } else if (this.auto) this.render();
-      else this.publish();
-    });
+    let delayed = false;
+    this.save = vscode.Disposable.from(
+      vscode.workspace.onWillSaveTextDocument(event => {
+        if (event.document === doc) delayed = event.reason === vscode.TextDocumentSaveReason.AfterDelay;
+      }),
+      vscode.workspace.onDidSaveTextDocument(saved => {
+        if (saved !== doc) return;
+        const debounce = delayed;
+        delayed = false;
+        this.dirty = false;
+        this.clearAutoTimer();
+        if (this.running?.format) {
+          if (this.running.version === doc.version) return;
+          this.stop();
+          this.fail('The document was saved while its file was written. Try again.');
+        } else if (this.auto) this.scheduleAutoRender(debounce);
+        else this.publish();
+      })
+    );
   }
 
   /** Whether the action means anything for this kind of document. */
@@ -127,18 +161,39 @@ export class DocumentPreview {
     this.epoch = ++serial;
   }
 
-  private publish(includePage = false) {
-    if (this.closed) return;
-    this.invalidate();
-    void this.panel.webview.postMessage({
+  private message(includePage = false) {
+    return {
       type: 'preview',
       ...this.status,
       data: this.running?.data ?? false,
       asking: this.running?.asks ?? false,
       html: includePage ? this.last?.html : undefined,
       error: this.error,
-      name: path.basename(this.doc.uri.fsPath)
-    });
+      quarto: path.extname(this.doc.uri.path).toLowerCase() === '.qmd'
+    };
+  }
+
+  /** Whether Viewer has a page to show, which a compiled file never is. */
+  get hasPage() {
+    return this.kind === 'markdown';
+  }
+
+  /** Sends the state, and the page if asked for, to Viewer. */
+  publishTo(web: vscode.Webview, includePage = false) {
+    if (this.closed) return;
+    void web.postMessage(this.message(includePage));
+  }
+
+  private publish(includePage = false) {
+    if (this.closed) return;
+    this.invalidate();
+    if (this.onPublish) {
+      // Source only needs toolbar status; Viewer renders the page.
+      void this.panel.webview.postMessage(this.message(false));
+      this.onPublish(this.message(includePage));
+    } else {
+      void this.panel.webview.postMessage(this.message(includePage));
+    }
   }
 
   open() {
@@ -146,23 +201,50 @@ export class DocumentPreview {
     if (!this.last && !this.doc.isDirty && this.auto && !this.running) this.render();
   }
 
+  private clearAutoTimer() {
+    if (!this.autoTimer) return;
+    clearTimeout(this.autoTimer);
+    this.autoTimer = undefined;
+  }
+
+  // Avoid thrashing Pandoc when VS Code's files.autoSave is "afterDelay", while keeping manual saves instant.
+  private scheduleAutoRender(debounce: boolean) {
+    if (!this.error && !this.running && this.last?.version === this.doc.version) {
+      this.publish();
+      return;
+    }
+    if (debounce) {
+      this.publish();
+      const version = this.doc.version;
+      // Fixed 500 ms floor keeps rapid files.autoSaveDelay values (e.g. 100 ms) from thrashing Pandoc.
+      this.autoTimer = setTimeout(() => {
+        this.autoTimer = undefined;
+        if (!this.closed && this.auto && !this.doc.isDirty && this.doc.version === version && !this.running?.format)
+          this.render();
+      }, 500);
+      return;
+    }
+    this.render();
+  }
+
   changed() {
+    this.clearAutoTimer();
     // The tool reads the saved file, so typing does not disturb it.
     if (this.running?.format) {
       if (this.dirty === this.doc.isDirty) return this.invalidate();
       this.dirty = this.doc.isDirty;
       return this.publish();
     }
-    const told = [editCancelled, formCancelled].find(text => text === this.error);
-    if (this.dirty && this.doc.isDirty && !this.running && (!this.error || told)) {
+    if (this.dirty && this.doc.isDirty && !this.running && typeof this.failure !== 'string') {
       this.invalidate();
       return;
     }
     // An edit cancels a running data run or the form. Say so until the next render instead of only showing stale.
-    const cancelled = this.running?.data ? editCancelled : this.running?.asks ? formCancelled : told;
+    if (this.running?.data) this.failure = {cancelled: 'data'};
+    else if (this.running?.asks) this.failure = {cancelled: 'form'};
+    else if (typeof this.failure === 'string') this.failure = undefined;
     this.dirty = this.doc.isDirty;
     this.stop();
-    this.error = cancelled;
     this.publish();
   }
 
@@ -179,8 +261,13 @@ export class DocumentPreview {
   }
 
   reset() {
+    this.clearAutoTimer();
     this.worker?.stdin.end();
     this.worker = undefined;
+    this.sectionsJob = undefined;
+    this.form = undefined;
+    this.chosen = {};
+    this.output = undefined;
     this.reuse = false;
     this.job = undefined;
     if (this.kind === 'markdown') this.fail('Rendering context changed. Refresh the saved document.');
@@ -190,18 +277,35 @@ export class DocumentPreview {
 
   private fail(error: string) {
     this.running = undefined;
-    this.error = error;
+    this.failure = error;
     this.publish();
+  }
+
+  private showSections(body: string, version: number) {
+    const sections: unknown = JSON.parse(body);
+    // A successful PDF need not have run the optional LaTeX section hook.
+    if (sections === null) return;
+    if (
+      !Array.isArray(sections) ||
+      !sections.every(
+        item =>
+          Array.isArray(item) &&
+          item.length === 3 &&
+          Number.isSafeInteger(item[0]) &&
+          item[0] >= 0 &&
+          Number.isSafeInteger(item[1]) &&
+          item[1] >= 0 &&
+          typeof item[2] === 'string'
+      )
+    )
+      throw new Error('Invalid section list.');
+    void this.panel.webview.postMessage({type: 'latexSections', version, sections});
   }
 
   private start() {
     const r = vscode.workspace.getConfiguration('r4vs').get<string>('rPath');
     if (r && !path.isAbsolute(r)) throw new Error('Set r4vs.rPath to an absolute path.');
-    const binary = vscode.Uri.joinPath(
-      this.root,
-      'out',
-      process.platform === 'win32' ? 'r4vs-runtime.exe' : 'r4vs-runtime'
-    ).fsPath;
+    const binary = runtimeBinary(this.root);
     const worker = spawn(binary, r ? ['--preview', r] : ['--preview'], {
       cwd: path.dirname(this.doc.uri.fsPath),
       windowsHide: true
@@ -224,6 +328,12 @@ export class DocumentPreview {
       this.reuse = false;
       this.fail(reason || 'Preview stopped. Refresh to restart it.');
     });
+    const abortWorker = (message: string) => {
+      this.worker = undefined;
+      this.reuse = false;
+      worker.stdin.end();
+      this.fail(message);
+    };
     worker.stdout.setEncoding('utf8').on('data', (s: string) => {
       if (worker !== this.worker) return;
       let end;
@@ -233,16 +343,43 @@ export class DocumentPreview {
         parts.length = 0;
         s = s.slice(end + 1);
         const line = pending.indexOf('\n');
+        if (line < 0) return abortWorker('Malformed preview response.');
         const [id, kind] = pending.slice(0, line).trim().split(' ');
         const body = pending.slice(line + 1);
+        const sectionsJob = this.sectionsJob;
+        if (sectionsJob && sectionsJob.id === Number(id)) {
+          this.sectionsJob = undefined;
+          if (
+            this.doc.version !== sectionsJob.version ||
+            this.doc.isDirty ||
+            this.doc.isClosed ||
+            !this.current() ||
+            !vscode.workspace.isTrusted
+          )
+            continue;
+          try {
+            if (kind !== 'sections') throw new Error('Unexpected section response.');
+            this.showSections(body, sectionsJob.version);
+          } catch {
+            void vscode.window.showWarningMessage('The PDF was written, but its LaTeX outline could not be read.');
+          }
+          continue;
+        }
         const job = this.running;
         if (!job || job.id !== Number(id)) continue;
-        if (job.format && kind === job.format) {
+        if (this.closed || !this.current() || !vscode.workspace.isTrusted || this.doc.isClosed) {
+          this.fail('The report or trusted project changed. Reopen the original report.');
+          continue;
+        }
+        if (job.format && kind === job.format && body) {
           this.running = undefined;
           const parameters = job.given && Object.keys(job.given);
           this.output = {version: job.version, format: job.format, path: body, parameters};
           this.publish();
-          this.show(body).catch(error => vscode.window.showWarningMessage(String(error)));
+          this.show(body).catch(error => vscode.window.showWarningMessage(errorMessage(error)));
+          if (job.format === 'pdf' && this.kind === 'latex' && this.doc.version === job.version && !this.doc.isDirty) {
+            this.fetchSections(job.version);
+          }
           this.update();
           continue;
         }
@@ -250,7 +387,7 @@ export class DocumentPreview {
           this.fail(body || 'The file could not be written.');
           continue;
         }
-        if (!this.current() || !vscode.workspace.isTrusted || this.doc.version !== job.version || this.doc.isDirty) {
+        if (this.doc.version !== job.version || this.doc.isDirty) {
           this.fail('Document changed. Refresh the saved version.');
           continue;
         }
@@ -258,13 +395,25 @@ export class DocumentPreview {
           this.fail(body || 'The preview could not be generated.');
           continue;
         }
+        if (job.asks !== (kind === 'parameters') || job.data !== (kind === 'data'))
+          return abortWorker('Unexpected preview response.');
         if (kind === 'parameters') {
+          let fields: {name: string; input: string}[];
+          try {
+            fields = parseParameterFields(body);
+          } catch {
+            return abortWorker('Malformed parameters response.');
+          }
           this.running = undefined;
-          const fields: {name: string; input: string}[] = JSON.parse(body);
-          this.secret = new Set(fields.filter(field => field.input === 'password').map(field => field.name));
+          const inputs = new Map(fields.map(({name, input}) => [name, input]));
+          if (inputs.size !== fields.length) return abortWorker('Duplicate parameter names.');
+          this.form = {id: job.id, version: job.version, inputs};
+          const values = Object.entries(this.chosen).filter(
+            ([name]) => inputs.has(name) && inputs.get(name) !== 'password'
+          );
+          this.chosen = Object.fromEntries(values);
           this.publish();
-          const values = Object.entries(this.chosen);
-          void this.panel.webview.postMessage({type: 'parameters', version: job.version, fields, values});
+          void this.panel.webview.postMessage({type: 'parameters', id: job.id, version: job.version, fields, values});
           this.update();
           continue;
         }
@@ -286,6 +435,19 @@ export class DocumentPreview {
     else if (!(await vscode.env.openExternal(uri))) void vscode.window.showWarningMessage('Could not open ' + file);
   }
 
+  // Reads the sections LaTeX reported for the just-compiled document without starting a second compile.
+  private fetchSections(version: number) {
+    if (this.closed || !this.worker || this.running) return;
+    const job = {id: ++serial, version};
+    this.sectionsJob = job;
+    try {
+      this.worker.stdin.write(job.id + ' sections 0\n');
+    } catch (error) {
+      this.sectionsJob = undefined;
+      void vscode.window.showWarningMessage('Could not request the LaTeX outline. ' + errorMessage(error));
+    }
+  }
+
   // A run for a file or the form can have taken the place of an automatic update.
   private update() {
     if (this.auto && !this.doc.isDirty && this.last?.version !== this.doc.version) this.render();
@@ -301,6 +463,7 @@ export class DocumentPreview {
       this.fail('Save the document in the original trusted project before rendering.');
       return;
     }
+    this.clearAutoTimer();
     const format = formatOf(run);
     const asks = run === 'parameters';
     const job = {id: ++serial, version: this.doc.version, data: !!run && !asks, format, given, asks};
@@ -308,7 +471,8 @@ export class DocumentPreview {
     if (format) this.output = undefined;
     this.job = job.id;
     this.running = job;
-    this.error = undefined;
+    this.failure = undefined;
+    if (asks) this.form = undefined;
     this.publish();
     try {
       const worker = this.worker ?? this.start();
@@ -319,35 +483,62 @@ export class DocumentPreview {
       worker.stdin.write(job.id + ' ' + mode + ' ' + Buffer.byteLength(text) + '\n');
       worker.stdin.write(text);
     } catch (error) {
-      this.fail(String(error));
+      this.fail(errorMessage(error));
     }
   }
 
-  /** Writes the file with the values from the form, made for this version of the document. */
-  async knit(action: unknown, version: unknown, values: unknown) {
-    const given = Array.isArray(values) ? Object.fromEntries(values) : undefined;
-    const format = formatOf(action);
-    if (!format || !given) throw new Error('Invalid parameters.');
-    if (this.doc.isDirty || this.doc.version !== version)
-      throw new Error('The document changed while the form was open. Open the parameters again.');
-    this.chosen = Object.fromEntries(Object.entries(given).filter(([name]) => !this.secret.has(name)));
-    return this.act(format, false, given);
+  private currentForm(id: unknown) {
+    const form = this.form;
+    if (
+      !form ||
+      form.id !== id ||
+      this.closed ||
+      !this.current() ||
+      !isCurrent(this.panel) ||
+      !vscode.workspace.isTrusted ||
+      this.doc.isClosed ||
+      this.doc.isDirty ||
+      this.doc.version !== form.version
+    )
+      throw new Error('The report or project changed while the form was open. Open the parameters again.');
+    return form;
   }
 
-  /** Lets the user pick the file for one field. Code in the report runs from the report's folder. */
-  async browse(version: unknown, index: number) {
+  /** Accept only values for the exact form produced by the worker, once. */
+  async knit(action: unknown, id: unknown, values: unknown) {
+    const format = formatOf(action);
+    if (!format || !Array.isArray(values)) throw new Error('Invalid parameters.');
+    const {inputs} = this.currentForm(id);
+    const entries = new Map<string, unknown>();
+    for (const pair of values) {
+      if (!Array.isArray(pair) || pair.length !== 2 || !inputs.has(pair[0]) || entries.has(pair[0]))
+        throw new Error('Invalid parameters.');
+      entries.set(pair[0], pair[1]);
+    }
+    this.form = undefined;
+    const run = await this.act(format, false, Object.fromEntries(entries));
+    for (const [name, input] of inputs) if (input === 'password') entries.delete(name);
+    this.chosen = Object.fromEntries(entries);
+    return run;
+  }
+
+  /** A replacement form for the same document version must not receive an earlier file choice. */
+  async browse(id: unknown, index: number) {
+    const {inputs} = this.currentForm(id);
+    if ([...inputs.values()][index] !== 'file') throw new Error('Invalid file parameter.');
     const folder = path.dirname(this.doc.uri.fsPath);
     const [file] =
       (await vscode.window.showOpenDialog({defaultUri: vscode.Uri.file(folder), openLabel: 'Choose'})) ?? [];
-    if (!file || this.closed) return;
+    if (!file) return;
+    this.currentForm(id);
+    if (file.scheme !== 'file') throw new Error('Choose a file on the R workspace host.');
     const inside = path.relative(folder, file.fsPath);
-    const outside = inside.startsWith('..') || path.isAbsolute(inside);
-    const name = (outside ? file.fsPath : inside).replaceAll(path.sep, '/');
-    void this.panel.webview.postMessage({type: 'picked', version, index, path: name});
+    const name = (isOutsideRelative(inside) ? file.fsPath : inside).replaceAll(path.sep, '/');
+    void this.panel.webview.postMessage({type: 'picked', id, index, path: name});
   }
 
   async act(action: PreviewAction, agent = false, given?: Parameters) {
-    if (this.closed || !this.current() || !this.panel.active || !vscode.workspace.isTrusted)
+    if (this.closed || !this.current() || !isCurrent(this.panel) || !vscode.workspace.isTrusted)
       throw new Error('The active report or project changed.');
     if (!this.accepts(action)) throw new Error('This kind of document only compiles to PDF.');
     if (given && !formatOf(action)) throw new Error('Parameters belong to html, pdf or word.');
@@ -360,6 +551,7 @@ export class DocumentPreview {
       if (!this.output) throw new Error('Knit or render the report to a file first.');
       await this.show(this.output.path);
     } else if (action === 'pause' || action === 'resume') {
+      if (action === 'pause') this.clearAutoTimer();
       this.auto = action === 'resume';
       this.publish();
     } else if (action === 'cancel') {
@@ -399,7 +591,7 @@ export class DocumentPreview {
           yes
         );
         if (choice !== yes) return this.status;
-        if (this.epoch !== target || !this.panel.active)
+        if (this.epoch !== target || !isCurrent(this.panel))
           throw new Error('Report changed while waiting. Review it and try again.');
       }
       if (action === 'draft' || action === 'reuse') this.reuse = action === 'reuse';

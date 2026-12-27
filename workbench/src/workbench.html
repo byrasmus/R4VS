@@ -61,6 +61,10 @@
       <ellipse cx="12" cy="5" rx="8" ry="3" />
       <path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0" />
     </symbol>
+    <symbol id="i-locate" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="6" />
+      <path d="M12 2v4m0 12v4M2 12h4m12 0h4" />
+    </symbol>
     <symbol id="i-build" viewBox="0 0 24 24"><path d="m4 20 9-9m-2-6 8 8 2-2-8-8z" /></symbol>
     <symbol id="i-viewer" viewBox="0 0 24 24">
       <rect x="3" y="4" width="18" height="16" rx="2" />
@@ -103,10 +107,15 @@
       <circle cx="12" cy="12" r="9" />
       <path d="M12 7v5l3.5 2" />
     </symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><path d="M6 6h12v12H6z" /></symbol>
+    <symbol id="i-stopped" viewBox="0 0 16 16">
+      <path d="M1 6h7V2.5L14.5 8 8 13.5V10H1z" fill="currentColor" stroke="none" />
+    </symbol>
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
     <symbol id="i-restart" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5" /></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 5 5 9-10" /></symbol>
     <symbol id="i-export" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5" /></symbol>
+    <symbol id="i-import" viewBox="0 0 24 24"><path d="M12 15V3m-5 5 5-5 5 5M4 15v5h16v-5" /></symbol>
     <symbol id="i-chat" viewBox="0 0 24 24">
       <path d="M15 5H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h2v4l5-4h7a2 2 0 0 0 2-2v-5M19 2v6m-3-3h6" />
     </symbol>
@@ -128,6 +137,10 @@
         ></button>
       </div>
       <div id="report-controls" hidden>
+        <div id="visual-switch" class="pair" role="group" aria-label="Editor mode" hidden>
+          <button id="mode-source" aria-pressed="true" title="Source Markdown mode (Ctrl+Shift+F4)">Source</button
+          ><button id="mode-visual" aria-pressed="false" title="Visual Markdown mode (Ctrl+Shift+F4)">Visual</button>
+        </div>
         <button id="source-save" title="Save (Ctrl+S)" aria-label="Save" disabled
           ><svg><use href="#i-save" /></svg
         ></button>
@@ -400,6 +413,7 @@
     </div>
     <div id="editor">
       <div id="chunk-bands" aria-hidden="true"></div>
+      <div id="stop-line" aria-hidden="true" hidden></div>
       <pre id="gutter" aria-hidden="true"></pre><pre id="paint" aria-hidden="true"></pre>
       <div id="source-sheet"
         ><div id="source-page">
@@ -427,6 +441,26 @@
       <pre id="ruler" aria-hidden="true"></pre>
       <aside id="hints" aria-label="R code assistance" hidden></aside>
     </div>
+    <div id="visual-editor" hidden>
+      <div id="visual-bar" class="toolbar" role="toolbar" aria-label="Visual Markdown formatting">
+        <button data-vis-insert="h1" title="Insert Heading 1">H1</button>
+        <button data-vis-insert="h2" title="Insert Heading 2">H2</button>
+        <button data-vis-insert="h3" title="Insert Heading 3">H3</button>
+        <span class="divider" aria-hidden="true"></span>
+        <button data-vis-insert="bold" title="Insert Bold"><strong>B</strong></button>
+        <button data-vis-insert="italic" title="Insert Italic"><em>I</em></button>
+        <button data-vis-insert="code" title="Insert Inline Code"><code>&lt;/&gt;</code></button>
+        <span class="divider" aria-hidden="true"></span>
+        <button data-vis-insert="list" title="Insert Bullet List">List</button>
+        <button data-vis-insert="quote" title="Insert Blockquote">Quote</button>
+        <button data-vis-insert="table" title="Insert Table">Table</button>
+        <button data-vis-insert="math" title="Insert Math Block">Math</button>
+        <button data-vis-insert="cite" title="Insert Citation">Cite</button>
+        <span class="divider" aria-hidden="true"></span>
+        <button data-vis-insert="chunk" title="Insert R Code Chunk">+ R Chunk</button>
+      </div>
+      <div id="visual-doc" tabindex="0" aria-label="Visual Markdown document"></div>
+    </div>
     <footer id="source-foot"
       ><span id="caret-place" title="Line and column"></span
       ><button
@@ -437,38 +471,40 @@
         aria-controls="section-menu"
         hidden
         ><span id="caret-title"></span><svg><use href="#i-chevron" /></svg></button
+      ><span id="source-state" role="status"></span
     ></footer>
     <div id="section-menu" class="popover menu" role="menu" aria-label="Sections, chunks and functions" hidden></div>
-    <div id="file" class="panel" aria-labelledby="file-title" hidden>
-      <div class="toolbar dataset">
-        <svg><use href="#i-chart" /></svg>
-        <div class="dataset-title"><strong id="file-title"></strong> <span id="file-detail" class="subtle"></span></div>
-      </div>
-      <div id="file-stage" tabindex="0" aria-labelledby="file-title" aria-describedby="file-state">
-        <img id="file-image" alt="" hidden />
-        <p id="file-state" role="status"></p>
-      </div>
-    </div>
     <div id="data" class="panel" aria-labelledby="data-title" hidden>
-      <div class="toolbar dataset">
-        <svg><use href="#i-table" /></svg>
-        <div class="dataset-title"
-          ><strong id="data-title"></strong> <span id="data-size" class="subtle" role="status"></span
-        ></div>
-        <button
-          id="export-data"
-          aria-label="Export window"
-          title="Export the loaded window as CSV (displayed values, up to 100 rows × 30 columns)"
-          ><svg><use href="#i-export" /></svg><span>Export</span></button
-        >
+      <div class="dataset">
+        <strong id="data-title"></strong>
+        <span id="data-size" class="subtle" role="status"></span>
+        <div class="search"
+          ><svg><use href="#i-search" /></svg>
+          <input
+            id="data-filter"
+            type="search"
+            aria-label="Search in dataset"
+            title="Search every column · Ctrl+F"
+            placeholder="Search…"
+        /></div>
         <button
           id="columns"
           aria-label="Columns"
-          title="Select a loaded column"
+          title="Show, hide or go to a column"
+          aria-haspopup="menu"
           aria-expanded="false"
-          aria-controls="column-tools"
-          ><svg><use href="#i-cards" /></svg><span>Columns</span><svg class="down"><use href="#i-arrow" /></svg
-        ></button>
+          aria-controls="columns-menu"
+          ><svg><use href="#i-cards" /></svg><span id="columns-label">Columns</span></button
+        >
+        <button
+          id="export-data"
+          aria-label="Export data"
+          title="Export all matching rows and columns as CSV or Excel (.xlsx)"
+          aria-haspopup="menu"
+          aria-expanded="false"
+          aria-controls="export-data-menu"
+          ><svg><use href="#i-export" /></svg><span>Export</span></button
+        >
         <button
           id="expand-data"
           aria-pressed="false"
@@ -477,68 +513,79 @@
           ><svg><use href="#i-expand" /></svg
         ></button>
       </div>
-      <div class="toolbar dataset-search">
+      <div id="chips">
+        <div id="filters" role="group" aria-label="Applied filters"></div>
+        <button id="add-filter" aria-haspopup="dialog" aria-expanded="false" aria-controls="filter-form"
+          >+ Add filter</button
+        >
+        <button id="reset-data" title="Clear search, filters and sort" hidden>Clear all</button>
+      </div>
+      <div id="columns-menu" class="popover menu" role="menu" aria-label="Columns" hidden>
         <div class="search"
           ><svg><use href="#i-search" /></svg>
-          <input id="data-filter" type="search" aria-label="Search in dataset" placeholder="Search in dataset…"
+          <input id="column-search" type="search" aria-label="Find a column" placeholder="Find a column…"
         /></div>
-        <button id="add-filter" title="Add filter" aria-label="Add filter"
-          ><svg><use href="#i-filter" /></svg><span>Add filter</span></button
-        >
-        <button id="reset-data" aria-label="Reset filters" title="Clear search, filters and sort"
-          ><span>Reset</span><svg><use href="#i-clear" /></svg
-        ></button>
-        <button id="summary" aria-label="Summary" title="Column summary" aria-pressed="false"
-          ><svg><use href="#i-chart" /></svg><span>Summary</span></button
-        >
-        <div class="modes" role="group" aria-label="View"
-          ><button id="grid-mode" aria-pressed="true"
-            ><svg><use href="#i-table" /></svg>Grid</button
-          ><button id="cards-mode" aria-pressed="false"
-            ><svg><use href="#i-cards" /></svg>Cards</button
-          ></div
-        >
+        <div id="column-list" role="none"></div>
       </div>
-      <div class="toolbar" id="chips" role="group" aria-label="Applied filters"></div>
-      <div id="column-tools" hidden>
-        <div class="toolbar">
-          <select id="column" aria-label="Loaded column"></select>
-          <input id="minimum" type="number" step="any" placeholder="Min" aria-label="Inclusive minimum" />
-          <input id="maximum" type="number" step="any" placeholder="Max" aria-label="Inclusive maximum" />
-          <input id="contains" type="search" placeholder="Contains…" aria-label="Contains" />
-          <select id="missing" aria-label="Missing values"
-            ><option value="">All</option
-            ><option value="yes">Only NA</option
-            ><option value="no">No NA</option></select
-          >
-          <button id="apply-filter">Apply</button>
-          <button id="jump-column" title="Scroll to column">Go to</button>
-          <button id="close-column" title="Close column tools" aria-label="Close column tools"
-            ><svg><use href="#i-close" /></svg
-          ></button>
+      <div id="export-data-menu" class="popover menu" role="menu" aria-label="Export data" hidden>
+        <button id="export-csv" role="menuitem">Export as CSV…</button>
+        <button id="export-xlsx" role="menuitem">Export as Excel (.xlsx)…</button>
+        <hr class="menu-sep" />
+        <button id="copy-cell" role="menuitem" disabled>Copy Selected Cell</button>
+        <button id="copy-row" role="menuitem" disabled>Copy Selected Row</button>
+        <hr class="menu-sep" />
+        <button id="copy-filter-code" role="menuitem">Copy Filter R Code</button>
+      </div>
+      <div id="filter-form" class="popover" role="dialog" aria-label="Filter column" hidden>
+        <div id="filter-search">
+          <div class="search"
+            ><svg><use href="#i-search" /></svg>
+            <input id="filter-column" type="search" aria-label="Column to filter" placeholder="Choose a column…"
+          /></div>
+          <div id="filter-columns"></div>
         </div>
-        <div id="distribution" hidden></div>
+        <div id="filter-body">
+          <p class="filter-head"><b id="filter-name"></b><code id="filter-kind"></code></p>
+          <dl id="filter-stats" hidden></dl>
+          <input id="contains" type="search" placeholder="Contains…" aria-label="Contains" />
+          <div id="distribution"></div>
+          <p id="filter-axis" hidden
+            ><span id="axis-low"></span><span>Drag across the bars, or type a range</span><span id="axis-high"></span
+          ></p>
+          <p id="filter-range"
+            ><label for="minimum">From</label
+            ><input id="minimum" type="number" step="any" aria-label="Inclusive minimum" /><label for="maximum"
+              >to</label
+            ><input id="maximum" type="number" step="any" aria-label="Inclusive maximum"
+          /></p>
+          <p
+            ><label for="missing">Missing values</label
+            ><select id="missing"
+              ><option value="">Automatic</option
+              ><option value="yes">Only NA</option
+              ><option value="no">No NA</option></select
+            ></p
+          >
+          <p id="filter-error" class="error" role="alert" hidden></p>
+          <div class="actions">
+            <span id="filter-count" role="status"></span>
+            <button id="cancel-filter">Cancel</button>
+            <button id="remove-filter" hidden>Remove</button>
+            <button id="exclude-filter" title="Keep the other rows">Exclude</button>
+            <button id="apply-filter" class="primary"
+              ><svg><use href="#i-filter" /></svg><span id="apply-label">Filter</span></button
+            >
+          </div>
+        </div>
       </div>
       <div id="data-error" role="alert" hidden></div>
       <div id="grid" tabindex="0" aria-label="Table data"
         ><div id="sheet"><table id="cells"></table></div
       ></div>
       <div id="no-rows" hidden role="status"></div>
-      <div id="cards" tabindex="0" aria-label="Row cards" hidden></div>
-      <div class="toolbar" id="pager">
-        <span id="range"></span><span class="space"></span>
-        <button id="earlier" aria-label="Previous page"
-          ><svg><use href="#i-arrow" /></svg></button
-        ><span id="position"></span
-        ><button id="later" aria-label="Next page"
-          ><svg><use href="#i-arrow" /></svg
-        ></button>
-        <select id="step" aria-label="Rows per page"
-          ><option>15</option
-          ><option>25</option
-          ><option>50</option></select
-        >
-      </div>
+      <div id="data-foot"
+        ><span id="matching"></span><span id="range"></span><span class="space"></span><span id="sorted"></span
+      ></div>
     </div>
     <div id="conflict" role="alert" hidden>The file changed externally. Copy your local edits before reopening.</div>
   </section>
@@ -563,18 +610,85 @@
     </div>
     <div id="environment" class="panel" role="tabpanel" aria-labelledby="tab-environment">
       <div class="toolbar">
-        <svg><use href="#i-box" /></svg><span id="global-label">Global Environment</span
-        ><span id="count" class="badge">0</span>
-        <select id="debug-frame" aria-label="Inspect call stack frame" hidden></select>
+        <svg><use href="#i-box" /></svg
+        ><button
+          id="global-label"
+          class="env-trigger"
+          aria-haspopup="menu"
+          aria-expanded="false"
+          aria-controls="env-menu"
+          title="Switch environment"
+          >Global Environment</button
+        ><span id="count" class="badge" hidden></span>
         <span id="frame-status" role="status" hidden></span>
         <button id="clear-env" title="Clear Environment" aria-label="Clear Environment" aria-haspopup="dialog" disabled
           ><svg><use href="#i-trash" /></svg
+        ></button>
+        <button
+          id="import-data"
+          title="Import Dataset (CSV, TSV, RDS, Excel)"
+          aria-label="Import Dataset"
+          aria-haspopup="dialog"
+          aria-expanded="false"
+          aria-controls="import-form"
+          hidden
+          ><svg><use href="#i-import" /></svg
         ></button>
         <span class="space"></span>
         <div class="search"
           ><svg><use href="#i-search" /></svg>
           <input id="filter" type="search" aria-label="Filter objects" placeholder="Search objects"
         /></div>
+      </div>
+      <div id="env-menu" class="popover menu" role="menu" aria-label="R environments" hidden></div>
+      <div id="import-form" class="popover import-popover" role="dialog" aria-labelledby="import-title" hidden>
+        <strong id="import-title">Import Dataset</strong>
+        <label class="field-label" for="import-path">File</label>
+        <div class="browse-row">
+          <input id="import-path" type="text" placeholder="Path to CSV, TSV, RDS or Excel file…" />
+          <button id="import-browse" type="button">Browse…</button>
+        </div>
+        <div class="import-grid">
+          <div>
+            <label class="field-label" for="import-format">Format</label>
+            <select id="import-format">
+              <option value="csv">CSV (comma ,)</option>
+              <option value="csv2">CSV (semicolon ; European)</option>
+              <option value="tsv">TSV (tab)</option>
+              <option value="rds">RDS (.rds)</option>
+              <option value="xlsx">Excel (.xlsx / .xls)</option>
+              <option value="sav">SPSS (.sav)</option>
+              <option value="dta">Stata (.dta)</option>
+              <option value="sas">SAS (.sas7bdat)</option>
+              <option value="xpt">SAS Transport (.xpt)</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="import-name">Object name</label>
+            <input id="import-name" type="text" placeholder="Auto from file name" />
+          </div>
+        </div>
+        <div class="import-opts">
+          <label id="import-delim-opts"><input id="import-header" type="checkbox" checked /> First row as names</label>
+          <label id="import-skip-row"
+            >Skip <input id="import-skip" type="number" min="0" step="1" value="0" aria-label="Rows to skip"
+          /></label>
+          <label id="import-sheet-row" hidden
+            >Sheet
+            <select id="import-sheet" aria-label="Excel worksheet"></select
+          ></label>
+        </div>
+        <label class="import-view-row"
+          ><input id="import-view" type="checkbox" checked /> Open Data Viewer after import</label
+        >
+        <p id="import-status" class="subtle" role="status" hidden></p>
+        <div id="import-preview" class="import-preview"></div>
+        <pre id="import-code" class="import-code" aria-label="Generated R code"></pre>
+        <div class="actions">
+          <button id="import-cancel" type="button">Cancel</button>
+          <button id="import-refresh" type="button">Preview</button>
+          <button id="import-submit" type="button" class="primary" disabled>Import</button>
+        </div>
       </div>
       <div id="objects" tabindex="0"></div>
       <div
@@ -599,33 +713,204 @@
       </div>
     </div>
     <div id="history" class="panel" role="tabpanel" aria-labelledby="tab-history" hidden>
-      <div id="commands"></div>
+      <div class="toolbar">
+        <button id="history-load" title="Load History from File" aria-label="Load History"
+          ><svg><use href="#i-folder" /></svg
+        ></button>
+        <button id="history-save" title="Save History to File" aria-label="Save History" disabled
+          ><svg><use href="#i-save" /></svg
+        ></button>
+        <span class="divider" aria-hidden="true"></span>
+        <button id="history-console" title="Send selected commands to Console" disabled
+          ><svg><use href="#i-terminal" /></svg><span>To Console</span></button
+        >
+        <button id="history-source" title="Insert selected commands into Source" disabled
+          ><svg><use href="#i-export" /></svg><span>To Source</span></button
+        >
+        <span class="divider" aria-hidden="true"></span>
+        <button id="history-remove" title="Remove selected history entries" aria-label="Remove selected" disabled
+          ><svg><use href="#i-trash" /></svg
+        ></button>
+        <button
+          id="history-clear"
+          title="Clear History"
+          aria-label="Clear History"
+          aria-haspopup="dialog"
+          aria-expanded="false"
+          aria-controls="history-clear-confirm"
+          disabled
+          ><svg><use href="#i-clear" /></svg
+        ></button>
+        <span class="space"></span>
+        <select id="history-origin" aria-label="Filter history by origin">
+          <option value="all">All</option>
+          <option value="user">You</option>
+          <option value="agent">Copilot</option>
+        </select>
+        <div class="search"
+          ><svg><use href="#i-search" /></svg>
+          <input id="history-filter" type="search" aria-label="Search history" placeholder="Search history"
+        /></div>
+      </div>
+      <div
+        id="history-clear-confirm"
+        class="popover"
+        role="dialog"
+        aria-labelledby="history-clear-title"
+        aria-describedby="history-clear-text"
+        hidden
+      >
+        <strong id="history-clear-title">Clear History?</strong>
+        <p id="history-clear-text"></p>
+        <div class="actions">
+          <button id="history-clear-cancel" type="button">Cancel</button>
+          <button id="history-clear-go" type="button" class="primary">Clear</button>
+        </div>
+      </div>
+      <div id="commands" role="listbox" aria-multiselectable="true" aria-label="Command history"></div>
     </div>
     <div id="connections" class="panel" role="tabpanel" aria-labelledby="tab-connections" hidden>
-      <div class="empty"
+      <div class="toolbar">
+        <button
+          id="conn-new"
+          title="New Database Connection"
+          aria-haspopup="dialog"
+          aria-expanded="false"
+          aria-controls="conn-form"
+          disabled
+          ><svg><use href="#i-database" /></svg><span>New Connection</span></button
+        >
+        <button id="conn-refresh" title="Refresh Connections" aria-label="Refresh Connections" disabled
+          ><svg><use href="#i-restart" /></svg
+        ></button>
+        <span class="space"></span>
+        <div class="search"
+          ><svg><use href="#i-search" /></svg>
+          <input id="conn-filter" type="search" aria-label="Filter connections" placeholder="Filter connections"
+        /></div>
+      </div>
+      <p id="conn-status" class="subtle" role="status" hidden></p>
+      <div id="conn-form" class="popover import-popover" role="dialog" aria-labelledby="conn-form-title" hidden>
+        <strong id="conn-form-title">New Database Connection</strong>
+        <div class="import-grid">
+          <div>
+            <label class="field-label" for="conn-driver">Driver (DBI)</label>
+            <select id="conn-driver">
+              <option value="sqlite">SQLite (RSQLite)</option>
+              <option value="duckdb">DuckDB (duckdb)</option>
+              <option value="postgres">PostgreSQL (RPostgres)</option>
+              <option value="odbc">ODBC (odbc)</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="conn-var">R variable</label>
+            <input id="conn-var" type="text" value="con" placeholder="con" />
+          </div>
+        </div>
+        <label class="field-label" for="conn-path">Database file or name</label>
+        <div class="browse-row">
+          <input id="conn-path" type="text" placeholder=":memory: or path/to/db.sqlite" />
+          <button id="conn-browse" type="button">Browse…</button>
+        </div>
+        <pre id="conn-code" class="import-code" aria-label="Generated DBI connection code"></pre>
+        <div class="actions">
+          <button id="conn-cancel" type="button">Cancel</button>
+          <button id="conn-connect" type="button" class="primary">Connect</button>
+        </div>
+      </div>
+      <div id="conn-list"></div>
+      <div class="empty" id="conn-empty"
         ><svg><use href="#i-database" /></svg><strong>Connections</strong
-        ><span>Browse databases and preview tables here. Not available in this build.</span></div
+        ><span id="conn-empty-msg"
+          >Connect with DBI::dbConnect() or click New Connection to browse tables and columns.</span
+        ></div
       >
     </div>
     <div id="build" class="panel" role="tabpanel" aria-labelledby="tab-build" hidden>
       <div class="toolbar">
-        <button id="build-test" title="Test Package" disabled
+        <div class="pair">
+          <button
+            id="build-install"
+            title="Install Package and Restart R (Ctrl+Shift+B)"
+            aria-haspopup="dialog"
+            aria-expanded="false"
+            disabled
+            ><svg><use href="#i-build" /></svg><span>Install</span></button
+          ><button
+            id="build-install-more"
+            title="Install options"
+            aria-label="Install options"
+            aria-haspopup="menu"
+            aria-expanded="false"
+            aria-controls="build-install-menu"
+            disabled
+            ><svg><use href="#i-chevron" /></svg
+          ></button>
+        </div>
+        <span class="divider" aria-hidden="true"></span>
+        <button id="build-test" title="Test Package (Ctrl+Shift+T)" disabled
           ><svg><use href="#i-play" /></svg><span>Test</span></button
         >
-        <button id="build-check" title="Check Package" disabled
-          ><svg><use href="#i-build" /></svg><span>Check</span></button
+        <button id="build-check" title="Check Package (Ctrl+Shift+E)" disabled
+          ><svg><use href="#i-check" /></svg><span>Check</span></button
         >
-        <button id="build-document" title="Document" disabled><span>Document</span></button>
-        <button id="build-load" title="Load All in R Console" disabled><span>Load All</span></button>
+        <span class="divider" aria-hidden="true"></span>
+        <button
+          id="build-more"
+          title="More package build actions"
+          aria-haspopup="menu"
+          aria-expanded="false"
+          aria-controls="build-more-menu"
+          disabled
+          ><span>More</span><svg class="chevron"><use href="#i-chevron" /></svg
+        ></button>
         <button id="build-stop" title="Stop the running build" aria-label="Stop the running build" hidden
           ><svg><use href="#i-close" /></svg><span>Stop</span></button
         >
-        <span id="build-status" class="subtle" role="status"></span>
+        <span class="space"></span>
+        <button id="build-clear" title="Clear Build Output" aria-label="Clear Build Output" disabled
+          ><svg><use href="#i-clear" /></svg
+        ></button>
+      </div>
+      <div id="build-bar" hidden><span id="build-status" class="subtle" role="status"></span></div>
+      <div id="build-install-menu" class="popover menu" role="menu" aria-label="Install options" hidden>
+        <button id="build-install-clean" role="menuitem" disabled>Clean and Install</button>
+        <button id="build-install-incremental" role="menuitem" disabled>Install</button>
+        <p>Installs the package, restarts R and runs library().</p>
+      </div>
+      <div id="build-more-menu" class="popover menu" role="menu" aria-label="More build actions" hidden>
+        <button id="build-load" role="menuitem" disabled>Load All</button>
+        <button id="build-clean-install" role="menuitem" disabled>Clean and Install</button>
+        <hr />
+        <button id="build-source" role="menuitem" disabled>Build Source Package</button>
+        <button id="build-binary" role="menuitem" disabled>Build Binary Package</button>
+        <hr />
+        <button id="build-document" role="menuitem" disabled>Document</button>
+      </div>
+      <div
+        id="build-install-confirm"
+        class="popover"
+        role="dialog"
+        aria-labelledby="build-install-title"
+        aria-describedby="build-install-text"
+        hidden
+      >
+        <strong id="build-install-title">Install and restart R?</strong>
+        <p id="build-install-text"></p>
+        <div class="actions">
+          <button id="build-install-cancel">Cancel</button>
+          <button id="build-install-go" class="primary"
+            ><svg><use href="#i-restart" /></svg><span id="build-install-go-label">Install and Restart</span></button
+          >
+        </div>
       </div>
       <pre id="build-log" tabindex="0" aria-label="Build output" hidden></pre>
       <div class="empty" id="build-empty"
         ><svg><use href="#i-build" /></svg><strong>Build</strong
-        ><span>Open a project whose DESCRIPTION names an R package to test, check and document it here.</span></div
+        ><span
+          >Open a project whose DESCRIPTION names an R package to install, test, check, document and build it
+          here.</span
+        ></div
       >
     </div>
   </section>
@@ -719,7 +1004,7 @@
       <div id="response" hidden>
         <div id="debug-actions" role="group" aria-label="R debugger" hidden>
           <button id="debug-continue">Continue</button>
-          <button id="debug-next">Step Over</button>
+          <button id="debug-next">Next Line</button>
           <button id="debug-in">Step Into</button>
           <button id="debug-finish" title="Finish this loop or function">Finish</button>
         </div>
@@ -735,11 +1020,106 @@
         ><span></span><button id="restart-terminal">New terminal</button></div
       >
     </div>
-    <div id="jobs" class="panel" role="tabpanel" aria-labelledby="tab-jobs" hidden>
-      <div class="empty"
-        ><svg><use href="#i-jobs" /></svg><strong>Background Jobs</strong
-        ><span>Run long scripts without blocking the Console. Not available in this build.</span></div
+    <div id="jobs" class="panel" role="tabpanel" aria-labelledby="tab-jobs" tabindex="-1" hidden>
+      <div class="toolbar">
+        <button
+          id="job-start"
+          title="Start Background Job"
+          aria-haspopup="dialog"
+          aria-expanded="false"
+          aria-controls="job-form"
+          disabled
+          ><svg><use href="#i-play" /></svg><span>Start Background Job</span></button
+        >
+        <span id="jobs-count" class="subtle" role="status"></span>
+        <span class="space"></span>
+        <button id="job-clear" title="Clear Finished Jobs" aria-label="Clear Finished Jobs" disabled
+          ><svg><use href="#i-clear" /></svg><span>Clear Finished</span></button
+        >
+      </div>
+      <div id="job-error" role="alert" hidden></div>
+      <div id="job-form" class="popover" role="dialog" aria-labelledby="job-form-title" hidden>
+        <strong id="job-form-title">Start Background Job</strong>
+        <div class="fields">
+          <label for="job-script">Script</label>
+          <div class="row-controls">
+            <input id="job-script" autocomplete="off" spellcheck="false" placeholder="path/to/script.R" />
+            <button id="job-browse-script" type="button">Browse…</button>
+          </div>
+          <label for="job-dir">Working directory</label>
+          <div class="row-controls">
+            <input id="job-dir" autocomplete="off" spellcheck="false" placeholder="." />
+            <button id="job-browse-dir" type="button">Browse…</button>
+          </div>
+          <label for="job-name">Job name</label>
+          <input id="job-name" autocomplete="off" spellcheck="false" placeholder="Script file name" />
+          <label for="job-results">Results</label>
+          <select id="job-results">
+            <option value="none">Don't copy results</option>
+            <option value="global">Copy to Global Environment</option>
+            <option value="env">Copy into results environment</option>
+          </select>
+          <label id="job-results-name-label" for="job-results-name" hidden>Environment name</label>
+          <input id="job-results-name" autocomplete="off" spellcheck="false" placeholder="script_results" hidden />
+        </div>
+        <p
+          >Runs in a clean, isolated R process without blocking the Console. Connections, external pointers and active
+          bindings cannot be transferred.</p
+        >
+        <p id="job-form-error" role="alert" hidden></p>
+        <div class="actions">
+          <button id="job-form-cancel" type="button">Cancel</button>
+          <button id="job-form-run" type="button" class="primary">Start</button>
+        </div>
+      </div>
+      <div
+        id="job-import-confirm"
+        class="popover"
+        role="dialog"
+        aria-labelledby="job-import-title"
+        aria-describedby="job-import-text"
+        hidden
       >
+        <strong id="job-import-title">Import job results?</strong>
+        <p id="job-import-text"></p>
+        <div class="actions">
+          <button id="job-import-cancel" type="button">Cancel</button>
+          <button id="job-import-go" type="button" class="primary">Import</button>
+        </div>
+      </div>
+      <div class="empty" id="jobs-empty"
+        ><svg><use href="#i-jobs" /></svg><strong>Background Jobs</strong
+        ><span>Run R scripts in isolated processes without blocking the Console.</span></div
+      >
+      <div id="jobs-body" hidden>
+        <div id="jobs-side">
+          <div id="jobs-list" role="listbox" aria-label="Background jobs"></div>
+          <div id="job-actions" role="group" aria-label="Selected job" hidden>
+            <button id="job-stop" title="Stop job" aria-label="Stop job" hidden
+              ><svg><use href="#i-stop" /></svg
+            ></button>
+            <button
+              id="job-import"
+              title="Import captured results into the live R session"
+              aria-label="Import results"
+              aria-haspopup="dialog"
+              aria-expanded="false"
+              aria-controls="job-import-confirm"
+              hidden
+              ><svg><use href="#i-import" /></svg
+            ></button>
+            <button id="job-restart" title="Run this job again" aria-label="Run this job again" hidden
+              ><svg><use href="#i-restart" /></svg
+            ></button>
+            <button id="job-remove" title="Remove job" aria-label="Remove job" hidden
+              ><svg><use href="#i-trash" /></svg
+            ></button>
+          </div>
+        </div>
+        <div id="job-detail" hidden>
+          <pre id="job-log" tabindex="0" aria-label="Background job output"></pre>
+        </div>
+      </div>
     </div>
   </section>
   <div id="split-z" class="split" role="separator" aria-label="Plot height" tabindex="0"></div>
@@ -758,13 +1138,16 @@
           ><svg><use href="#i-export" /></svg><span>Export</span></button
         >
         <button id="copy-plot" title="Copy plot to clipboard" aria-label="Copy plot to clipboard" disabled
-          ><svg><use href="#i-copy" /></svg><span>Copy</span></button
-        >
+          ><svg><use href="#i-copy" /></svg
+        ></button>
         <button id="zoom" title="Open plot in a new window" aria-label="Open plot in a new window" disabled
-          ><svg><use href="#i-expand" /></svg><span>Zoom</span></button
-        >
+          ><svg><use href="#i-expand" /></svg
+        ></button>
         <button id="clear-plot" title="Remove selected plot" aria-label="Remove selected plot" disabled
           ><svg><use href="#i-clear" /></svg><span>Clear</span></button
+        >
+        <button id="plot-locate" title="Pick plot coordinates (locator)" aria-pressed="false" hidden
+          ><svg><use href="#i-locate" /></svg><span>Locate</span></button
         >
         <span class="divider" aria-hidden="true"></span>
         <button id="prev" title="Previous plot" aria-label="Previous plot" disabled
@@ -864,9 +1247,81 @@
     </div>
     <div id="packages" class="panel" role="tabpanel" aria-labelledby="tab-packages" hidden>
       <div class="toolbar">
-        <input id="package-filter" type="search" aria-label="Filter packages" placeholder="Filter packages" />
+        <button
+          id="pkg-install"
+          title="Install packages"
+          aria-label="Install packages"
+          aria-haspopup="dialog"
+          aria-expanded="false"
+          disabled
+          ><svg><use href="#i-export" /></svg><span>Install</span></button
+        >
+        <button
+          id="pkg-update"
+          title="Update packages"
+          aria-label="Update packages"
+          aria-haspopup="dialog"
+          aria-expanded="false"
+          disabled
+          ><svg><use href="#i-up" /></svg><span>Update</span></button
+        >
+        <button id="pkg-refresh" title="Refresh packages" aria-label="Refresh packages" disabled
+          ><svg><use href="#i-restart" /></svg
+        ></button>
+        <span class="divider"></span>
+        <div class="search">
+          <svg><use href="#i-search" /></svg>
+          <input id="package-filter" type="search" aria-label="Filter packages" placeholder="Filter packages" />
+        </div>
         <span id="package-count" class="subtle"></span>
         <button id="retry-packages" hidden>Retry</button>
+      </div>
+      <div id="pkg-install-form" class="popover" role="dialog" aria-labelledby="pkg-install-title" hidden>
+        <strong id="pkg-install-title">Install Packages</strong>
+        <div class="fields">
+          <label for="pkg-install-from">Install from</label>
+          <select id="pkg-install-from">
+            <option value="cran">Repository (CRAN)</option>
+            <option value="archive">Package Archive File (.tar.gz / .zip)</option>
+          </select>
+          <label for="pkg-install-names" id="pkg-install-names-label">Packages</label>
+          <div id="pkg-install-cran-row">
+            <input id="pkg-install-names" type="text" placeholder="e.g. dplyr, tidyr" spellcheck="false" />
+          </div>
+          <label for="pkg-install-archive" id="pkg-install-archive-label" hidden>Archive</label>
+          <div id="pkg-install-archive-row" class="row-controls" hidden>
+            <input id="pkg-install-archive" type="text" placeholder="Path to .tar.gz or .zip" spellcheck="false" />
+            <button id="pkg-install-browse" type="button">Browse…</button>
+          </div>
+        </div>
+        <label id="pkg-install-deps-row" class="check"
+          ><input id="pkg-install-deps" type="checkbox" checked /> Install dependencies</label
+        >
+        <p id="pkg-install-error" role="alert" hidden></p>
+        <div class="actions">
+          <button id="pkg-install-cancel" type="button">Cancel</button>
+          <button id="pkg-install-go" type="button" class="primary">Install</button>
+        </div>
+      </div>
+      <div id="pkg-update-form" class="popover" role="dialog" aria-labelledby="pkg-update-title" hidden>
+        <strong id="pkg-update-title">Update Packages</strong>
+        <p id="pkg-update-status" role="status"></p>
+        <div id="pkg-update-list"></div>
+        <div class="actions">
+          <button id="pkg-update-all" type="button">Select All</button>
+          <button id="pkg-update-none" type="button">None</button>
+          <span class="space"></span>
+          <button id="pkg-update-cancel" type="button">Cancel</button>
+          <button id="pkg-update-go" type="button" class="primary" disabled>Install Updates</button>
+        </div>
+      </div>
+      <div id="pkg-remove-confirm" class="popover" role="alertdialog" aria-labelledby="pkg-remove-title" hidden>
+        <strong id="pkg-remove-title"></strong>
+        <p id="pkg-remove-text"></p>
+        <div class="actions">
+          <button id="pkg-remove-cancel" type="button">Cancel</button>
+          <button id="pkg-remove-go" type="button" class="primary">Remove</button>
+        </div>
       </div>
       <div id="package-status" role="status" hidden></div>
       <div id="library"></div>
@@ -882,10 +1337,16 @@
         <input
           id="topic"
           type="search"
-          aria-label="Help topic"
-          placeholder="Topic, such as lm or stats::lm"
+          aria-label="Help topic or search"
+          placeholder="Topic, pkg::topic, or ??search"
           spellcheck="false"
         />
+        <button id="help-examples" title="Run examples in Console" aria-label="Run examples" disabled
+          ><svg><use href="#i-play" /></svg
+        ></button>
+        <button id="help-popout" title="Open Help in editor tab" aria-label="Open Help in editor tab" disabled
+          ><svg><use href="#i-expand" /></svg
+        ></button>
       </div>
       <div id="article" tabindex="0"></div>
     </div>
@@ -914,5 +1375,31 @@
         ></div>
       </div>
     </div>
+  </section>
+  <section id="profile" aria-label="R Profiler" hidden>
+    <div class="toolbar prof-toolbar">
+      <div class="tabs" role="tablist" aria-label="Profile views">
+        <button id="prof-tab-flame" role="tab" aria-controls="profile-body" aria-selected="true" tabindex="0"
+          >Flame Graph</button
+        >
+        <button id="prof-tab-self" role="tab" aria-controls="profile-body" aria-selected="false" tabindex="-1"
+          >By Self</button
+        >
+        <button id="prof-tab-total" role="tab" aria-controls="profile-body" aria-selected="false" tabindex="-1"
+          >By Total</button
+        >
+        <button id="prof-tab-line" role="tab" aria-controls="profile-body" aria-selected="false" tabindex="-1"
+          >By Line</button
+        >
+      </div>
+      <span class="space"></span>
+      <div class="search"
+        ><svg><use href="#i-search" /></svg>
+        <input id="profile-filter" type="search" aria-label="Filter functions or lines" placeholder="Filter functions"
+      /></div>
+    </div>
+    <div id="profile-summary" class="prof-summary" role="status"></div>
+    <div id="profile-detail" class="prof-detail" hidden></div>
+    <div id="profile-body" class="prof-body" tabindex="0"></div>
   </section>
 </main>

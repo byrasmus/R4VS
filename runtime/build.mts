@@ -1,57 +1,113 @@
 // Link the registered R routine with the same Rust build as the supervisor.
 import {execFileSync, type ExecFileSyncOptions, type ExecFileSyncOptionsWithStringEncoding} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
-import cargoBuild from './cargo.mts';
+import {parseArgs} from 'node:util';
+import cargoBuild, {cachedArtifacts} from './cargo.mts';
 const win = process.platform === 'win32';
 const root = path.dirname(import.meta.dirname);
-const out = process.argv[2] === '--out' && process.argv[3] ? process.argv[3] : path.join(root, 'extension', 'out');
+const {values} = parseArgs({
+  args: process.argv.slice(2),
+  options: {
+    dev: {type: 'boolean', default: false},
+    out: {type: 'string'}
+  }
+});
+const dev = values.dev;
+const out = values.out || path.join(root, 'extension', 'out');
 const run = (bin: string, args: string[], options?: ExecFileSyncOptions) =>
   execFileSync(bin, args, {cwd: root, stdio: 'inherit', ...options});
 const read = (bin: string, args: string[]) => execFileSync(bin, args, {encoding: 'utf8'}).trim();
 
-const artifact = cargoBuild('runtime');
+const artifact = cargoBuild('runtime', {dev});
 const binary = artifact('bin').executable;
 const [archive] = artifact('staticlib').filenames;
 if (!binary || !archive) throw new Error('Cargo did not produce the runtime and its library.');
-const release = path.dirname(binary);
-const tmp = fs.mkdtempSync(path.join(tmpdir(), 'r4vs-view-'));
+const profileDir = path.dirname(binary);
 const library = win ? 'r4vsview.dll' : 'r4vsview.so';
-const trial = process.argv[2] === '--callback-test';
-const probe = path.join(tmp, win ? 'embedded.exe' : 'embedded');
-const source = path.join(import.meta.dirname, 'tests', 'embedded.c');
-try {
-  const cwd = tmp;
-  if (win) {
-    const env = {...process.env};
-    const machine = process.arch === 'arm64' ? 'arm64' : 'x64';
-    if (!env.VCToolsInstallDir) {
-      const vswhere = path.join(env['ProgramFiles(x86)']!, 'Microsoft Visual Studio/Installer/vswhere.exe');
-      const tools = machine === 'arm64' ? 'ARM64' : 'x86.x64';
-      const vs = read(vswhere, [
-        '-latest',
-        '-products',
-        '*',
-        '-requires',
-        'Microsoft.VisualStudio.Component.VC.Tools.' + tools,
-        '-property',
-        'installationPath'
-      ]);
-      if (!vs) throw new Error('Install the MSVC build tools for ' + machine);
-      const setup = path.join(vs, 'VC/Auxiliary/Build/vcvarsall.bat');
-      const settings = execFileSync('cmd.exe', ['/d', '/c', `call "${setup}" ${machine} >nul && set`], {
-        encoding: 'utf8',
-        windowsVerbatimArguments: true
-      } as ExecFileSyncOptionsWithStringEncoding);
-      for (const line of settings.split(/\r?\n/)) {
-        const pos = line.indexOf('=');
-        if (pos > 0) env[line.slice(0, pos)] = line.slice(pos + 1);
-      }
+const embed = win ? 'r4vs-embed.exe' : 'r4vs-embed';
+const stampPath = path.join(profileDir, 'r4vsview.stamp');
+// R itself says which one it is, since an upgrade can keep its folder.
+const rscript = win ? 'Rscript.exe' : 'Rscript';
+// The Windows bin/Rscript launcher truncates multiline -e arguments at the first newline.
+const [rHome, r, ...tags] = execFileSync(
+  process.env.R_HOME ? path.join(process.env.R_HOME, 'bin', rscript) : rscript,
+  ['--vanilla', '-'],
+  {
+    encoding: 'utf8',
+    input: `writeLines(c(R.home(), paste(R.home(), R.version.string, R.version[['platform']])))
+  if (requireNamespace('plumber', quietly = TRUE)) {
+    capture <- function(x) {
+      if (!is.call(x)) return(NULL)
+      if (identical(x[[1]], as.name('<-')) && is.symbol(x[[2]]) &&
+          as.character(x[[2]]) %in% c('epMat', 'filterMat', 'routerModifierMat')) return(x[[3]][['regex']])
+      unlist(lapply(as.list(x), capture))
     }
-    const home = env.R_HOME || read('Rscript.exe', ['--vanilla', '-e', 'cat(R.home())']);
-    // R for Windows ships no MSVC import library.
-    const callbacks = `getDLLVersion
+    patterns <- capture(body(plumber:::plumbBlock))
+    stopifnot(length(patterns) == 3L)
+    writeLines(patterns)
+  }`
+  }
+)
+  .trim()
+  .split(/\r?\n/);
+if (!rHome || !r) throw new Error('Rscript did not report its installation and version.');
+// Plumber has no public annotation grammar. Its parser also recognises @use,
+// which is not an HTTP verb. Never evaluate the user's source to classify it.
+fs.mkdirSync(out, {recursive: true});
+fs.writeFileSync(path.join(out, 'plumber.json'), JSON.stringify(tags));
+const source = path.join(import.meta.dirname, 'embedded.c');
+const stamp = createHash('sha256')
+  .update(process.platform + '\0' + process.arch + '\0')
+  .update(r + '\0')
+  .update(fs.readFileSync(path.join(import.meta.dirname, 'view.c')))
+  .update(fs.readFileSync(source))
+  .update(fs.readFileSync(path.join(import.meta.dirname, 'build.mts')))
+  .update(fs.readFileSync(archive))
+  .digest('hex');
+
+cachedArtifacts(stampPath, stamp, [library, embed], out, () => {
+  const tmp = fs.mkdtempSync(path.join(tmpdir(), 'r4vs-view-'));
+  const embeddedOut = path.join(tmp, embed);
+  try {
+    const cwd = tmp;
+    if (win) {
+      const env = {...process.env};
+      const machine = process.arch === 'arm64' ? 'arm64' : 'x64';
+      if (!env.VCToolsInstallDir) {
+        const vswhere = path.join(env['ProgramFiles(x86)']!, 'Microsoft Visual Studio/Installer/vswhere.exe');
+        const tools = machine === 'arm64' ? 'ARM64' : 'x86.x64';
+        const vs = read(vswhere, [
+          '-latest',
+          '-products',
+          '*',
+          '-requires',
+          'Microsoft.VisualStudio.Component.VC.Tools.' + tools,
+          '-property',
+          'installationPath'
+        ]);
+        if (!vs) throw new Error('Install the MSVC build tools for ' + machine);
+        const setup = path.join(vs, 'VC/Auxiliary/Build/vcvarsall.bat');
+        const settings = execFileSync('cmd.exe', ['/d', '/c', `call "${setup}" ${machine} >nul && set`], {
+          encoding: 'utf8',
+          windowsVerbatimArguments: true
+        } as ExecFileSyncOptionsWithStringEncoding);
+        for (const line of settings.split(/\r?\n/)) {
+          const pos = line.indexOf('=');
+          if (pos > 0) env[line.slice(0, pos)] = line.slice(pos + 1);
+        }
+      }
+      const home = env.R_HOME || rHome;
+      // R for Windows ships no MSVC import library, and PE export tables do not distinguish
+      // DATA symbols (UserBreak, R_BaseEnv, R_NaString, R_NilValue) from code exports without
+      // PE section inspection, so list the exact imported R C API symbols explicitly.
+      fs.writeFileSync(
+        path.join(tmp, 'R.def'),
+        `LIBRARY R.dll
+EXPORTS
+getDLLVersion
 R_setStartTime
 R_DefParamsEx
 get_R_HOME
@@ -74,13 +130,10 @@ Rf_lang2
 Rf_eval
 R_PreserveObject
 R_ReleaseObject
-R_BaseEnv DATA`;
-    fs.writeFileSync(
-      path.join(tmp, 'R.def'),
-      `LIBRARY R.dll
-EXPORTS
+R_BaseEnv DATA
 TYPEOF
 ALTREP
+DATAPTR_OR_NULL
 INTEGER_GET_REGION
 LOGICAL_GET_REGION
 LOGICAL
@@ -124,48 +177,42 @@ R_GetCCallable
 Rf_asLogical
 R_useDynamicSymbols
 R_forceSymbols
-UserBreak DATA
-${trial ? callbacks.replace(/^UserBreak DATA\n/m, '') : ''}
 `
-    );
-    run('lib.exe', ['/nologo', '/machine:' + machine, '/def:R.def', '/out:R.lib'], {cwd, env});
-    run(
-      'cl.exe',
-      [
-        '/nologo',
-        '/c',
-        '/O2',
-        '/MD',
-        '/std:c11',
-        '/DR_LEGACY_RCOMPLEX',
-        '/I' + path.join(home, 'include'),
-        path.join(import.meta.dirname, 'view.c')
-      ],
-      {cwd, env}
-    );
-    run(
-      'link.exe',
-      [
-        '/nologo',
-        '/dll',
-        '/out:' + library,
-        'view.obj',
-        archive,
-        'R.lib',
-        'kernel32.lib',
-        'ntdll.lib',
-        'advapi32.lib',
-        'ws2_32.lib',
-        'userenv.lib',
-        'bcrypt.lib',
-        'synchronization.lib'
-      ],
-      {cwd, env}
-    );
-    if (trial) {
-      process.env.R_HOME = home;
-      const bin = path.join(home, 'bin', machine === 'arm64' ? 'aarch64' : 'x64');
-      process.env.PATH = bin + path.delimiter + process.env.PATH;
+      );
+      run('lib.exe', ['/nologo', '/machine:' + machine, '/def:R.def', '/out:R.lib'], {cwd, env});
+      run(
+        'cl.exe',
+        [
+          '/nologo',
+          '/c',
+          '/O2',
+          '/MD',
+          '/std:c11',
+          '/DR_LEGACY_RCOMPLEX',
+          '/I' + path.join(home, 'include'),
+          path.join(import.meta.dirname, 'view.c')
+        ],
+        {cwd, env}
+      );
+      run(
+        'link.exe',
+        [
+          '/nologo',
+          '/dll',
+          '/out:' + library,
+          'view.obj',
+          archive,
+          'R.lib',
+          'kernel32.lib',
+          'ntdll.lib',
+          'advapi32.lib',
+          'ws2_32.lib',
+          'userenv.lib',
+          'bcrypt.lib',
+          'synchronization.lib'
+        ],
+        {cwd, env}
+      );
       fs.writeFileSync(path.join(tmp, 'graph.def'), 'LIBRARY Rgraphapp.dll\nEXPORTS\nGA_initapp\n');
       run('lib.exe', ['/nologo', '/machine:' + machine, '/def:graph.def', '/out:graph.lib'], {cwd, env});
       fs.writeFileSync(
@@ -185,6 +232,7 @@ ${trial ? callbacks.replace(/^UserBreak DATA\n/m, '') : ''}
           '/std:c11',
           '/DR_LEGACY_RCOMPLEX',
           '/I' + path.join(home, 'include'),
+          '/Fe:' + embeddedOut,
           source,
           'R.lib',
           'graph.lib',
@@ -194,48 +242,26 @@ ${trial ? callbacks.replace(/^UserBreak DATA\n/m, '') : ''}
         ],
         {cwd, env}
       );
+    } else {
+      fs.copyFileSync(path.join(import.meta.dirname, 'view.c'), path.join(tmp, 'view.c'));
+      fs.copyFileSync(archive, path.join(tmp, 'runtime.a'));
+      const r = process.env.R_HOME ? path.join(process.env.R_HOME, 'bin', 'R') : 'R';
+      run(r, ['CMD', 'SHLIB', '-o', library, 'view.c'], {cwd, env: {...process.env, PKG_LIBS: 'runtime.a'}});
+      // R supplies make variables, including shell quoting, not argv. Use the same
+      // toolchain as R CMD SHLIB and keep our own paths out of the recipe.
+      fs.copyFileSync(source, path.join(tmp, 'embedded.c'));
+      const config = (key: string) => read(r, ['CMD', 'config', key]);
+      const flags = [config('CC'), config('CFLAGS'), config('--cppflags')];
+      const link = config('--ldflags');
+      run('make', ['-f', '-'], {
+        cwd,
+        input: `all:\n\t${flags.join(' ')} -std=c11 embedded.c -o r4vs-embed ${link}\n`,
+        stdio: ['pipe', 'inherit', 'inherit']
+      });
     }
-  } else {
-    fs.copyFileSync(path.join(import.meta.dirname, 'view.c'), path.join(tmp, 'view.c'));
-    fs.copyFileSync(archive, path.join(tmp, 'runtime.a'));
-    const r = process.env.R_HOME ? path.join(process.env.R_HOME, 'bin', 'R') : 'R';
-    run(r, ['CMD', 'SHLIB', '-o', library, 'view.c'], {cwd, env: {...process.env, PKG_LIBS: 'runtime.a'}});
-    if (trial) {
-      const home = read(r, ['RHOME']);
-      run(
-        'cc',
-        [
-          source,
-          '-I' + read(path.join(home, 'bin', 'Rscript'), ['--vanilla', '-e', 'cat(R.home("include"))']),
-          '-L' + path.join(home, 'lib'),
-          '-Wl,-rpath,' + path.join(home, 'lib'),
-          '-lR',
-          '-o',
-          probe
-        ],
-        {cwd}
-      );
-      process.env.R_HOME = home;
-    }
+    for (const file of [library, embed]) fs.copyFileSync(path.join(tmp, file), path.join(out, file));
+  } finally {
+    fs.rmSync(tmp, {recursive: true, force: true});
   }
-  fs.copyFileSync(path.join(tmp, library), path.join(release, library));
-  if (trial) {
-    run(process.execPath, ['--test', 'runtime/tests/embedded.mts'], {
-      env: {...process.env, R4VS_PROBE: probe, R4VS_RUNTIME: binary}
-    });
-    // Stage only for an explicitly selected disposable development host.
-    if (process.argv[3]) {
-      const stage = fs.realpathSync(process.argv[3]);
-      if (!path.relative(root, stage).startsWith('..' + path.sep))
-        throw new Error('Use a disposable directory outside the repository.');
-      for (const file of [probe, binary, path.join(tmp, library)])
-        fs.copyFileSync(file, path.join(stage, path.basename(file)), fs.constants.COPYFILE_EXCL);
-    }
-  } else {
-    fs.mkdirSync(out, {recursive: true});
-    fs.copyFileSync(binary, path.join(out, path.basename(binary)));
-    fs.copyFileSync(path.join(tmp, library), path.join(out, library));
-  }
-} finally {
-  fs.rmSync(tmp, {recursive: true, force: true});
-}
+});
+fs.copyFileSync(binary, path.join(out, path.basename(binary)));

@@ -44,11 +44,12 @@ pub fn language(text: &str) -> &str {
     info.split([',', ' ', '}', '\t']).next().unwrap_or_default()
 }
 
-/// Whether #| lines are options in Quarto. Languages without # comments use another prefix there.
+/// Only offer hash-prefixed options for engines recognized by xfun or knitr.
 pub fn takes_lines(text: &str) -> bool {
-    ["r", "python", "julia", "bash", "sh", "ruby", "perl"]
+    let lang = language(text);
+    r4vs_report::HASH_ENGINES
         .iter()
-        .any(|known| language(text).eq_ignore_ascii_case(known))
+        .any(|known| lang.eq_ignore_ascii_case(known))
 }
 
 // The options in the first line: after the language of ```{r a, b=1} or between << and >>=.
@@ -63,7 +64,24 @@ fn header(text: &str) -> Range<usize> {
     }
     let at = line.find('{').map_or(line.len(), |at| at + 1);
     let at = at + language(text).len();
-    at..line.rfind('}').unwrap_or(line.len()).max(at)
+    let (mut quote, mut escaped, mut depth) = (None, false, 0usize);
+    for (i, c) in line[at..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, c) {
+            (Some(_), '\\') => escaped = true,
+            (Some(open), c) if open == c => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'' | '`') => quote = Some(c),
+            (None, '{') => depth += 1,
+            (None, '}') if depth > 0 => depth -= 1,
+            (None, '}') => return at..at + i,
+            _ => {}
+        }
+    }
+    at..line.len()
 }
 
 // Commas separate options, except inside quotes and brackets as in fig.dim=c(5, 3).
@@ -135,16 +153,23 @@ fn items(text: &str) -> Vec<Item> {
         let Some(option) = line.trim_start().strip_prefix("#|") else {
             break;
         };
+        let content_end = at - usize::from(line.ends_with('\n'));
+        let content_end = content_end - usize::from(text[start..content_end].ends_with('\r'));
         let from = at - option.len();
         // A line further in continues the value above it, such as a caption over several lines.
         let indent = option.len() - option.trim_start().len();
         if indent > *margin.get_or_insert(indent) {
+            if let Some(last) = items.last_mut().filter(|item| item.line) {
+                last.whole.end = at;
+                last.value.end = content_end;
+            }
             continue;
         }
         if let Some(colon) = option.find(':') {
+            let after = (from + colon + 1).min(content_end);
             items.push(Item {
                 key: trimmed(text, from..from + colon),
-                value: trimmed(text, from + colon + 1..at),
+                value: trimmed(text, after..content_end),
                 whole: start..at,
                 line: true,
             });
@@ -176,10 +201,13 @@ pub fn get<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     Some(bare.unwrap_or(value))
 }
 
+/// Whether an option is on or off, or None for R code that only R can judge.
 pub fn flag(text: &str, name: &str) -> Option<bool> {
-    match get(text, name)? {
-        "TRUE" | "T" | "true" | "yes" => Some(true),
-        "FALSE" | "F" | "false" | "no" => Some(false),
+    let item = find(text, name)?;
+    match (text[item.value].trim(), item.line) {
+        (word, true) => r4vs_report::flag(word),
+        ("TRUE" | "T", false) => Some(true),
+        ("FALSE" | "F", false) => Some(false),
         _ => None,
     }
 }
@@ -200,7 +228,12 @@ pub fn set(text: &mut String, name: &str, value: Option<&str>, lines: bool) {
     };
     if let Some(item) = find(text, name) {
         let value = if item.line {
-            yaml(value)
+            let sep = if text[..item.value.start].ends_with(':') {
+                " "
+            } else {
+                ""
+            };
+            format!("{sep}{}", yaml(value))
         } else {
             value.to_owned()
         };
@@ -310,7 +343,7 @@ mod tests {
             ("```{r }", "echo", Some("FALSE"), "```{r echo=FALSE}"),
             ("```{r a}", "echo", Some("FALSE"), "```{r a, echo=FALSE}"),
             ("```{r, a}", "echo", Some("FALSE"), "```{r, a, echo=FALSE}"),
-            ("  ~~~{r a , x = 1 }", "x", Some("2"), "  ~~~{r a , x = 2 }"),
+            ("  ```{r a , x = 1 }", "x", Some("2"), "  ```{r a , x = 2 }"),
             ("```{r a, x=1, y=2}", "x", None, "```{r a, y=2}"),
             ("```{r x=1, y=2}", "x", None, "```{r y=2}"),
             ("```{r x=1}", "x", None, "```{r}"),
@@ -428,6 +461,67 @@ mod tests {
         assert_eq!(output("```{r eval=FALSE}\n"), Output::Default);
         assert_eq!(get("```{r 'a b'}\n#| label: \"c\"\n", "label"), Some("c"));
         assert_eq!(flag("```{r echo=params$x}\n", "echo"), None);
+        // The header is R code and a #| line is YAML.
+        assert_eq!(flag("```{r echo=F}\n", "echo"), Some(false));
+        assert_eq!(flag("```{r echo=no}\n", "echo"), None);
+        assert_eq!(flag("```{r}\n#| echo: Off\n", "echo"), Some(false));
+        assert_eq!(flag("```{r}\n#| echo: 'no'\n", "echo"), None);
+        assert_eq!(flag("```{r}\n#| echo: F\n", "echo"), None);
         assert_eq!(head("```{r}\n#| a: 1\nx\n#| b: 2\n"), 15);
+        // A trailing brace outside the header or inside quotes does not corrupt option parsing.
+        assert_eq!(get("```{r a, echo=FALSE} # }", "echo"), Some("FALSE"));
+        assert_eq!(
+            changed("```{r a, echo=FALSE} # }", |text| set(
+                text,
+                "echo",
+                Some("TRUE"),
+                false
+            )),
+            "```{r a, echo=TRUE} # }"
+        );
+        // Removing or replacing a multiline #| YAML option keeps the chunk body intact.
+        assert_eq!(
+            changed(
+                "```{r}\n#| fig-cap: |\n#|   Line 1\n#|   Line 2\n#| echo: false",
+                |text| set(text, "fig.cap", None, true)
+            ),
+            "```{r}\n#| echo: false"
+        );
+        assert_eq!(
+            changed("```{r}\n#| warning:\n#|   false", |text| set(
+                text,
+                "warning",
+                Some("TRUE"),
+                true
+            )),
+            "```{r}\n#| warning: true"
+        );
+        assert_eq!(
+            changed("```{r}\n#| warning:", |text| set(
+                text,
+                "warning",
+                Some("TRUE"),
+                true
+            )),
+            "```{r}\n#| warning: true"
+        );
+    }
+
+    #[test]
+    fn takes_lines_matches_knitr_partition_chunk() {
+        let kept = r4vs_report::HASH_ENGINES;
+        let script = "langs <- readLines(file('stdin'), warn = FALSE); \
+                      ok <- vapply(langs, function(l) identical(knitr::partition_chunk(l, c('#| eval: false', 'x'))$options$eval, FALSE), NA); \
+                      stopifnot(all(ok))";
+        crate::tests::ask_r(script, &kept.join("\n"));
+        for lang in kept {
+            assert!(takes_lines(&format!("```{{{lang}}}\n")), "{lang}");
+        }
+        for lang in ["R", "Python", "bash", "sh", "powershell", "stan"] {
+            assert!(takes_lines(&format!("```{{{lang}}}\n")), "{lang}");
+        }
+        for other in ["sql", "ojs", "js", "c", "css", "unknown-engine"] {
+            assert!(!takes_lines(&format!("```{{{other}}}\n")), "{other}");
+        }
     }
 }

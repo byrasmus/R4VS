@@ -19,6 +19,24 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Check top-level layout
+        run: |
+          $allowed = @(
+            '.claude', '.codex', '.gitattributes', '.github', '.gitignore',
+            '.prettierrc.json', '.vscode', 'Cargo.lock', 'Cargo.toml',
+            'CONTRIBUTING.md', 'LICENSE', 'README.md', 'SECURITY.md',
+            'benchmarks', 'docs', 'extension', 'fixtures', 'runtime', 'workbench'
+          )
+          $unexpected = @(
+            git -c core.quotepath=false ls-files |
+              ForEach-Object { ($_ -split '/')[0] } |
+              Sort-Object -Unique |
+              Where-Object { $_ -notin $allowed }
+          )
+          if ($unexpected.Count -gt 0) {
+            Write-Error "Unexpected top-level entries: $($unexpected -join ', ')"
+            exit 1
+          }
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -31,12 +49,12 @@ jobs:
       - name: Put the selected Rterm on PATH
         run: Rscript -e "cat(R.home('bin'), '\n', sep = '')" >> $env:GITHUB_PATH
       - name: Install R packages
-        run: Rscript -e "p <- c('jsonlite', 'knitr', 'ragg', 'ggplot2', 'shiny', 'styler'); install.packages(p); stopifnot(all(sapply(p, requireNamespace)))"
+        run: Rscript -e "p <- c('jsonlite', 'knitr', 'ragg', 'ggplot2', 'shiny', 'styler', 'rlang', 'DBI', 'RSQLite', 'rstudioapi', 'haven', 'readxl', 'duckdb', 'plumber', 'xml2'); install.packages(p); stopifnot(all(sapply(p, requireNamespace)))"
       # Match the local toolchain so a new Rust release cannot fail Clippy on unchanged code.
-      - name: Install Rust 1.100.1
-        run: rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt --target wasm32-unknown-unknown
-      - name: Select Rust 1.100.1
-        run: rustup default 1.100.1
+      - name: Install Rust 1.101.0
+        run: rustup toolchain install 1.101.0 --profile minimal --component clippy,rustfmt --target wasm32-unknown-unknown
+      - name: Select Rust 1.101.0
+        run: rustup default 1.101.0
       - name: Install wasm-bindgen matching Cargo.lock
         run: |
           $ErrorActionPreference = 'Stop'

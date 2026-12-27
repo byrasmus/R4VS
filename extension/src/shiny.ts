@@ -2,13 +2,18 @@ import * as vscode from 'vscode';
 import {ChildProcessWithoutNullStreams, spawn} from 'node:child_process';
 import {basename, dirname} from 'node:path';
 import {createInterface} from 'node:readline';
+import {isDeepStrictEqual} from 'node:util';
+import {errorMessage, hostPath, isPlumberScript} from './runtime';
+import {diskFile} from './workbench';
 
 const browser = 'workbench.action.browser.open';
 const detach = 'workbench.action.moveEditorToNewWindow';
 
 // The browser command targets the user's preferred group. Only move the
 // newly opened browser if it still has focus. Never move a source editor.
-async function openWindow(url: string, current: () => boolean) {
+async function openWindow(url: string, current: () => boolean, focus: () => Promise<void>) {
+  await focus();
+  if (!current()) throw new Error('Launch cancelled before opening the browser.');
   const tabs = vscode.window.tabGroups;
   const existing = new Set(tabs.all);
   const opened: vscode.Tab[] = [];
@@ -44,7 +49,7 @@ async function openWindow(url: string, current: () => boolean) {
       target.group.activeTab !== target ||
       source.tabs.includes(tab)
     )
-      throw new Error('VS Code could not confirm the Shiny browser window. Check any remaining browser tabs.');
+      throw new Error('VS Code could not confirm the browser window. Check any remaining browser tabs.');
     return target;
   } catch (error) {
     await closeBrowser(tab);
@@ -60,10 +65,10 @@ async function closeBrowser(tab: vscode.Tab) {
   try {
     if (await groups.close(tab, true)) return;
   } catch (error) {
-    void vscode.window.showWarningMessage('Could not close the Shiny browser tab. ' + String(error));
+    void vscode.window.showWarningMessage('Could not close the browser tab. ' + errorMessage(error));
     return;
   }
-  void vscode.window.showWarningMessage('VS Code left the Shiny browser tab open.');
+  void vscode.window.showWarningMessage('VS Code left the browser tab open.');
 }
 
 type App = {
@@ -74,19 +79,21 @@ type App = {
   browser?: Promise<vscode.Tab>;
 };
 
-export class Shiny {
+export class IsolatedApp {
   private app?: App;
   private revision = 1;
-  private advertised?: {doc: vscode.TextDocument; version: number};
+  private advertised?: {doc: vscode.TextDocument; version: number; disk: ReturnType<typeof diskFile>};
   private readonly bar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left);
 
   constructor(
     context: vscode.ExtensionContext,
     private readonly selected: () => vscode.Uri | undefined,
-    private readonly announce: (id?: number) => void
+    readonly kind: 'Shiny' | 'Plumber',
+    private readonly focus: () => Promise<void>,
+    private readonly announce?: (id?: number) => void
   ) {
-    this.bar.command = 'r4vs.stopApp';
-    this.bar.tooltip = 'Stop Shiny and close its browser tab. R Console stays running.';
+    this.bar.command = kind === 'Shiny' ? 'r4vs.stopApp' : 'r4vs.stopPlumber';
+    this.bar.tooltip = `Stop ${kind} and close its browser tab. R Console stays running.`;
     const tabs = vscode.window.tabGroups;
     const changed = () => {
       if (this.advertised && this.advertised.doc !== this.document()) this.invalidate();
@@ -106,17 +113,54 @@ export class Shiny {
     this.revision++;
   }
 
-  private document() {
+  get label() {
+    return this.kind === 'Shiny' ? 'Shiny app' : 'Plumber API';
+  }
+
+  private readonly plumberScripts = new WeakMap<vscode.TextDocument, {version: number; matches: boolean}>();
+
+  document() {
     const uri = this.selected();
-    if (!uri || basename(uri.path) !== 'app.R') return;
-    return vscode.workspace.textDocuments.find(doc => !doc.isClosed && doc.uri.toString() === uri.toString());
+    if (!uri) return;
+    const doc = vscode.workspace.textDocuments.find(d => !d.isClosed && d.uri.toString() === uri.toString());
+    if (!doc) return;
+    // The title action and Rust launcher target this exact file. Directory discovery
+    // via shinyAppDir() could choose server.R instead of the selected script.
+    if (this.kind === 'Shiny') return basename(uri.path) === 'app.R' ? doc : undefined;
+    let script = this.plumberScripts.get(doc);
+    if (script?.version !== doc.version) {
+      script = {version: doc.version, matches: isPlumberScript(uri.path, doc.getText())};
+      this.plumberScripts.set(doc, script);
+    }
+    return script.matches ? doc : undefined;
   }
 
   status() {
     const doc = this.document();
-    if (this.advertised && (this.advertised.doc !== doc || this.advertised.version !== doc?.version)) this.invalidate();
+    let disk: ReturnType<typeof diskFile>;
+    if (!this.app && doc?.uri.scheme === 'file' && !doc.isDirty) {
+      try {
+        disk = diskFile(doc.uri);
+      } catch {
+        // Keep the rest of session status available without sharing host paths.
+        if (this.advertised) this.invalidate();
+        return {
+          revision: this.revision,
+          mode: 'isolated',
+          phase: 'unavailable',
+          message: 'Check that the selected script is a readable file and refresh status.'
+        };
+      }
+    }
+    if (
+      this.advertised &&
+      (this.advertised.doc !== doc ||
+        this.advertised.version !== doc?.version ||
+        !isDeepStrictEqual(this.advertised.disk, disk))
+    )
+      this.invalidate();
     if (!this.app && !doc) return;
-    if (doc) this.advertised = {doc, version: doc.version};
+    if (doc) this.advertised = {doc, version: doc.version, disk};
     return {
       revision: this.revision,
       mode: 'isolated',
@@ -125,24 +169,23 @@ export class Shiny {
         ? this.app.phase === 'stopping' || this.app.document !== doc
           ? undefined
           : 'stop'
-        : doc?.isDirty
+        : !disk
           ? 'save'
           : 'start'
     };
   }
 
   target(action: string, revision: number) {
-    const doc = this.document();
+    const advertised = this.advertised;
+    const current = this.status();
     if (
-      revision !== this.revision ||
-      !doc ||
-      this.advertised?.doc !== doc ||
-      this.advertised.version !== doc.version ||
-      this.status()?.action !== action ||
+      !advertised ||
+      revision !== current?.revision ||
+      current.action !== action ||
       !['start', 'stop'].includes(action)
     )
-      throw new Error('Select the saved app.R and refresh Shiny status. The app or selection changed.');
-    return doc;
+      throw new Error(`Select the saved script and refresh ${this.kind} status. The app or selection changed.`);
+    return advertised.doc;
   }
 
   async stop() {
@@ -151,20 +194,25 @@ export class Shiny {
     if (app.phase !== 'stopping') {
       app.phase = 'stopping';
       this.invalidate();
-      this.announce();
-      this.bar.text = '$(loading~spin) Stopping Shiny…';
+      this.announce?.();
+      this.bar.text = `$(loading~spin) Stopping ${this.kind}…`;
       app.child.stdin.end();
     }
     await app.done;
   }
 
-  async start(binary: string, r: string | undefined, verify: () => void, token?: vscode.CancellationToken) {
-    const doc = this.document();
-    if (!doc || doc.isDirty) throw new Error('Open and save app.R before running Shiny.');
-    if (this.app) throw new Error('Stop the current Shiny app before starting another.');
+  async start(
+    doc: vscode.TextDocument,
+    binary: string,
+    r: string | undefined,
+    verify: () => void,
+    token?: vscode.CancellationToken
+  ) {
+    const script = this.kind === 'Shiny' ? 'app.R' : 'the Plumber script';
+    if (this.app) throw new Error(`Stop the current ${this.kind} app before starting another.`);
     if (doc.uri.scheme !== 'file' || vscode.env.remoteName || vscode.env.uiKind !== vscode.UIKind.Desktop)
       throw new Error(
-        'Shiny needs a verified private route to a desktop VS Code browser. Remote launch is unavailable.'
+        `${this.kind} needs a verified private route to a desktop VS Code browser. Remote launch is unavailable.`
       );
     const version = doc.version;
     const commands = await vscode.commands.getCommands(true);
@@ -172,9 +220,11 @@ export class Shiny {
       throw new Error('Run App requires the VS Code Integrated Browser and Move Editor into New Window.');
     verify();
     if (this.app || this.document() !== doc || doc.isDirty || doc.version !== version || token?.isCancellationRequested)
-      throw new Error('Shiny launch cancelled or changed. Review app.R again.');
+      throw new Error(`${this.kind} launch cancelled or changed. Review ${script} again.`);
 
-    const child = spawn(binary, r ? ['--shiny', r] : ['--shiny'], {
+    const args = this.kind === 'Shiny' ? ['--shiny'] : ['--plumber', hostPath(doc.uri.fsPath)];
+    if (r) args.push(r);
+    const child = spawn(binary, args, {
       cwd: dirname(doc.uri.fsPath),
       windowsHide: true,
       stdio: 'pipe'
@@ -184,8 +234,8 @@ export class Shiny {
     const app: App = {child, document: doc, phase: 'starting', done: done.promise};
     this.app = app;
     this.invalidate();
-    this.announce(this.revision);
-    this.bar.text = '$(loading~spin) Starting Shiny · Stop';
+    this.announce?.(this.revision);
+    this.bar.text = `$(loading~spin) Starting ${this.kind} · Stop`;
     this.bar.show();
     const current = () =>
       this.app === app &&
@@ -200,12 +250,13 @@ export class Shiny {
     child.stderr.resume();
     child.on('error', ready.reject);
     child.stdin.on('error', ready.reject);
-    child.once(child.pid === undefined ? 'close' : 'exit', async () => {
+    // Drain the startup reply before reporting a generic process failure.
+    child.once('close', async () => {
       ready.reject(
         new Error(
           app.phase === 'stopping'
-            ? 'Shiny launch cancelled.'
-            : 'Shiny failed to start. Check app.R and the shiny package in the selected R library.'
+            ? `${this.kind} launch cancelled.`
+            : `${this.kind} failed to start. Check ${script} and the ${this.kind.toLowerCase()} package in the selected R library.`
         )
       );
       // Stop can race with the move to a new window. The launch caller reports
@@ -217,26 +268,36 @@ export class Shiny {
       }
       if (this.app === app) {
         this.app = undefined;
-        this.announce();
+        this.announce?.();
         this.invalidate();
         this.bar.hide();
-        if (app.phase === 'running') void vscode.window.showWarningMessage('The isolated Shiny app exited.');
+        if (app.phase === 'running') void vscode.window.showWarningMessage(`The isolated ${this.kind} app exited.`);
       }
       done.resolve();
     });
-    createInterface({input: child.stdout}).once('line', port => {
-      if (!/^[1-9]\d*$/.test(port) || Number(port) > 65535) ready.reject(new Error('Invalid Shiny port.'));
-      else ready.resolve('http://127.0.0.1:' + port);
+    createInterface({input: child.stdout}).once('line', value => {
+      if (this.kind === 'Plumber' && value === 'no-docs') {
+        ready.reject(new Error('Enable Plumber documentation on the local API address before starting the browser.'));
+        return;
+      }
+      try {
+        const url = new URL(this.kind === 'Shiny' ? `http://127.0.0.1:${value}` : value);
+        if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port || url.username || url.password)
+          throw new Error(`Invalid ${this.kind} loopback address.`);
+        ready.resolve(url.href);
+      } catch (error) {
+        ready.reject(error);
+      }
     });
     try {
       const url = await ready.promise;
-      if (!current() || this.document() !== doc) throw new Error('The Shiny target changed during launch.');
-      app.browser = openWindow(url, current);
+      if (!current() || this.document() !== doc) throw new Error(`The ${this.kind} target changed during launch.`);
+      app.browser = openWindow(url, current, this.focus);
       await app.browser;
-      if (!current()) throw new Error('Shiny stopped or app.R changed while opening the browser.');
+      if (!current()) throw new Error(`${this.kind} stopped or ${script} changed while opening the browser.`);
       app.phase = 'running';
       this.invalidate();
-      this.bar.text = '$(debug-stop) Stop Shiny · Isolated';
+      this.bar.text = `$(debug-stop) Stop ${this.kind} · Isolated`;
     } catch (error) {
       if (this.app === app) await this.stop();
       throw error;

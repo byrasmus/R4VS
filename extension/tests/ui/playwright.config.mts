@@ -1,6 +1,6 @@
 import {defineConfig} from '@playwright/test';
 import {mkdtempSync, rmSync} from 'node:fs';
-import {tmpdir} from 'node:os';
+import {availableParallelism, tmpdir} from 'node:os';
 import {join} from 'node:path';
 
 // Windows Chromium writes debug.log in its inherited working directory.
@@ -9,12 +9,13 @@ const scratch = mkdtempSync(join(tmpdir(), 'r4vs-ui-'));
 process.chdir(scratch);
 process.once('exit', () => {
   process.chdir(cwd);
-  rmSync(scratch, {recursive: true, force: true});
+  rmSync(scratch, {recursive: true, force: true, maxRetries: 5});
 });
 
 export default defineConfig({
   reporter: 'dot',
-  workers: 1,
+  fullyParallel: true,
+  workers: process.env.CI ? 2 : Math.min(6, Math.max(2, Math.floor(availableParallelism() / 2))),
   outputDir: join(scratch, 'results'),
   snapshotPathTemplate: '{testDir}/../../../.local/ui-baselines/{platform}/{arg}{ext}',
   updateSnapshots: 'none',

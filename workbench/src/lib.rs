@@ -11,23 +11,47 @@ mod shortcuts;
 mod source;
 #[cfg(target_arch = "wasm32")]
 mod ui;
+mod visual;
 
+use std::collections::HashSet;
 use std::fmt::Write;
 use std::ops::Range;
 
 fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('\'', "&#39;")
+    let mut html = String::with_capacity(text.len());
+    escape_into(&mut html, text);
+    html
+}
+
+// Append unchanged runs directly. A long line with no markup needs only its final buffer.
+fn escape_into(html: &mut String, text: &str) {
+    let mut start = 0;
+    for (i, byte) in text.bytes().enumerate() {
+        let entity = match byte {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        html.push_str(&text[start..i]);
+        html.push_str(entity);
+        start = i + 1;
+    }
+    html.push_str(&text[start..]);
 }
 
 // The length of the string or quoted name at the start of text. Raw strings are r"(...)".
 fn quoted(text: &str) -> Option<usize> {
     let body = text.strip_prefix(['r', 'R']).unwrap_or(text);
-    let quote = body.chars().next().filter(|c| "\"'`".contains(*c))?;
+    let raw = body.len() < text.len();
+    let quote = body
+        .chars()
+        .next()
+        .filter(|c| if raw { "\"'" } else { "\"'`" }.contains(*c))?;
     let inner = &body[1..];
-    if body.len() < text.len() {
+    if raw {
         let dashes = &inner[..inner.len() - inner.trim_start_matches('-').len()];
         let close = match inner[dashes.len()..].chars().next()? {
             '(' => ')',
@@ -65,10 +89,11 @@ enum Lexeme {
     Other,
 }
 
-const OPERATORS: [&str; 33] = [
-    "<<-", "->>", ":::", "|>", "<-", "->", "<=", ">=", "==", "!=", "&&", "||", "::", ":=", "**",
-    "+", "-", "*", "/", "^", "<", ">", "!", "&", "|", "~", "?", ":", "=", "$", "@", "\\", "%",
-];
+/// Reserved words and operators as R itself lists and parses them, see reference.R. The longest
+/// operators come first.
+mod lexicon {
+    include!(concat!(env!("OUT_DIR"), "/lexicon.rs"));
+}
 
 // The one R lexer for highlighting, statement lines and operator insertion. Lightweight
 // tokens only: R still parses and evaluates the code.
@@ -93,11 +118,26 @@ fn lex(text: &str) -> impl Iterator<Item = (Range<usize>, Lexeme)> + '_ {
                 (end, kind)
             }
             c if c.is_alphanumeric() || matches!(c, '.' | '_') => {
-                let end = rest
-                    .find(|c: char| !c.is_alphanumeric() && !matches!(c, '.' | '_'))
-                    .unwrap_or(rest.len());
+                let word = |text: &str| {
+                    text.find(|c: char| !c.is_alphanumeric() && !matches!(c, '.' | '_'))
+                        .unwrap_or(text.len())
+                };
+                let mut end = word(rest);
                 let number = c.is_ascii_digit()
                     || c == '.' && rest[1..].starts_with(|c: char| c.is_ascii_digit());
+                // The sign in 1e-5 and 0x1p-3 belongs to the number, but not in 0x1e-5.
+                let exponent = if rest.starts_with("0x") || rest.starts_with("0X") {
+                    ['p', 'P']
+                } else {
+                    ['e', 'E']
+                };
+                if number
+                    && rest[..end].ends_with(exponent)
+                    && let Some(power) = rest[end..].strip_prefix(['+', '-'])
+                    && power.starts_with(|c: char| c.is_ascii_digit())
+                {
+                    end += 1 + word(power);
+                }
                 (end, if number { Lexeme::Number } else { Lexeme::Name })
             }
             '(' | '[' | '{' => (1, Lexeme::Open(first)),
@@ -108,7 +148,7 @@ fn lex(text: &str) -> impl Iterator<Item = (Range<usize>, Lexeme)> + '_ {
                 let line = rest[1..].split('\n').next().unwrap_or_default();
                 (line.find('%').map_or(1, |i| i + 2), Lexeme::Operator)
             }
-            _ => match OPERATORS.iter().find(|op| rest.starts_with(**op)) {
+            _ => match lexicon::OPERATORS.iter().find(|op| rest.starts_with(**op)) {
                 Some(op) => (op.len(), Lexeme::Operator),
                 None => (first.len_utf8(), Lexeme::Other),
             },
@@ -148,10 +188,9 @@ fn paint_tokens(
         let style = match kind {
             Lexeme::Comment => "c",
             Lexeme::Text => "s",
-            Lexeme::Name if token.starts_with('`') => "s",
+            Lexeme::Name if text[range.start..].starts_with('`') => "s",
             Lexeme::Name => match token {
-                "if" | "else" | "for" | "while" | "function" | "return" | "TRUE" | "FALSE"
-                | "NULL" | "NA" => "k",
+                t if source::reserved(t) => "k",
                 _ if text[range.end..].trim_start().starts_with('(') => "f",
                 _ => "",
             },
@@ -206,13 +245,11 @@ fn byte_at_utf16(s: &str, position: u32) -> usize {
 // The position after the last command represents the user's draft.
 fn history_cursor(cursor: usize, len: usize, submitted_prompt: bool) -> usize {
     if submitted_prompt || cursor == len {
-        (len + 1).min(HISTORY_LIMIT)
+        len + 1
     } else {
-        cursor.saturating_sub(usize::from(len == HISTORY_LIMIT))
+        cursor
     }
 }
-
-const HISTORY_LIMIT: usize = 100;
 
 #[derive(Default)]
 struct Line {
@@ -400,11 +437,13 @@ pub(crate) fn show(pixels: u32, unit: Unit, dpi: u32) -> String {
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
+pub(crate) const MAX_PIXELS: f64 = 100_000.0;
+
 // A typed size in pixels. Danish keyboards type a decimal comma.
 pub(crate) fn pixels(text: &str, unit: Unit, dpi: u32) -> Option<u32> {
     let value = text.trim().replace(',', ".").parse::<f64>().ok()?;
     let pixels = (value * unit.per_unit(dpi)).round();
-    (value.is_finite() && (1.0..=100_000.0).contains(&pixels)).then_some(pixels as u32)
+    (value.is_finite() && (1.0..=MAX_PIXELS).contains(&pixels)).then_some(pixels as u32)
 }
 
 pub(crate) fn other_side(value: u32, ratio: f64, width: bool) -> u32 {
@@ -413,7 +452,7 @@ pub(crate) fn other_side(value: u32, ratio: f64, width: bool) -> u32 {
     } else {
         f64::from(value) * ratio
     };
-    size.round().clamp(1.0, 100_000.0) as u32
+    size.round().clamp(1.0, MAX_PIXELS) as u32
 }
 
 fn extension(format: &str) -> &str {
@@ -461,34 +500,34 @@ fn short_path(wd: &str, home: Option<&str>) -> String {
 /// The type and length part of RStudio's one-line value: `int [1:100]`, `chr`, `num(0)`, `List of 5`.
 /// `length` is `None` where the row already names it, as in a data frame's `str()` rows.
 fn r_type(kind: &str, length: Option<u64>) -> String {
+    // str() writes a whole sentence for a factor. These are the names pillar gives it.
     let short = match kind {
-        "integer" => "int",
-        "double" => "num",
-        "character" => "chr",
-        "logical" => "logi",
-        "complex" => "cplx",
         "factor" => "fct",
         "ordered" => "ord",
-        other => other,
+        other => lexicon::short_type(other),
     };
     match length {
         Some(n) if kind == "list" => format!("List of {n}"),
+        Some(n) if kind == "environment" => format!("env [{n}]"),
         Some(0) => format!("{short}(0)"),
         Some(n) if n > 1 => format!("{short} [1:{n}]"),
         _ => short.to_owned(),
     }
 }
 
-fn view_call(name: &str) -> String {
-    let syntactic = name.starts_with(|c: char| c.is_alphabetic() || c == '.')
-        && name
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_'));
-    if syntactic {
-        format!("View({name})")
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.1} KB", b / KB)
+    } else if b < GB {
+        format!("{:.1} MB", b / MB)
     } else {
-        let name = name.replace('\\', "\\\\").replace('`', "\\`");
-        format!("View(`{name}`)")
+        format!("{:.1} GB", b / GB)
     }
 }
 
@@ -622,16 +661,36 @@ fn split_topic(text: &str) -> (Option<&str>, &str) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum HelpLink<'a> {
+    Topic(&'a str, &'a str),
+    Vignette(&'a str, &'a str),
+}
+
 // Rd2HTML links to ../../package/help/topic, ../help/topic or its own 00Index.html.
-// The topic is still URL encoded.
-fn help_link<'a>(package: &'a str, href: &'a str) -> Option<(&'a str, &'a str)> {
+// R4VS package indexes and search results also link to ../vignette/item and ../../package/vignette/item.
+// The topic or vignette item is still URL encoded.
+fn help_link<'a>(package: &'a str, href: &'a str) -> Option<HelpLink<'a>> {
     if href == "00Index.html" {
-        return Some((package, ""));
+        return Some(HelpLink::Topic(package, ""));
     }
     if let Some(topic) = href.strip_prefix("../help/") {
-        return Some((package, topic));
+        return Some(HelpLink::Topic(
+            package,
+            if topic == "00Index.html" { "" } else { topic },
+        ));
     }
-    href.strip_prefix("../../")?.split_once("/help/")
+    if let Some(item) = href.strip_prefix("../vignette/") {
+        return Some(HelpLink::Vignette(package, item));
+    }
+    if let Some((pkg, topic)) = href.strip_prefix("../../")?.split_once("/help/") {
+        return Some(HelpLink::Topic(
+            pkg,
+            if topic == "00Index.html" { "" } else { topic },
+        ));
+    }
+    let (pkg, item) = href.strip_prefix("../../")?.split_once("/vignette/")?;
+    Some(HelpLink::Vignette(pkg, item))
 }
 
 // Insert Assignment and Insert Pipe pad the operator with one space on each side. Like
@@ -646,89 +705,11 @@ fn operator_insertion(before: &str, selected: bool, operator: &str) -> String {
     }
 }
 
-// Some(true) for a ggplot2 layer known only by its prefix. Such a name counts only where it
-// is joined to a plot.
-fn ggplot_function(name: &str) -> Option<bool> {
-    const PREFIXES: [&str; 8] = [
-        "geom_",
-        "stat_",
-        "scale_",
-        "theme_",
-        "facet_",
-        "coord_",
-        "annotation_",
-        "transition_",
-    ];
-    // ggplot2, patchwork and gganimate calls that start or extend a plot.
-    const NAMES: &[&str] = &[
-        "ggplot",
-        "qplot",
-        "quickplot",
-        "labs",
-        "ggtitle",
-        "xlab",
-        "ylab",
-        "xlim",
-        "ylim",
-        "lims",
-        "expand_limits",
-        "guides",
-        "annotate",
-        "theme",
-        "borders",
-        "plot_layout",
-        "plot_annotation",
-        "plot_spacer",
-        "wrap_plots",
-        "wrap_elements",
-        "inset_element",
-        "ease_aes",
-        "enter_appear",
-        "enter_drift",
-        "enter_fade",
-        "enter_fly",
-        "enter_grow",
-        "enter_manual",
-        "enter_recolor",
-        "enter_recolour",
-        "enter_reset",
-        "exit_disappear",
-        "exit_drift",
-        "exit_fade",
-        "exit_fly",
-        "exit_manual",
-        "exit_recolor",
-        "exit_recolour",
-        "exit_reset",
-        "exit_shrink",
-        "shadow_mark",
-        "shadow_null",
-        "shadow_trail",
-        "shadow_wake",
-        "view_follow",
-        "view_static",
-        "view_step",
-        "view_step_manual",
-        "view_zoom",
-        "view_zoom_manual",
-    ];
-    if NAMES.contains(&name) {
-        Some(false)
-    } else if PREFIXES.iter().any(|prefix| name.starts_with(prefix))
-        // These change the global theme rather than a plot.
-        && !matches!(name, "theme_set" | "theme_get" | "theme_update" | "theme_replace")
-    {
-        Some(true)
-    } else {
-        None
-    }
-}
-
 // RStudio inserts + instead of a pipe while the statement before the cursor continues a
 // ggplot2 call at the same nesting level. A pipe, an enclosing bracket, a comma, a semicolon
-// or a line break without a binary operator on either side ends the search.
-fn in_ggplot_chain(code: &str) -> bool {
-    const PIPES: [&str; 5] = ["|>", "%>%", "%<>%", "%T>%", "%$%"];
+// or a line break without a binary operator on either side ends the search. ggplot() starts a
+// plot. R names the layers of the loaded packages and the operators that join them to a plot.
+fn in_ggplot_chain(code: &str, layers: &HashSet<String>) -> bool {
     let mut row = 0;
     let mut found = Vec::new();
     for (range, kind) in lex(code) {
@@ -742,11 +723,12 @@ fn in_ggplot_chain(code: &str) -> bool {
             }
         }
     }
-    let operator = |i: Option<usize>, ops: &[&str]| {
+    let operator = |i: Option<usize>, accept: &dyn Fn(&str) -> bool| {
         i.and_then(|i| found.get(i))
-            .is_some_and(|&(_, kind, token)| kind == Lexeme::Operator && ops.contains(&token))
+            .is_some_and(|&(_, kind, token)| kind == Lexeme::Operator && accept(token))
     };
-    let binary = |i: usize| found[i].1 == Lexeme::Operator && found[i].2 != "!";
+    let joins = |token: &str| layers.contains(token);
+    let binary = |i: usize| found[i].1 == Lexeme::Operator && !lexicon::unary(found[i].2);
     // The index of the bracket that closes the one opened at `open`.
     let closing = |open: usize| {
         let mut depth = 0usize;
@@ -782,17 +764,21 @@ fn in_ggplot_chain(code: &str) -> bool {
                 }
             }
             (_, Lexeme::Open(_) | Lexeme::Comma | Lexeme::Semicolon, _) => return false,
-            (_, Lexeme::Operator, token) if PIPES.contains(&token) => return false,
+            (_, Lexeme::Operator, token)
+                if token == "|>" || token.starts_with('%') && !joins(token) =>
+            {
+                return false;
+            }
             (_, Lexeme::Name, name)
                 if found
                     .get(i + 1)
                     .is_some_and(|next| next.1 == Lexeme::Open('('))
-                    && let Some(joined) = ggplot_function(name) =>
+                    && (name == "ggplot" || layers.contains(name)) =>
             {
-                let namespaced = operator(i.checked_sub(1), &["::", ":::"]);
+                let namespaced = operator(i.checked_sub(1), &|token| matches!(token, "::" | ":::"));
                 let before = i.checked_sub(if namespaced { 3 } else { 1 });
                 let after = closing(i + 1).map(|close| close + 1);
-                if !joined || operator(before, &["+", "&"]) || operator(after, &["+"]) {
+                if name == "ggplot" || operator(before, &joins) || operator(after, &joins) {
                     return true;
                 }
             }
@@ -809,8 +795,8 @@ fn in_ggplot_chain(code: &str) -> bool {
     }
 }
 
-fn pipe_operator(prefix: &str, native: bool) -> &'static str {
-    if in_ggplot_chain(prefix) {
+fn pipe_operator(prefix: &str, native: bool, layers: &HashSet<String>) -> &'static str {
+    if in_ggplot_chain(prefix, layers) {
         "+"
     } else if native {
         "|>"
@@ -1147,6 +1133,33 @@ impl Gaps {
 mod tests {
     use super::*;
 
+    // Keep expressions on one line for Rscript -e on Windows. Send source as UTF-8 over stdin.
+    pub(crate) fn ask_r(script: &str, text: &str) -> String {
+        let rscript = std::env::var_os("R_HOME").map_or_else(
+            || "Rscript".into(),
+            |home| std::path::PathBuf::from(home).join("bin").join("Rscript"),
+        );
+
+        use std::io::Write;
+        let mut r = std::process::Command::new(&rscript)
+            .args(["--vanilla", "-e", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        r.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        let output = r.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .replace("\r\n", "\n")
+    }
+
     #[test]
     fn the_trail_goes_both_ways_and_follows_edits() {
         let mut trail = Trail::default();
@@ -1345,14 +1358,20 @@ mod tests {
         assert_eq!(r_type("list", Some(5)), "List of 5");
         assert_eq!(r_type("list", Some(0)), "List of 0");
         assert_eq!(r_type("list", None), "list");
+        assert_eq!(r_type("environment", Some(3)), "env [3]");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(7208), "7.0 KB");
+        assert_eq!(format_bytes(20_001_040), "19.1 MB");
+        assert_eq!(format_bytes(2_147_483_648), "2.0 GB");
     }
     #[test]
     fn new_commands_keep_the_recalled_position_until_prompt_submission() {
         assert_eq!(history_cursor(2, 3, false), 2);
-        assert_eq!(history_cursor(2, HISTORY_LIMIT, false), 1);
-        assert_eq!(history_cursor(0, HISTORY_LIMIT, false), 0);
+        assert_eq!(history_cursor(2, 150, false), 2);
+        assert_eq!(history_cursor(150, 150, false), 151);
         assert_eq!(history_cursor(3, 3, false), 4);
         assert_eq!(history_cursor(2, 3, true), 4);
+        assert_eq!(history_cursor(2, 150, true), 151);
     }
     #[test]
     fn matches_observed_rstudio_cursor_and_utf16_selection() {
@@ -1441,10 +1460,15 @@ mod tests {
         assert_eq!(next_window(0..150, 0..100, 100, 1000), None);
     }
     #[test]
-    fn viewed_names_cannot_escape_the_call() {
-        assert_eq!(view_call("målinger.2026"), "View(målinger.2026)");
-        assert_eq!(view_call("my df"), "View(`my df`)");
-        assert_eq!(view_call("a`); q(); (`\\"), "View(`a\\`); q(); (\\`\\\\`)");
+    fn html_is_escaped_and_quoted_names_end_at_their_backtick() {
+        assert_eq!(escape(r#"a"b'c<d>&"#), "a&quot;b&#39;c&lt;d&gt;&amp;");
+        assert!(quoted("r`(not raw)`").is_none());
+        assert!(quoted("r\"(raw)\"").is_some());
+        let multiline = "`a\nb`";
+        assert_eq!(
+            paint_tokens(multiline, 3..multiline.len(), None),
+            "<span class=\"s\">b`</span>"
+        );
     }
     #[test]
     fn help_finds_the_topic_under_the_cursor() {
@@ -1459,13 +1483,28 @@ mod tests {
     fn help_links_stay_inside_r_documentation() {
         assert_eq!(
             help_link("stats", "../../base/help/%5B.data.frame"),
-            Some(("base", "%5B.data.frame"))
+            Some(HelpLink::Topic("base", "%5B.data.frame"))
         );
         assert_eq!(
             help_link("base", "../help/strptime"),
-            Some(("base", "strptime"))
+            Some(HelpLink::Topic("base", "strptime"))
         );
-        assert_eq!(help_link("stats", "00Index.html"), Some(("stats", "")));
+        assert_eq!(
+            help_link("stats", "00Index.html"),
+            Some(HelpLink::Topic("stats", ""))
+        );
+        assert_eq!(
+            help_link("stats", "../../grid/help/00Index.html"),
+            Some(HelpLink::Topic("grid", ""))
+        );
+        assert_eq!(
+            help_link("grid", "../vignette/grid"),
+            Some(HelpLink::Vignette("grid", "grid"))
+        );
+        assert_eq!(
+            help_link("stats", "../../jsonlite/vignette/json-apis"),
+            Some(HelpLink::Vignette("jsonlite", "json-apis"))
+        );
         assert_eq!(help_link("stats", "../doc/Sweave.pdf"), None);
         assert_eq!(help_link("stats", "javascript:alert(1)"), None);
     }
@@ -1482,7 +1521,20 @@ mod tests {
     }
     #[test]
     fn pipes_become_plus_inside_a_ggplot_chain_only() {
-        let pipe = |text: &str| pipe_operator(text, true);
+        let layers = [
+            "ggplot",
+            "geom_point",
+            "labs",
+            "theme_bw",
+            "theme_minimal",
+            "theme_set",
+            "+",
+            "&",
+            "%+%",
+        ]
+        .map(String::from)
+        .into();
+        let pipe = |text: &str| pipe_operator(text, true, &layers);
         assert_eq!(pipe("ggplot(df, aes(x, y))"), "+");
         assert_eq!(
             pipe("ggplot(df) +\n  geom_point() +\n  # note\n  labs(x = \"(\")"),
@@ -1495,21 +1547,82 @@ mod tests {
         assert_eq!(pipe("ggplot(df);\nx"), "|>");
         assert_eq!(pipe("ggplot(df)\nx"), "|>");
         assert_eq!(pipe("theme_set(theme_bw())"), "|>");
-        // A name known only by its prefix needs a + or & joining it to a plot.
+        assert_eq!(pipe("ggplot(df) %>% print()"), "|>");
+        assert_eq!(pipe("ggplot(df) %+% other"), "+");
+        assert_eq!(pipe("y %>% labs()"), "|>");
+        assert_eq!(pipe("ggplot(df)\n\\(x) x"), "|>");
+        // Other names than ggplot need a + or & joining them to a plot.
         assert_eq!(pipe("theme_minimal()"), "|>");
         assert_eq!(pipe("x <- scale_data(df)"), "|>");
         assert_eq!(pipe("p + theme_minimal()"), "+");
         assert_eq!(pipe("p & ggplot2::theme_bw()"), "+");
         assert_eq!(pipe("geom_point() + p"), "+");
+        assert_eq!(pipe("a + scale_data(df)"), "|>");
+        // Before R has loaded ggplot2, only ggplot() itself is known.
+        assert_eq!(
+            pipe_operator("ggplot(df) + geom_x()", true, &HashSet::new()),
+            "+"
+        );
+        assert_eq!(
+            pipe_operator("p + geom_point()", true, &HashSet::new()),
+            "|>"
+        );
         assert_eq!(pipe("geom_point"), "|>");
         assert_eq!(pipe("f(ggplot(df))"), "|>");
         assert_eq!(pipe("list(p = ggplot(df), data = x"), "|>");
         assert_eq!(pipe("list(\n  ggplot(df),\n  x)"), "|>");
         assert_eq!(pipe("x <- \"ggplot(\n\"; y"), "|>");
         assert_eq!(pipe(""), "|>");
-        assert_eq!(pipe_operator("mtcars", false), "%>%");
+        assert_eq!(pipe_operator("mtcars", false, &layers), "%>%");
         assert_eq!(pipe("ø <- ggplot(df)"), "+");
     }
+    #[test]
+    fn code_splits_into_the_tokens_of_r() {
+        const CODE: &str = r####"1e-5; 1E+5L; .5e-3; 1.e-2; 1e-5i; 0x1p-3; 0x1.8P+2; 0x1e-5; 0xFFL; 100000L; 2i; a1e-5; 1-2; x-1
+r"(a"b)"; R"---(x)--)---"; r'[#]'; "a\"b#"; '%'; `a b` <- 1; "to
+linjer"; "🐧 æ"
+æ.1 <- function(x, ...) if (!x) -..1^2 else ~y; målinger$antal@x; a::b; a:::b; ?hjælp
+a%in%b; a %||% b; a%%b; a%/%b; 5->x; 6->>y; a<-b; a< -b; a<=b; a!=b; a==b&&c||d|e&f; x[[1]][2]; x[y[1]]
+b |> f(y = _); (\(x) x + 1)(2); { TRUE; NULL }; repeat break # slut
+a := b; for (i in 1:3) next; while (FALSE) NA_character_
+"####;
+        // One line without double quotes, since Rscript on Windows splits anything else.
+        let script = "d <- utils::getParseData(parse(text = readLines(file('stdin'), encoding = 'UTF-8'), keep.source = TRUE)); \
+            d <- d[d$terminal & d$token != 'COMMENT', ]; d <- d[order(d$line1, d$col1), ]; \
+            cat(enc2utf8(paste0(d$token, '\\x1e', utils::getParseText(d, d$id))), sep = '\\x1f')";
+        let mut texts = vec![CODE.to_owned()];
+        for file in ["session", "knit", "preview", "parameters", "reference"] {
+            let path = format!("{}/../runtime/src/{file}.R", env!("CARGO_MANIFEST_DIR"));
+            texts.push(std::fs::read_to_string(path).unwrap().replace("\r\n", "\n"));
+        }
+        for text in texts {
+            let tokens = ask_r(script, &text);
+            // R calls TRUE and NA numbers too, which are words here.
+            let tokens = tokens.split('\x1f').flat_map(|token| {
+                let (kind, token) = token.split_once('\x1e').unwrap();
+                let number = kind == "NUM_CONST" && !token.starts_with(char::is_alphabetic);
+                // Source opens [[ as two brackets, like R closes them.
+                let twice = token == "[[";
+                let first = if twice { "[" } else { token };
+                [
+                    Some((first, number, kind == "STR_CONST")),
+                    twice.then_some(("[", false, false)),
+                ]
+            });
+            let ours = lex(&text)
+                .filter(|(_, kind)| {
+                    !matches!(kind, Lexeme::Space | Lexeme::Newline | Lexeme::Comment)
+                })
+                .map(|(range, kind)| (&text[range], kind == Lexeme::Number, kind == Lexeme::Text));
+            for (r, ours) in std::iter::zip(
+                tokens.flatten().map(Some).chain([None]),
+                ours.map(Some).chain([None]),
+            ) {
+                assert_eq!(ours, r);
+            }
+        }
+    }
+
     #[test]
     fn comment_lines_toggle_like_rstudio() {
         let toggle = |text: &str, start: usize, end: usize| {

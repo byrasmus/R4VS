@@ -14,8 +14,8 @@ import init, {
 type Bytes = Uint8Array<ArrayBuffer>;
 type Send = (action: string, options?: object) => void;
 type PlotView = 'pane' | 'zoom' | 'output';
-// Zoom and a chunk's own window have no workbench around them.
-const view = (document.body.dataset.view ?? 'workbench') as 'workbench' | 'zoom' | 'output';
+// The whole workbench, a view of a file, one pane by its name, or a window of its own.
+const view = document.body.dataset.view ?? 'workbench';
 // VS Code's settings under editor and terminal.integrated, with their own names.
 type Typography = {
   lineHeight: number;
@@ -50,8 +50,8 @@ type Message =
   | {type: 'terminal'; id: string; warning?: string; reason?: string; bytes?: Bytes}
   | {type: 'clipboard'; png?: Bytes; error?: string}
   | {type: 'plot'; view?: string; keep?: boolean; png?: Bytes | string}
+  | {type: 'typing'}
   | {type: 'chunkPlot'; png?: Bytes | string}
-  | {type: 'file'; image?: Bytes | string; mime?: string}
   | {type: 'state'; session?: string}
   | ({type: 'typography'} & Typography);
 
@@ -62,14 +62,138 @@ declare global {
     r4vsSend(message: unknown): void;
     r4vsCopy(message: unknown): void;
     r4vsTerminal(): Promise<void>;
+    r4vsFind(
+      pattern: string,
+      fallback: string | undefined,
+      ignoreCase: boolean,
+      perLine: boolean,
+      expectedLen: number
+    ): {ranges: Uint32Array; empty: boolean} | null | undefined;
+    r4vsFindGroups(
+      pattern: string,
+      fallback: string | undefined,
+      ignoreCase: boolean,
+      perLine: boolean,
+      expectedLen: number,
+      ranges: Uint32Array
+    ): string[][] | null;
   }
 }
 
 const host = acquireVsCodeApi();
 const el = (id: string) => document.getElementById(id)!;
-const imageUrl = (bytes: Bytes, type = 'image/png') => URL.createObjectURL(new Blob([bytes], {type}));
+const imageUrl = (bytes: Bytes) => URL.createObjectURL(new Blob([bytes], {type: 'image/png'}));
 const text = (error: unknown) => (error instanceof Error ? error.message : String(error));
 window.r4vsSend = message => host.postMessage(message);
+
+function compileFind(pattern: string, fallback: string | undefined, ignoreCase: boolean): RegExp | null {
+  const ci = ignoreCase ? 'i' : '';
+  try {
+    return new RegExp(pattern, 'gmu' + ci);
+  } catch {
+    if (fallback === undefined) return null;
+    try {
+      return new RegExp(fallback, 'gm' + ci);
+    } catch {
+      return null;
+    }
+  }
+}
+
+const splitsSurrogate = (s: string, i: number) =>
+  i > 0 && i < s.length && (s.charCodeAt(i - 1) & 0xfc00) === 0xd800 && (s.charCodeAt(i) & 0xfc00) === 0xdc00;
+
+function scanRegex(
+  re: RegExp,
+  text: string,
+  perLine: boolean,
+  from: number,
+  limit: number,
+  onMatch: (start: number, end: number, match: RegExpExecArray) => boolean | void
+): boolean {
+  let empty = false;
+  const unicode = re.unicode;
+  const scanSlice = (base: number, slice: string): boolean => {
+    re.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(slice)) !== null) {
+      const start = match.index;
+      const len = match[0].length;
+      const end = start + len;
+      if (len === 0) {
+        if (!splitsSurrogate(slice, start)) empty = true;
+        const step = unicode && (slice.codePointAt(start) ?? 0) > 0xffff ? 2 : 1;
+        if (start + step > slice.length) break;
+        re.lastIndex = start + step;
+        continue;
+      }
+      if (!unicode) {
+        if (splitsSurrogate(slice, start) || splitsSurrogate(slice, end)) {
+          re.lastIndex = start + 1;
+          continue;
+        }
+        let broken = false;
+        for (let i = 1; i < match.length; i++) {
+          const group = match[i];
+          if (group !== undefined && !group.isWellFormed()) {
+            broken = true;
+            break;
+          }
+        }
+        if (broken) continue;
+      }
+      if (onMatch(base + start, base + end, match) === false) return false;
+    }
+    return true;
+  };
+  if (!perLine) {
+    scanSlice(0, text);
+    return empty;
+  }
+  let pos = from;
+  while (pos <= limit) {
+    const nl = text.indexOf('\n', pos);
+    const end = nl < 0 ? text.length : nl;
+    if (!scanSlice(pos, text.slice(pos, end))) break;
+    if (nl < 0) break;
+    pos = nl + 1;
+  }
+  return empty;
+}
+
+window.r4vsFind = (pattern, fallback, ignoreCase, perLine, expectedLen) => {
+  const re = compileFind(pattern, fallback, ignoreCase);
+  if (!re) return null;
+  const text = (el('script') as HTMLTextAreaElement).value;
+  if (text.length !== expectedLen) return undefined;
+  const out: number[] = [];
+  const empty = scanRegex(re, text, perLine, 0, text.length, (start, end) => {
+    out.push(start, end);
+  });
+  return {ranges: new Uint32Array(out), empty};
+};
+
+window.r4vsFindGroups = (pattern, fallback, ignoreCase, perLine, expectedLen, ranges) => {
+  const re = compileFind(pattern, fallback, ignoreCase);
+  if (!re || ranges.length === 0) return null;
+  const text = (el('script') as HTMLTextAreaElement).value;
+  if (text.length !== expectedLen) return null;
+  const from = perLine ? (ranges[0]! === 0 ? 0 : text.lastIndexOf('\n', ranges[0]! - 1) + 1) : 0;
+  const limit = perLine ? ranges[ranges.length - 1]! : text.length;
+  const out: string[][] = [];
+  let cursor = 0;
+  scanRegex(re, text, perLine, from, limit, (start, end, match) => {
+    const wantStart = ranges[cursor]!;
+    const wantEnd = ranges[cursor + 1]!;
+    if (wantStart < start || (wantStart === start && wantEnd < end)) return false;
+    if (wantStart === start && wantEnd === end) {
+      out.push(Array.from(match, g => g ?? ''));
+      cursor += 2;
+      if (cursor >= ranges.length) return false;
+    }
+  });
+  return out;
+};
 // The browser allows a clipboard write only during the click, so it starts now with an image
 // the host delivers later. Rust shows the outcome.
 let copying: {resolve(png: Blob): void; reject(error: Error): void} | undefined;
@@ -87,7 +211,6 @@ let terminal: {term: Terminal; id: string; send: Send; theme(): void; close(): v
 let opening = false;
 // One object URL per plot view. The pane, Zoom and the export preview show different sizes.
 const plotUrls = new Map<string, string>();
-let fileUrl: string | undefined;
 const info = (message: string, restart = false) => {
   const bar = el('terminal-info');
   bar.hidden = !message;
@@ -99,7 +222,7 @@ const mac = /Mac/.test(navigator.platform);
 let typography: Typography | undefined;
 // VS Code's own rule: 0 follows the font size, below 8 is a factor and the rest is pixels.
 function typeset() {
-  if (!typography || view !== 'workbench') return;
+  if (!typography || !['workbench', 'source', 'console', 'terminal'].includes(view)) return;
   const {lineHeight, letterSpacing, tabSize, lineNumbers, cursorStyle, cursorBlinking, cursorWidth} = typography;
   const {wordWrap, wordWrapColumn} = typography;
   const style = document.documentElement.style;
@@ -125,7 +248,7 @@ function typeset() {
 // The font also follows a VS Code zoom or theme change, which only shows in the computed style.
 let fonts = '';
 function refit(force = false) {
-  if (view !== 'workbench') return;
+  if (view !== 'workbench' && view !== 'source') return;
   const {font} = getComputedStyle(el('script'));
   if (!force && font === fonts) return;
   fonts = font;
@@ -175,8 +298,9 @@ window.r4vsTerminal = async () => {
       import('../node_modules/@xterm/xterm/lib/xterm.mjs'),
       import('../node_modules/@xterm/addon-fit/lib/addon-fit.mjs')
     ]);
-    if (session !== target || !screen.checkVisibility({visibilityProperty: true}))
-      return info('Terminal was not started.', true);
+    if (session !== target) return info('Terminal was not started.', true);
+    if (el('terminal').hidden) return info('');
+    if (!screen.checkVisibility({visibilityProperty: true})) return info('Terminal was not started.', true);
     const id = crypto.randomUUID();
     const send: Send = (action, options) =>
       host.postMessage({type: 'terminal', id, session: target, action, ...options});
@@ -252,6 +376,10 @@ function onMessage({data}: MessageEvent<Message>) {
     }
     return;
   }
+  if (data.type === 'typing') {
+    if (document.hasFocus()) host.postMessage({type: 'typing'});
+    return;
+  }
   if (data.type === 'plot') {
     const pane = data.view ?? 'pane';
     // keep marks the image already shown as stale without sending its bytes again.
@@ -267,12 +395,6 @@ function onMessage({data}: MessageEvent<Message>) {
     }
   }
   if (data.type === 'chunkPlot' && typeof data.png === 'object') data.png = imageUrl(data.png);
-  // A file tab keeps its last image while it loads or fails.
-  if (data.type === 'file' && typeof data.image === 'object') {
-    if (fileUrl) URL.revokeObjectURL(fileUrl);
-    fileUrl = imageUrl(data.image, data.mime);
-  }
-  if (data.type === 'file') data.image = fileUrl;
   if (data.type === 'state') {
     if (terminal && session !== data.session) {
       terminal.send('close');
@@ -299,27 +421,41 @@ try {
     new ResizeObserver(() => plot_resized('zoom')).observe(el('zoom-view'));
   } else {
     mount();
-    new ResizeObserver(grid_resized).observe(el('grid'));
-    // Rust shows the new width at once. The field, which nobody sees, follows when the drag rests.
-    let rest: number | undefined;
-    new ResizeObserver(() => {
-      source_resized();
-      clearTimeout(rest);
-      rest = window.setTimeout(source_settled, 150);
-    }).observe(el('source-sheet'));
-    new ResizeObserver(() => plot_resized('pane')).observe(el('plot-canvas'));
-    el('restart-terminal').onclick = window.r4vsTerminal;
+    if (view === 'workbench' || view === 'data') new ResizeObserver(grid_resized).observe(el('grid'));
+    if (view === 'workbench' || view === 'source') {
+      // Rust shows the new width at once. The field, which nobody sees, follows when the drag rests.
+      let rest: number | undefined;
+      new ResizeObserver(() => {
+        source_resized();
+        clearTimeout(rest);
+        rest = window.setTimeout(source_settled, 150);
+      }).observe(el('source-sheet'));
+      if (view === 'source') plot_resized('output');
+    }
+    if (view === 'workbench' || view === 'plots')
+      new ResizeObserver(() => plot_resized('pane')).observe(el('plot-canvas'));
+    if (view === 'workbench' || view === 'terminal') el('restart-terminal').onclick = window.r4vsTerminal;
   }
   // VS Code changes body classes and theme variables when the color theme changes.
   // Plots draw in the editor colours, so a theme change redraws them.
-  const plots: PlotView = view === 'workbench' ? 'pane' : view;
-  const recolor = new MutationObserver(() => {
-    refit();
-    plot_resized(plots);
-  });
-  for (const node of [document.documentElement, document.body])
-    recolor.observe(node, {attributes: true, attributeFilter: ['class', 'style']});
+  const plots: PlotView | undefined =
+    view === 'workbench' || view === 'plots'
+      ? 'pane'
+      : view === 'source' || view === 'output'
+        ? 'output'
+        : view === 'zoom'
+          ? 'zoom'
+          : undefined;
+  if (plots || view === 'source') {
+    const recolor = new MutationObserver(() => {
+      refit();
+      if (plots) plot_resized(plots);
+    });
+    for (const node of [document.documentElement, document.body])
+      recolor.observe(node, {attributes: true, attributeFilter: ['class', 'style']});
+  }
   window.addEventListener('message', onMessage);
+  window.addEventListener('blur', () => host.postMessage({type: 'left'}));
   host.postMessage({type: 'ready'});
 } catch (error) {
   document.body.textContent = 'Could not load the R4VS workbench. Rebuild the extension and reopen this editor.';

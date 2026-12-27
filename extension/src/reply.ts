@@ -4,7 +4,10 @@ export const protocolVersion = 2;
 
 type DebugScope = {
   frame: number;
-  frames: {name: string; line: number | null}[];
+  /** The file and lines each frame has reached, or null where R knows of none. */
+  frames: {name: string; path: string | null; line: number | null; end: number | null}[];
+  /** The code of the selected frame as R read it, to tell whether the editor still shows it. */
+  here: {start: number; text: string} | null;
   objects: {name: string; kind: string; sample: string | null}[];
 };
 
@@ -16,9 +19,19 @@ export type Reply = {
   session: string;
   origin?: 'user' | 'agent';
   // interrupt is empty when R can be interrupted, otherwise the reason it cannot.
-  ready?: {pid: number; version: string; interrupt?: string; wd?: string; home?: string};
+  ready?: {
+    pid: number;
+    version: string;
+    embedded?: boolean;
+    interrupt?: string;
+    wd?: string;
+    home?: string;
+    searchPath?: string[];
+  };
   readCapacity?: number;
   rejected?: string;
+  // Refused only because R was busy.
+  busy?: true;
   continuation?: boolean;
   cancelled?: boolean;
   running?: true;
@@ -32,6 +45,8 @@ export type Reply = {
   marks?: Mark[];
   scope?: DebugScope;
   question?: string;
+  hostCall?: number;
+  payload?: {method: string; args?: Record<string, unknown>};
   turn?: boolean;
   output: string;
   tableText?: string;
@@ -62,6 +77,7 @@ class TableFrame {
       this.last = part[part.length - 1]!;
     }
     this.bytes += part.length;
+    if (!part.length && !final) return;
     if (final && !this.buffer) {
       this.text = this.decoder.decode(part);
       return;
@@ -140,6 +156,9 @@ export async function* readReplies(input: AsyncIterable<Buffer>): AsyncGenerator
   }
 }
 
+/** R was busy. The same request can succeed later. */
+export class BusyError extends Error {}
+
 // Only Rust parses the complete table. Verify the promised UTF-8 bytes before
 // exposing any of it.
 export function parseReply(header: string, table?: TableFrame): Reply {
@@ -156,6 +175,7 @@ export function parseReply(header: string, table?: TableFrame): Reply {
     'result',
     'running',
     'prompt',
+    'hostCall',
     'accepted',
     'interrupting'
   ];
@@ -165,6 +185,9 @@ export function parseReply(header: string, table?: TableFrame): Reply {
     ('running' in reply && reply.running !== true) ||
     ('accepted' in reply && reply.accepted !== true) ||
     ('interrupting' in reply && !token(reply.interrupting)) ||
+    ('hostCall' in reply
+      ? !token(reply.hostCall) || !reply.payload || typeof reply.payload.method !== 'string'
+      : 'payload' in reply) ||
     (reply.running || 'prompt' in reply ? !token(reply.owner) : 'owner' in reply) ||
     ('prompt' in reply
       ? !token(reply.prompt) || !['code', 'input', 'debug'].includes(reply.kind) || typeof reply.question !== 'string'
@@ -173,6 +196,7 @@ export function parseReply(header: string, table?: TableFrame): Reply {
     ('continuation' in reply && typeof reply.continuation !== 'boolean') ||
     ('cancelled' in reply && reply.cancelled !== true) ||
     ('turn' in reply && reply.turn !== true) ||
+    ('busy' in reply && (reply.busy !== true || !('rejected' in reply))) ||
     ('rejected' in reply && (typeof reply.rejected !== 'string' || !reply.rejected))
   )
     throw new Error('Invalid R reply.');
@@ -194,8 +218,13 @@ export function parseReply(header: string, table?: TableFrame): Reply {
       scope.frame > scope.frames.length ||
       !Array.isArray(scope.objects) ||
       !scope.frames.every(
-        f => typeof f?.name === 'string' && (f.line === null || token(f.line)) && Object.keys(f).length === 2
+        f =>
+          typeof f?.name === 'string' &&
+          (f.path === null || typeof f.path === 'string') &&
+          (f.line === null ? f.end === null : token(f.line) && token(f.end!) && f.end! >= f.line) &&
+          Object.keys(f).length === 4
       ) ||
+      (scope.here !== null && (!token(scope.here?.start) || typeof scope.here.text !== 'string')) ||
       !scope.objects.every(
         o =>
           typeof o?.name === 'string' &&
@@ -223,6 +252,7 @@ export function parseReply(header: string, table?: TableFrame): Reply {
       typeof reply.ready?.version !== 'string' ||
       !Number.isSafeInteger(reply.ready.pid) ||
       reply.ready.pid < 1 ||
+      (reply.ready.embedded !== undefined && typeof reply.ready.embedded !== 'boolean') ||
       !Number.isSafeInteger(reply.readCapacity) ||
       reply.readCapacity < 1
     )

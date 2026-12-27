@@ -54,6 +54,7 @@ pub(super) struct Field {
 /// The form the user has open, for one saved version of the report.
 #[derive(Deserialize)]
 pub(super) struct Form {
+    id: u32,
     version: u32,
     fields: Vec<Field>,
     // What the user chose last time.
@@ -318,7 +319,7 @@ pub(super) fn close() {
 /// The file the user picked for one field.
 #[derive(Deserialize)]
 pub(super) struct Picked {
-    version: u32,
+    id: u32,
     index: usize,
     path: String,
 }
@@ -327,7 +328,7 @@ pub(super) fn picked(ui: &Ui, picked: Picked) {
     let open = ui
         .form
         .as_ref()
-        .filter(|form| form.version == picked.version)
+        .filter(|form| form.id == picked.id && form.version == ui.version && !ui.pending)
         .and_then(|form| form.fields.get(picked.index));
     if open.is_some_and(|field| field.input == "file") {
         let id = format!("parameter-{}", picked.index);
@@ -355,7 +356,7 @@ fn knit() {
         return;
     }
     let mut wrong = None;
-    let Some((version, values)) = UI.with_borrow(|ui| {
+    let Some((id, values)) = UI.with_borrow(|ui| {
         let form = ui.form.as_ref()?;
         let mut values = Vec::new();
         for (index, field) in form.fields.iter().enumerate() {
@@ -381,7 +382,7 @@ fn knit() {
                 }
             }
         }
-        Some((form.version, values))
+        Some((form.id, values))
     }) else {
         if let Some((index, label, date)) = wrong {
             refuse(&match date {
@@ -398,7 +399,7 @@ fn knit() {
     select("viewer");
     send(Action::Knit {
         action: &format,
-        version,
+        id,
         values,
     });
 }
@@ -409,19 +410,23 @@ pub(super) fn mount() {
     let fields = el("parameter-fields");
     listen(&fields, "click", |e: MouseEvent| {
         if let Some(index) = row_index(&e, "data-browse")
-            && let Some(version) = UI.with_borrow(|ui| ui.form.as_ref().map(|form| form.version))
+            && let Some(id) = UI.with_borrow(|ui| ui.form.as_ref().map(|form| form.id))
         {
-            send(Action::Browse { version, index });
+            send(Action::Browse { id, index });
         }
     });
+    prevent_number_wheel(&fields);
     listen(&fields, "input", |e: web_sys::Event| {
-        let input: HtmlInputElement = e.target().unwrap().unchecked_into();
-        if input.type_() == "range" {
-            let shown = input.next_element_sibling().unwrap();
+        if let Some(input) = e
+            .target()
+            .and_then(|t| t.dyn_into::<HtmlInputElement>().ok())
+            && input.type_() == "range"
+            && let Some(shown) = input.next_element_sibling()
+        {
             shown.set_text_content(Some(&input.value()));
         }
     });
-    listen(&el("parameter-fields"), "keydown", |e: KeyboardEvent| {
+    listen(&fields, "keydown", |e: KeyboardEvent| {
         let target: web_sys::Element = e.target().unwrap().unchecked_into();
         if e.key() == "Enter"
             && !e.is_composing()

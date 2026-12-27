@@ -10,10 +10,11 @@ local({
   out <- tryCatch(
     {
       envir <- new.env(parent = globalenv())
-      # The report's own parameters, as render() gives them to the code. Only
-      # blank lines and R4VS's marker can stand before the front matter.
-      front <- which(!trimws(doc) %in% c("", Sys.getenv("R4VS_MARKER")))[1]
-      declared <- if (!is.na(front)) knitr::knit_params(doc[front:length(doc)])
+      # The report's own parameters, as render() gives them to the code.
+      # r4vs_report already isolated the YAML front matter into front.yml before marking chunks.
+      declared <- if (file.exists("front.yml")) {
+        knitr::knit_params(readLines("front.yml", encoding = "UTF-8", warn = FALSE))
+      }
       if (length(declared)) {
         assign("params", lapply(declared, function(param) param$value), envir = envir)
         lockBinding("params", envir)

@@ -39,12 +39,17 @@ enum Command {
         owner: NonZeroU32,
         continuation: Option<u32>,
         source_line: Option<NonZeroU32>,
+        source_path: Option<String>,
     },
     Cancel {
         owner: NonZeroU32,
         cancel: u32,
     },
     Respond(Response),
+    HostReply {
+        #[serde(rename = "hostReply")]
+        host_reply: HostReplyMsg,
+    },
     Interrupt {
         interrupt: u32,
     },
@@ -57,11 +62,34 @@ enum Command {
 impl Command {
     fn is_read(&self) -> bool {
         match self {
-            Self::Query(Query::Forget(_) | Query::Parameters(_)) => false,
-            Self::Query(_) | Self::Table { .. } => true,
+            Self::Query(
+                Query::Forget(_)
+                | Query::Export { .. }
+                | Query::Parameters(_)
+                | Query::Profile { .. }
+                | Query::Breakpoints { .. }
+                | Query::Connections { .. },
+            ) => false,
+            Self::Table { table } => table.export.is_none(),
+            Self::Query(_) => true,
             _ => false,
         }
     }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ImportScope {
+    Plan,
+    Preview,
+    All,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ProjectFile {
+    path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
 }
 
 // R answers these as they are.
@@ -69,6 +97,24 @@ impl Command {
 #[serde(rename_all = "lowercase")]
 enum Query {
     Packages {},
+    Description {
+        text: String,
+    },
+    Project {
+        files: Vec<ProjectFile>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symbol: Option<String>,
+    },
+    #[serde(rename = "packageNames")]
+    PackageNames(Vec<String>),
+    Breakpoints {
+        path: String,
+        lines: Vec<NonZeroU32>,
+    },
+    Outdated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repos: Option<String>,
+    },
     Reference {
         package: String,
         topic: String,
@@ -76,10 +122,58 @@ enum Query {
     Object {
         name: String,
         limit: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        env: Option<String>,
+    },
+    Env {
+        name: String,
+    },
+    #[serde(rename = "importPreview")]
+    ImportPreview {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<ImportScope>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        header: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skip: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sheet: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<bool>,
+        #[serde(default, rename = "colTypes", skip_serializing_if = "Option::is_none")]
+        col_types: Option<std::collections::BTreeMap<String, String>>,
+    },
+    Connections {
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        table: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        driver: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, rename = "codeOnly", skip_serializing_if = "Option::is_none")]
+        code_only: Option<bool>,
     },
     Help {
+        #[serde(default)]
         topic: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         package: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vignette: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        text: bool,
     },
     // Replay a recorded plot in R memory at the requested pixel size. Only the
     // pane's size becomes the size of the next new plot.
@@ -94,7 +188,7 @@ enum Query {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         colors: Option<[u32; 2]>,
     },
-    // Write a recorded plot directly to a user-selected file.
+    // Rust chooses the temporary device path. The caller supplies only the destination.
     Export {
         plot: String,
         format: ImageFormat,
@@ -102,8 +196,41 @@ enum Query {
         height: u32,
         scale: f64,
         path: String,
+        #[serde(skip_deserializing)]
+        staging: String,
     },
     Forget(PlotRemoval),
+    Profile {
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interval: Option<f64>,
+    },
+    Format {
+        code: String,
+        mode: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        indent: Option<u8>,
+        #[serde(
+            default,
+            rename = "baseIndent",
+            skip_serializing_if = "Option::is_none"
+        )]
+        base_indent: Option<String>,
+        #[serde(default, rename = "firstLine", skip_serializing_if = "Option::is_none")]
+        first_line: Option<usize>,
+        #[serde(default, rename = "lastLine", skip_serializing_if = "Option::is_none")]
+        last_line: Option<usize>,
+    },
+    #[serde(rename = "renvStatus")]
+    RenvStatus {
+        project: String,
+        #[serde(default, rename = "resolveOnly")]
+        resolve_only: bool,
+    },
+    Diagnostics {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        packages: Vec<String>,
+    },
     // The front matter of a report, whose params R defines before code from the report runs.
     Parameters(String),
 }
@@ -173,6 +300,9 @@ impl<'de: 'a, 'a> Deserialize<'de> for EncodedText<'a> {
 struct Object<'a> {
     #[serde(borrow)]
     name: EncodedText<'a>,
+    // The name as R code, only when R does not read it bare.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<EncodedText<'a>>,
     #[serde(borrow)]
     kind: EncodedText<'a>,
     rows: Option<usize>,
@@ -183,6 +313,14 @@ struct Object<'a> {
     sample: Option<EncodedText<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     length: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    s4: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dbi: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<bool>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -196,6 +334,10 @@ struct Snapshot<'a> {
     cpu_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     attached: Option<Vec<EncodedText<'a>>>,
+    #[serde(rename = "searchPath", skip_serializing_if = "Option::is_none")]
+    search_path: Option<Vec<EncodedText<'a>>>,
+    #[serde(borrow, skip_serializing_if = "Option::is_none")]
+    layers: Option<Vec<EncodedText<'a>>>,
     error: Option<EncodedText<'a>>,
     plot: Option<EncodedText<'a>>,
     // Earlier pages of the same run. R records them, but only `plot` has an image.
@@ -203,6 +345,16 @@ struct Snapshot<'a> {
     pages: Option<Vec<EncodedText<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     packages: Option<&'a RawValue>,
+    #[serde(rename = "packageName", skip_serializing_if = "Option::is_none")]
+    package_name: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    breakpoints: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outdated: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    env: Option<&'a RawValue>,
+    #[serde(rename = "importPreview", skip_serializing_if = "Option::is_none")]
+    import_preview: Option<&'a RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reference: Option<&'a RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -217,6 +369,18 @@ struct Snapshot<'a> {
     render: Option<&'a RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     exported: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    formatted: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<&'a RawValue>,
+    #[serde(rename = "renvStatus", skip_serializing_if = "Option::is_none")]
+    renv_status: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connections: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostics: Option<&'a RawValue>,
     // R's working directory after code ran. Empty when R could not read it.
     #[serde(skip_serializing_if = "Option::is_none")]
     wd: Option<EncodedText<'a>>,
@@ -273,6 +437,7 @@ fn unmark<'a>(text: Cow<'a, str>, marker: &str) -> (Cow<'a, str>, Vec<Mark>) {
 enum Event {
     Request(Vec<u8>),
     Callback(Callback, String, Vec<u8>),
+    HostCall(Vec<u8>),
     Reply {
         bytes: Vec<u8>,
         output: usize,
@@ -282,6 +447,17 @@ enum Event {
     },
     Failed(io::Error),
     Closed,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostReplyMsg {
+    call: u32,
+    ok: bool,
+    #[serde(default)]
+    value: Option<serde_json::Value>,
+    #[serde(default)]
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -300,6 +476,8 @@ struct Response {
 struct DebugScope {
     frame: NonZeroU32,
     frames: Vec<Box<RawValue>>,
+    // The selected function's own text, which tells whether the editor still holds it.
+    here: Option<Box<RawValue>>,
     objects: Box<RawValue>,
 }
 
@@ -441,17 +619,19 @@ fn replies(
             callback.and_then(|prefix| bytes[start..].strip_prefix(prefix.as_bytes()))
         {
             let event: Callback = serde_json::from_slice(header)?;
-            let mut question = String::new();
+            let mut raw = Vec::new();
             if start == 0
                 || !header.ends_with(b"\n")
                 || reader
                     .by_ref()
                     .take(event.size as u64)
-                    .read_to_string(&mut question)?
+                    .read_to_end(&mut raw)?
                     != event.size
             {
                 return Err(io::Error::other("Incomplete R callback"));
             }
+            let question = String::from_utf8(raw)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
             // Drop only the probe's framing LF. Keep all preceding output.
             bytes.truncate(start - 1);
             // Move each completed segment once. The host retains it for the final Console entry.
@@ -461,6 +641,27 @@ fn replies(
                 Vec::new()
             };
             if tx.send(Event::Callback(event, question, output)).is_err() {
+                return Ok(());
+            }
+            continue;
+        }
+        if bytes[start..].starts_with(marker) && bytes.get(start + marker.len()) == Some(&b'H') {
+            if bytes.last() != Some(&b'\n') {
+                return Err(io::Error::other("Incomplete R hostCall frame"));
+            }
+            let payload_start = start + marker.len() + 1;
+            let ending = if bytes.ends_with(b"\r\n") {
+                &b"\r\n"[..]
+            } else {
+                &b"\n"[..]
+            };
+            let payload = bytes[payload_start..bytes.len() - ending.len()].to_vec();
+            let keep = bytes[..start]
+                .strip_suffix(ending)
+                .unwrap_or(&bytes[..start])
+                .len();
+            bytes.truncate(keep);
+            if tx.send(Event::HostCall(payload)).is_err() {
                 return Ok(());
             }
             continue;
@@ -508,6 +709,7 @@ struct Flight {
     request: u32,
     origin: Origin,
     interrupted: bool,
+    host_calls: bool,
 }
 
 struct Session<'a, W> {
@@ -526,6 +728,8 @@ struct Session<'a, W> {
     marker: &'a str,
     last_request: u32,
     reading: bool,
+    host_call_seq: u32,
+    pending_host_call: Option<u32>,
     waiting: VecDeque<(u32, Origin, Command)>,
 }
 
@@ -604,6 +808,8 @@ impl<W: Write> Session<'_, W> {
             continuation: Option<u32>,
             #[serde(rename = "sourceLine")]
             source_line: Option<NonZeroU32>,
+            #[serde(rename = "sourcePath")]
+            source_path: Option<String>,
         }
         let request: Request = serde_json::from_slice(&frame)?;
         if request.v != VERSION || request.session != self.id || request.id <= self.last_request {
@@ -646,6 +852,7 @@ impl<W: Write> Session<'_, W> {
             owner,
             continuation,
             source_line,
+            source_path,
         }) = serde_json::from_str(raw)
         {
             // The original escaped code and its starting line reach R. Routing stays here.
@@ -658,6 +865,7 @@ impl<W: Write> Session<'_, W> {
                 owner,
                 continuation,
                 source_line,
+                source_path,
             }
         } else if pane.is_none()
             && let Ok(command) = serde_json::from_str(raw)
@@ -681,7 +889,7 @@ impl<W: Write> Session<'_, W> {
                         return Ok(Some(request));
                     }
                 }
-                Ok(Event::Reply { .. } | Event::Callback(..)) => {
+                Ok(Event::Reply { .. } | Event::Callback(..) | Event::HostCall(_)) => {
                     return Err(io::Error::other("Unsolicited R reply"));
                 }
                 Ok(Event::Failed(error)) => return Err(error),
@@ -693,7 +901,7 @@ impl<W: Write> Session<'_, W> {
     fn wait<'a, T: Deserialize<'a>>(
         &'a mut self,
         target: Option<(u32, NonZeroU32)>,
-    ) -> io::Result<Option<(T, &'a [u8])>> {
+    ) -> io::Result<Option<(T, &'a [u8], bool)>> {
         let mut active: Option<Execution> = None;
         let mut interrupted_output = Vec::new();
         loop {
@@ -793,12 +1001,85 @@ impl<W: Write> Session<'_, W> {
                         scope: event.scope,
                     })?;
                 }
+                Ok(Event::HostCall(payload)) => {
+                    let Some(flight) = self.flight.as_ref().filter(|flight| flight.host_calls)
+                    else {
+                        // A plot replay or DBI method can invoke rstudioapi. R is
+                        // waiting for an RPC reply, even for an unapproved query.
+                        serde_json::to_writer(
+                            &mut self.input,
+                            &json!({
+                                "ok": false, "error": "rstudioapi is unavailable during an R query."
+                            }),
+                        )?;
+                        writeln!(self.input)?;
+                        self.input.flush()?;
+                        continue;
+                    };
+                    if self.pending_host_call.is_some() {
+                        return Err(io::Error::other("Unexpected R hostCall"));
+                    }
+                    let raw: Box<RawValue> = serde_json::from_slice(&payload)?;
+                    self.host_call_seq = self
+                        .host_call_seq
+                        .checked_add(1)
+                        .ok_or_else(|| io::Error::other("R hostCall counter exhausted"))?;
+                    let call_id = self.host_call_seq;
+                    self.pending_host_call = Some(call_id);
+                    #[derive(Serialize)]
+                    struct HostCallOut<'a> {
+                        v: u8,
+                        session: &'a str,
+                        id: u32,
+                        origin: Origin,
+                        #[serde(rename = "hostCall")]
+                        host_call: u32,
+                        payload: &'a RawValue,
+                    }
+                    control(HostCallOut {
+                        v: VERSION,
+                        session: self.id,
+                        id: flight.request,
+                        origin: flight.origin,
+                        host_call: call_id,
+                        payload: raw.as_ref(),
+                    })?;
+                }
                 Ok(Event::Request(request)) => {
                     let Some((id, origin, command)) = self.accept(request)? else {
                         continue;
                     };
                     if let Command::Interrupt { interrupt } = command {
                         self.interrupt(id, origin, interrupt)?;
+                        continue;
+                    }
+                    if let Command::HostReply { host_reply } = command {
+                        if self.pending_host_call != Some(host_reply.call) {
+                            self.reject(id, "Stale or unexpected hostReply")?;
+                            continue;
+                        }
+                        self.pending_host_call = None;
+                        #[derive(Serialize)]
+                        struct WireHostReply<'a> {
+                            ok: bool,
+                            #[serde(skip_serializing_if = "Option::is_none")]
+                            value: Option<&'a serde_json::Value>,
+                            #[serde(skip_serializing_if = "Option::is_none")]
+                            error: Option<&'a str>,
+                        }
+                        serde_json::to_writer(
+                            &mut self.input,
+                            &WireHostReply {
+                                ok: host_reply.ok,
+                                value: host_reply.value.as_ref(),
+                                error: host_reply.error.as_deref(),
+                            },
+                        )?;
+                        // Do not increment self.lines: session.R only advances its interrupt counter
+                        // at the top-level command loop, not inside host_rpc's readLines().
+                        writeln!(self.input)?;
+                        self.input.flush()?;
+                        control(json!({"v":VERSION,"session":self.id,"id":id,"accepted":true}))?;
                         continue;
                     }
                     if let Command::Respond(reply) = command {
@@ -828,7 +1109,9 @@ impl<W: Write> Session<'_, W> {
                     {
                         self.waiting.push_back((id, origin, command));
                     } else {
-                        self.reject(id, "R is busy")?;
+                        control(json!({
+                            "v":VERSION,"session":self.id,"id":id,"rejected":"R is busy","busy":true
+                        }))?;
                     }
                 }
                 Ok(Event::Reply {
@@ -837,7 +1120,9 @@ impl<W: Write> Session<'_, W> {
                     body,
                     image,
                 }) => {
-                    if active.is_some_and(|exec| exec.capacity.is_some()) {
+                    if active.is_some_and(|exec| exec.capacity.is_some())
+                        || self.pending_host_call.is_some()
+                    {
                         return Err(io::Error::other("R replied during an unanswered prompt"));
                     }
                     let prefix = interrupted_output.len();
@@ -851,6 +1136,9 @@ impl<W: Write> Session<'_, W> {
                     return Ok(Some((
                         serde_json::from_slice(&self.frame[prefix + body..self.image])?,
                         &self.frame[..prefix + output],
+                        self.flight
+                            .as_ref()
+                            .is_some_and(|flight| flight.interrupted),
                     )));
                 }
                 Ok(Event::Failed(error)) => return Err(error),
@@ -859,7 +1147,7 @@ impl<W: Write> Session<'_, W> {
         }
     }
 
-    fn ask(&mut self, command: &impl Serialize) -> io::Result<Option<(Snapshot<'_>, &[u8])>> {
+    fn ask(&mut self, command: &impl Serialize) -> io::Result<Option<(Snapshot<'_>, &[u8], bool)>> {
         serde_json::to_writer(&mut self.input, command)?;
         self.flush_request()?;
         self.wait(None)
@@ -893,9 +1181,13 @@ fn supervise(
         marker,
         last_request: 0,
         reading: false,
+        host_call_seq: 0,
+        pending_host_call: None,
         waiting: VecDeque::new(),
     };
-    let Some((info, _)) = session.wait::<serde_json::Map<String, serde_json::Value>>(None)? else {
+    let Some((mut info, _, _)) =
+        session.wait::<serde_json::Map<String, serde_json::Value>>(None)?
+    else {
         return Ok(());
     };
     // The viewer library made its end of the channel before R reported ready.
@@ -907,15 +1199,21 @@ fn supervise(
         Some(problem) => Err(problem.to_owned()),
         None => Err("R did not report an interrupt channel".to_owned()),
     };
+    if session.callbacks.is_some() {
+        info.insert("embedded".to_owned(), serde_json::Value::Bool(true));
+    }
     control(json!({"v":VERSION,"session":id,"ready":info,"readCapacity":READ_CAPACITY}))?;
 
     let mut prompt = None;
-    while let Some((request_id, origin, command)) = session.next()? {
+    while let Some((request_id, origin, mut command)) = session.next()? {
+        let mut export = None;
         session.reading = command.is_read();
+        let host_calls = matches!(command, Command::Code { .. } | Command::Console { .. });
         let flight = || Flight {
             request: request_id,
             origin,
             interrupted: false,
+            host_calls,
         };
         // A Console line must first receive its boolean parse reply. An interrupt
         // snapshot in place of that reply would break the session protocol.
@@ -923,10 +1221,10 @@ fn supervise(
         session.flight = (session.reading
             || matches!(
                 command,
-                Command::Code { .. } | Command::Query(Query::Parameters(_))
+                Command::Code { .. } | Command::Query(Query::Parameters(_) | Query::Export { .. })
             ))
         .then(flight);
-        let reply = match &command {
+        let reply = match &mut command {
             Command::Console {
                 frame,
                 start,
@@ -934,6 +1232,7 @@ fn supervise(
                 owner,
                 continuation,
                 source_line,
+                source_path,
             } => {
                 if !matches!(origin, Origin::User)
                     || (source_line.is_some()
@@ -944,7 +1243,9 @@ fn supervise(
                     continue;
                 }
                 if let Some(line) = source_line {
-                    write!(session.input, r#"{{"sourceLine":{line},"source":"#)?;
+                    write!(session.input, r#"{{"sourceLine":{line},"sourcePath":"#)?;
+                    serde_json::to_writer(&mut session.input, source_path)?;
+                    session.input.write_all(br#","source":"#)?;
                 } else {
                     session.input.write_all(br#"{"console":"#)?;
                 }
@@ -955,7 +1256,7 @@ fn supervise(
                 }
                 session.input.write_all(b"}")?;
                 session.flush_request()?;
-                let Some((more, _)) = session.wait::<Option<bool>>(None)? else {
+                let Some((more, _, _)) = session.wait::<Option<bool>>(None)? else {
                     break;
                 };
                 let Some(more) = more else {
@@ -975,6 +1276,10 @@ fn supervise(
             }
             Command::Respond(_) => {
                 session.reject(request_id, "No matching manual R execution")?;
+                continue;
+            }
+            Command::HostReply { .. } => {
+                session.reject(request_id, "No active hostCall")?;
                 continue;
             }
             Command::Interrupt { .. } => {
@@ -1015,12 +1320,43 @@ fn supervise(
                 session.flush_request()?;
                 session.wait(None)?
             }
-            Command::Query(query) => session.ask(query)?,
+            Command::Query(query) => {
+                if let Query::Export { path, staging, .. } = query {
+                    let destination = std::path::Path::new(path);
+                    if !destination.is_absolute() {
+                        session.reject(request_id, "Choose an absolute path for plot export.")?;
+                        continue;
+                    }
+                    let (pending, file) = match crate::publish::Pending::create(destination) {
+                        Ok(pair) => pair,
+                        Err(error) => {
+                            session.reject(request_id, &error.to_string())?;
+                            continue;
+                        }
+                    };
+                    drop(file);
+                    *staging = pending.path().to_string_lossy().into_owned();
+                    export = Some(pending);
+                }
+                session.ask(query)?
+            }
             Command::Table { table } => session.ask(&Ask::Table(table))?,
         };
-        let Some((mut result, output)) = reply else {
+        let Some((mut result, output, interrupted)) = reply else {
             break;
         };
+        if export.is_some() && interrupted {
+            result.exported = None;
+            result.error = Some(serde_json::from_str(r#""Interrupted""#)?);
+        }
+        if let Some(pending) = export
+            && result.error.is_none()
+            && result.exported.is_some()
+            && let Err(error) = pending.publish()
+        {
+            session.reject(request_id, &error.to_string())?;
+            continue;
+        }
         let image = result.image;
         {
             // A full read is already model text. Keep it separate from host-only
@@ -1108,7 +1444,20 @@ fn test_session(events: Receiver<Event>) -> Session<'static, io::Sink> {
         marker: "marker",
         last_request: 0,
         reading: false,
+        host_call_seq: 0,
+        pending_host_call: None,
         waiting: VecDeque::new(),
+    }
+}
+
+#[test]
+fn file_exports_never_queue_as_reads() {
+    for request in [
+        r#"{"table":{"row":0,"col":0,"down":false,"search":"","filters":[],"export":{"path":"data.csv","format":"csv"}}}"#,
+        r#"{"export":{"plot":"p1","format":"png","width":800,"height":600,"scale":1,"path":"plot.png"}}"#,
+    ] {
+        let command = serde_json::from_str::<Command>(request).unwrap();
+        assert!(!command.is_read());
     }
 }
 
@@ -1135,7 +1484,7 @@ fn interrupted_stop_keeps_undisplayed_output_and_final_reply() {
         assert!(replies(stop.as_bytes(), b"end", Some("cb"), &tx).is_err());
     }
     assert!(replies(&b"after\nend42\n"[..], b"end", Some("cb"), &tx).is_err());
-    let (result, output) = session
+    let (result, output, _) = session
         .wait::<u32>(Some((1, NonZeroU32::MIN)))
         .unwrap()
         .unwrap();
@@ -1336,4 +1685,18 @@ fn marks_leave_the_output_and_count_utf16() {
     // Stop can end a message before its closing mark.
     assert_eq!(unmark("\u{1}Kmhalv".into(), "K").1, [(0, 4, 0)]);
     assert!(matches!(unmark("plain".into(), "K").0, Cow::Borrowed(_)));
+}
+
+#[test]
+fn non_utf8_callback_prompt_does_not_terminate_the_session() {
+    let (tx, rx) = sync_channel(2);
+    let mut wire = b"\ncb{\"epoch\":1,\"capacity\":32,\"size\":4,\"kind\":\"input\"}\n".to_vec();
+    wire.extend_from_slice(b"V\xe6lg");
+    wire.extend_from_slice(b"\nend{\"count\":0}\n");
+    assert!(replies(&wire[..], b"end", Some("cb"), &tx).is_err());
+    let Event::Callback(_, question, _) = rx.try_recv().unwrap() else {
+        panic!("missing callback");
+    };
+    assert_eq!(question, "V\u{fffd}lg");
+    assert!(matches!(rx.try_recv().unwrap(), Event::Reply { .. }));
 }

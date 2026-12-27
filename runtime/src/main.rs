@@ -1,15 +1,16 @@
 #![forbid(unsafe_code)]
 
 mod build;
-mod file;
+mod jobs;
 mod preview;
+mod publish;
 mod session;
 mod shiny;
 mod terminal;
 mod versions;
 mod window;
 
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 use std::process::{self, Child, Stdio};
 
@@ -19,20 +20,19 @@ const HELPER: &str = concat!(include_str!("reference.R"), "\n", include_str!("se
 enum Program {
     Session,
     Shiny,
-    Build(String),
+    Plumber(String),
 }
 
 fn launch(
     executable: &Path,
     scratch: &Path,
     program: &Program,
-    callbacks: Option<(io::PipeReader, &str)>,
-    output: Option<&io::PipeWriter>,
+    callbacks: Option<(io::PipeReader, &str, &Path, &Path)>,
 ) -> io::Result<Child> {
     // R cuts an argument at 10,000 bytes, so the helper follows on standard input.
     let start = match program {
         Program::Shiny => shiny::START.to_owned(),
-        Program::Build(call) => call.clone(),
+        Program::Plumber(_) => shiny::PLUMBER_START.to_owned(),
         Program::Session => format!(
             "local({{
   input <- file('stdin', 'r', encoding = 'UTF-8')
@@ -42,10 +42,26 @@ fn launch(
         ),
     };
     let mut child = process::Command::new(executable);
-    if let Some((pipe, prefix)) = callbacks {
-        // The embedding probe takes a private read handle in slot 2 before
-        // starting R. Ordinary R and Shiny always inherit standard error.
-        child.stderr(pipe).env("R4VS_CALLBACK", prefix);
+    if let Some((pipe, prefix, r_home, lib_dir)) = callbacks {
+        // The embedded R front-end takes a private read handle in slot 2 before
+        // starting R. Ordinary R, Shiny and Plumber always inherit standard error.
+        child
+            .stderr(pipe)
+            .env("R4VS_CALLBACK", prefix)
+            .env("R_HOME", r_home);
+        let path_key = if cfg!(windows) {
+            "PATH"
+        } else if cfg!(target_os = "macos") {
+            "DYLD_LIBRARY_PATH"
+        } else {
+            "LD_LIBRARY_PATH"
+        };
+        let mut entries = vec![lib_dir.to_path_buf()];
+        if let Some(existing) = std::env::var_os(path_key) {
+            entries.extend(std::env::split_paths(&existing));
+        }
+        let joined = std::env::join_paths(entries).map_err(io::Error::other)?;
+        child.env(path_key, joined);
     }
     let library = std::env::current_exe()?.with_file_name(if cfg!(windows) {
         "r4vsview.dll"
@@ -57,29 +73,17 @@ fn launch(
         let endpoint = interrupt_endpoint(scratch);
         // The viewer library opens this FIFO. Windows has no FIFO, so there it creates a named pipe.
         #[cfg(unix)]
-        if !process::Command::new("mkfifo")
-            .args(["-m", "600"])
-            .arg(&endpoint)
-            .status()?
-            .success()
-        {
-            return Err(io::Error::other("Could not create the R interrupt channel"));
-        }
+        nix::unistd::mkfifo(
+            &endpoint,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .map_err(|error| {
+            io::Error::other(format!("Could not create the R interrupt channel: {error}"))
+        })?;
         child.env("R4VS_INTERRUPT", endpoint);
     }
     r_environment(&mut child, scratch);
-    if let Some(output) = output {
-        // A build reads nothing. R, make and compilers share one pipe, so their
-        // output keeps its order. Its own group lets Stop end every process it starts.
-        child
-            .stdin(Stdio::null())
-            .stdout(output.try_clone()?)
-            .stderr(output.try_clone()?);
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut child, 0);
-    } else {
-        child.stdin(Stdio::piped()).stdout(Stdio::piped());
-    }
+    child.stdin(Stdio::piped()).stdout(Stdio::piped());
     child.args(["--vanilla", "--slave", "-e", &start]).spawn()
 }
 
@@ -109,30 +113,6 @@ fn r_environment(child: &mut process::Command, scratch: &Path) {
     }
 }
 
-fn start_r(
-    scratch: &Path,
-    program: &Program,
-    output: Option<&io::PipeWriter>,
-) -> io::Result<Child> {
-    let position = match program {
-        Program::Session => 1,
-        Program::Shiny => 2,
-        Program::Build(_) => 3,
-    };
-    if let Some(selected) = std::env::args_os().nth(position) {
-        return launch(Path::new(&selected), scratch, program, None, output);
-    }
-    let name = if cfg!(windows) { "Rterm.exe" } else { "R" };
-    let result = launch(Path::new(name), scratch, program, None, output);
-    #[cfg(windows)]
-    if matches!(&result, Err(error) if error.kind() == io::ErrorKind::NotFound)
-        && let Some(path) = versions::registered()
-    {
-        return launch(&path, scratch, program, None, output);
-    }
-    result
-}
-
 // The extension shows the error to the user, so it is written as text, not in Rust's debug form.
 fn main() -> std::process::ExitCode {
     match run() {
@@ -157,23 +137,20 @@ fn run() -> io::Result<()> {
     {
         return versions::print(std::env::args_os().nth(2).map(std::path::PathBuf::from));
     }
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "--file")
-    {
-        // The host shows this line to the user as it is.
-        if let Err(error) = file::run() {
-            eprintln!("{error}");
-            process::exit(1);
-        }
-        return Ok(());
-    }
-    // A build refuses an unknown action before it creates anything.
-    let build_call = match std::env::args_os().nth(1) {
+    // A build or background job refuses invalid arguments before creating anything.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let build_action = match args.get(1) {
         Some(arg) if arg == "--build" => {
-            let action = std::env::args().nth(2).unwrap_or_default();
-            Some(build::call(&action).ok_or_else(|| io::Error::other("Unknown build action"))?)
+            let action = args.get(2).and_then(|arg| arg.to_str()).unwrap_or_default();
+            Some(
+                build::Action::parse(action)
+                    .ok_or_else(|| io::Error::other("Unknown build action"))?,
+            )
         }
+        _ => None,
+    };
+    let job_spec = match args.get(1) {
+        Some(arg) if arg == "--job" => Some(jobs::Spec::parse(&args)?),
         _ => None,
     };
     let mut nonce = [0; 32];
@@ -189,19 +166,21 @@ fn run() -> io::Result<()> {
     #[cfg(windows)]
     std::fs::create_dir(&scratch)?;
     // A build reports the exit code of R. Stopped builds report failure.
-    if let Some(call) = build_call {
-        writeln!(io::stdout().lock(), "==> {call}\n")?;
-        let (reader, writer) = io::pipe()?;
-        let child = start_r(
-            &scratch,
-            &Program::Build(build::program(call)),
-            Some(&writer),
-        );
-        // Only R and its descendants may hold the writer, so the output ends with them.
-        drop(writer);
-        let code = child.and_then(|child| build::run(child, reader));
+    if let Some(action) = build_action {
+        let executable =
+            versions::selected(3).unwrap_or_else(|| std::path::PathBuf::from(versions::NAME));
+        let code = build::execute(action, &executable, &scratch);
         // A stopped R cannot remove its temporary files, and a process it left behind may
         // still use them. Report the folder instead of changing the result of the build.
+        if let Err(error) = std::fs::remove_dir_all(&scratch) {
+            eprintln!("Could not remove {}: {error}", scratch.display());
+        }
+        process::exit(code?.unwrap_or(1));
+    }
+    if let Some((spec, r_index)) = job_spec {
+        let executable =
+            versions::selected(r_index).unwrap_or_else(|| std::path::PathBuf::from(versions::NAME));
+        let code = jobs::execute(&spec, &executable, &scratch);
         if let Err(error) = std::fs::remove_dir_all(&scratch) {
             eprintln!("Could not remove {}: {error}", scratch.display());
         }
@@ -215,54 +194,66 @@ fn run() -> io::Result<()> {
     } else {
         run_session(session, marker, &scratch)
     };
-    std::fs::remove_dir_all(scratch)?;
-    result
+    match (result, std::fs::remove_dir_all(&scratch)) {
+        (Err(error), Err(cleanup)) => {
+            eprintln!("Could not remove {}: {cleanup}", scratch.display());
+            Err(error)
+        }
+        (result, cleanup) => result.and(cleanup),
+    }
 }
 
 fn run_session(session: &str, marker: &str, scratch: &Path) -> io::Result<()> {
-    let app = std::env::args_os()
+    let (program, position) = match std::env::args_os()
         .nth(1)
-        .is_some_and(|arg| arg == "--shiny");
-    let (mut child, callbacks) = if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "--callback-test")
+        .as_deref()
+        .and_then(|arg| arg.to_str())
     {
-        let host = std::env::args_os()
-            .nth(2)
-            .ok_or_else(|| io::Error::other("Missing embedding probe"))?;
+        Some("--shiny") => (Program::Shiny, 2),
+        Some("--plumber") => {
+            let file = std::env::args_os()
+                .nth(2)
+                .and_then(|arg| arg.into_string().ok())
+                .filter(|file| !file.is_empty() && !file.contains(['\n', '\r']))
+                .ok_or_else(|| io::Error::other("Missing Plumber script path"))?;
+            (Program::Plumber(file), 3)
+        }
+        _ => (Program::Session, 1),
+    };
+    let executable = versions::selected(position).unwrap_or_else(|| versions::NAME.into());
+    let embed = std::env::current_exe()?
+        .with_file_name(format!("r4vs-embed{}", std::env::consts::EXE_SUFFIX));
+    let (mut child, callbacks) = if matches!(program, Program::Session)
+        && embed.is_file()
+        && let Some((home, lib_dir)) = versions::embedded_r(&executable)
+    {
         let (reader, writer) = io::pipe()?;
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes).map_err(|_| io::Error::other("Missing system randomness"))?;
-        let prefix: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let prefix = format!("{:032x}", u128::from_ne_bytes(bytes));
         let child = launch(
-            Path::new(&host),
+            &embed,
             scratch,
-            &Program::Session,
-            Some((reader, &prefix)),
-            None,
+            &program,
+            Some((reader, &prefix, &home, &lib_dir)),
         )?;
         (child, Some((writer, prefix)))
     } else {
-        let program = if app {
-            Program::Shiny
-        } else {
-            Program::Session
-        };
-        (start_r(scratch, &program, None)?, None)
+        (launch(&executable, scratch, &program, None)?, None)
     };
     let input = child.stdin.take().expect("piped stdin");
     let output = child.stdout.take().expect("piped stdout");
-    let result = if app {
-        shiny::run(input, output, marker)
-    } else {
-        session::run(
+    let result = match program {
+        Program::Shiny => shiny::run(input, output, marker),
+        Program::Plumber(file) => shiny::run_plumber(input, output, marker, &file),
+        Program::Session => session::run(
             input,
             output,
             session,
             marker,
             callbacks,
             &interrupt_endpoint(scratch),
-        )
+        ),
     };
     let _ = child.kill();
     child.wait()?;

@@ -1,4 +1,4 @@
-// Standalone front-end for the kernel comparison. Never load this as a package.
+// Embedded R front-end for R4VS interactive callbacks, browser() debugging and safe interrupts.
 #define R_NO_REMAP
 #include <stdint.h>
 #include <stdio.h>
@@ -184,8 +184,9 @@ static void resume_if_interrupted(void) {
 static int read_console(const char *text, unsigned char *dest, int capacity, int history) {
     if (!active || delivering || capacity < 2) Rf_error("No active Console input request");
     resume_if_interrupted();
-    // R's history flag also covers code continuations. Only a fresh browser
-    // prompt in a real browser context can accept debugger commands.
+    // R's history flag also covers code continuations, and R exposes no public C API
+    // for browser prompt state. Heuristic: require R's default "Browse[" prompt prefix
+    // AND live browserText(1L) on R's thread (can miss customized non-standard prompts).
     const char *kind = history ? "code" : "input";
     if (history && !strncmp(text, "Browse[", 7)) {
         SEXP inside = R_ParseEvalString(
@@ -267,13 +268,28 @@ int main(int argc, char **argv) {
     channel = _dup(2);
     if (channel < 0 || _dup2(1, 2) || _setmode(channel, _O_BINARY) < 0 ||
         !SetHandleInformation((HANDLE)_get_osfhandle(channel), HANDLE_FLAG_INHERIT, 0)) return 3;
-    if (strcmp(getDLLVersion(), R_MAJOR "." R_MINOR)) return 4;
+    // Match R's major version; R_DefParamsEx below checks RSTART_VERSION for structRstart ABI.
+    const char *dll_ver = getDLLVersion();
+    if (!dll_ver || strncmp(dll_ver, R_MAJOR ".", sizeof(R_MAJOR))) {
+        fprintf(stdout, "r4vs-embed: incompatible R.dll version %s (expected %s.x)\n",
+                dll_ver ? dll_ver : "unknown", R_MAJOR);
+        fflush(stdout);
+        return 4;
+    }
     structRstart opts;
     R_setStartTime();
-    if (R_DefParamsEx(&opts, RSTART_VERSION)) return 5;
+    if (R_DefParamsEx(&opts, RSTART_VERSION)) {
+        fprintf(stdout, "r4vs-embed: R.dll rejected RSTART_VERSION %d\n", RSTART_VERSION);
+        fflush(stdout);
+        return 5;
+    }
     opts.rhome = get_R_HOME();
     opts.home = getRUser();
-    if (!opts.rhome || !opts.home) return 6;
+    if (!opts.rhome || !opts.home) {
+        fprintf(stdout, "r4vs-embed: could not resolve R_HOME or user home\n");
+        fflush(stdout);
+        return 6;
+    }
     opts.CharacterMode = LinkDLL;
     opts.R_Interactive = opts.R_Quiet = TRUE;
     opts.LoadSiteFile = opts.LoadInitFile = FALSE;

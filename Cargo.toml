@@ -1,5 +1,5 @@
 [workspace]
-members = ["runtime", "runtime/report", "workbench"]
+members = ["runtime", "report", "workbench"]
 default-members = ["runtime"]
 resolver = "3"
 

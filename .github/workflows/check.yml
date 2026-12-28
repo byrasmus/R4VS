@@ -25,7 +25,7 @@ jobs:
             '.claude', '.codex', '.gitattributes', '.github', '.gitignore',
             '.prettierrc.json', '.vscode', 'Cargo.lock', 'Cargo.toml',
             'CONTRIBUTING.md', 'LICENSE', 'README.md', 'SECURITY.md',
-            'benchmarks', 'docs', 'extension', 'fixtures', 'runtime', 'workbench'
+            'benchmarks', 'docs', 'extension', 'fixtures', 'report', 'runtime', 'workbench'
           )
           $unexpected = @(
             git -c core.quotepath=false ls-files |

@@ -1,4 +1,5 @@
 //! Query one borrowed R table. No input survives the call.
+#[path = "table_rows.rs"]
 mod rows;
 use crate::collation;
 use crate::window::{Filter, Window};

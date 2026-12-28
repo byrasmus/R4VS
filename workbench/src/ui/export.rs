@@ -2,7 +2,7 @@
 // image from the same recording. Pixels are what the file gets. In inches or centimetres the
 // physical size is what the user typed, so a new resolution keeps it and changes the pixels.
 use super::*;
-use crate::{Unit, other_side, pixels, rename, show};
+use crate::{MAX_PIXELS, Unit, other_side, pixels, rename, show};
 use web_sys::{HtmlDialogElement, PointerEvent};
 
 // R's agg devices take the resolution as a scale of 96 dpi, and the host allows up to 16×.
@@ -16,7 +16,22 @@ const PRESETS: [(&str, u32, u32, u32, Unit); 4] = [
     ("a4", 2480, 3508, 300, Unit::Cm),
 ];
 
+// What the next export starts with. The host keeps it, because the dialog's page closes.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Settings {
+    file: String,
+    format: String,
+    width: u32,
+    height: u32,
+    dpi: u32,
+    unit: String,
+    linked: bool,
+    open: bool,
+}
+
 struct Dialog {
+    // The size of the Plots pane when the dialog has a page of its own.
+    pane: Option<(u32, u32)>,
     width: u32,
     height: u32,
     dpi: u32,
@@ -34,6 +49,7 @@ struct Dialog {
 impl Default for Dialog {
     fn default() -> Self {
         Dialog {
+            pane: None,
             width: 672,
             height: 504,
             dpi: 96,
@@ -80,11 +96,13 @@ fn status(text: &str) {
 
 impl Dialog {
     fn pane(&self) -> (u32, u32) {
-        let canvas = el("plot-canvas");
-        (
-            canvas.client_width().max(1) as u32,
-            canvas.client_height().max(1) as u32,
-        )
+        self.pane.unwrap_or_else(|| {
+            let canvas = el("plot-canvas");
+            (
+                canvas.client_width().max(1) as u32,
+                canvas.client_height().max(1) as u32,
+            )
+        })
     }
 
     // Writes every derived label. Fields are rewritten only when the user is not typing in them.
@@ -97,6 +115,7 @@ impl Dialog {
         }
         if keep != Some("export-dpi") {
             field("export-dpi").set_value(&self.dpi.to_string());
+            el("export-dpi").remove_attribute("aria-invalid").unwrap();
         }
         select_box("export-unit").set_value(self.unit.name());
         el("export-lock")
@@ -193,6 +212,31 @@ pub(super) fn follow(page: usize, total: usize) {
     }
 }
 
+// The host opens this page over the window for a pane, which has no room for the dialog.
+pub(super) fn open_alone(settings: Option<Settings>, width: u32, height: u32) {
+    DIALOG.with_borrow_mut(|d| {
+        d.pane = Some((width, height));
+        if let Some(settings) = settings {
+            field("export-file").set_value(&settings.file);
+            field("export-open").set_checked(settings.open);
+            let format = format!("input[value='{}']", settings.format);
+            if let Ok(Some(input)) = el("export-format").query_selector(&format) {
+                input.unchecked_into::<HtmlInputElement>().set_checked(true);
+            }
+            d.linked = settings.linked;
+            d.dpi = settings.dpi;
+            d.unit = Unit::parse(&settings.unit);
+            d.width = settings.width;
+            d.height = settings.height;
+            d.ratio = f64::from(d.width) / f64::from(d.height);
+            d.refresh(None);
+        }
+    });
+    if !is_open() {
+        open();
+    }
+}
+
 fn open() {
     let file = field("export-file");
     if file.value().is_empty() {
@@ -274,7 +318,7 @@ fn typed(id: &'static str) {
             // Pixels stay put, unless the size was typed in inches or centimetres.
             let factor = f64::from(dpi) / f64::from(d.dpi);
             if d.unit != Unit::Px {
-                let scaled = |n: u32| (f64::from(n) * factor).round().clamp(1.0, 100_000.0) as u32;
+                let scaled = |n: u32| (f64::from(n) * factor).round().clamp(1.0, MAX_PIXELS) as u32;
                 let (width, height) = (scaled(d.width), scaled(d.height));
                 d.resize(width, height);
             }
@@ -306,8 +350,41 @@ fn typed(id: &'static str) {
     });
 }
 
+fn remember() {
+    if view_mode() == ViewMode::Workbench {
+        return;
+    }
+    DIALOG.with_borrow(|d| {
+        send(Action::ExportSettings {
+            settings: Settings {
+                file: field("export-file").value(),
+                format: format(),
+                width: d.width,
+                height: d.height,
+                dpi: d.dpi,
+                unit: d.unit.name().to_owned(),
+                linked: d.linked,
+                open: field("export-open").checked(),
+            },
+        })
+    });
+}
+
 pub(super) fn mount() {
-    click("export", open);
+    click("export", || {
+        if view_mode() == ViewMode::Workbench {
+            return open();
+        }
+        UI.with_borrow(|ui| {
+            if let Some(id) = ui.plot_id {
+                send(Action::Plot {
+                    action: "openExport",
+                    id,
+                    session: &ui.session,
+                });
+            }
+        });
+    });
     click("export-close", || dialog().close());
     click("export-cancel", || dialog().close());
     // Escape, Cancel and Close all end here.
@@ -321,8 +398,16 @@ pub(super) fn mount() {
             closed: true,
             colors: None,
         });
-        focus("export");
+        if view_mode() == ViewMode::Workbench {
+            return focus("export");
+        }
+        remember();
+        send(Action::ExportClosed);
     });
+    // VS Code can close the page without a word, as when the saved file opens.
+    for change in ["input", "change", "click"] {
+        listen(&dialog(), change, |_: web_sys::Event| remember());
+    }
     for id in ["export-width", "export-height", "export-dpi"] {
         listen(&el(id), "input", move |_: web_sys::Event| typed(id));
     }
@@ -446,7 +531,7 @@ pub(super) fn mount() {
             let grow = |start: u32, delta: f64| {
                 (f64::from(start) + delta / d.shown)
                     .round()
-                    .clamp(1.0, 100_000.0) as u32
+                    .clamp(1.0, MAX_PIXELS) as u32
             };
             let w = grow(width, f64::from(e.client_x()) - x);
             let h = if d.linked {

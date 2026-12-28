@@ -1,4 +1,4 @@
-use super::help_link;
+use super::{HelpLink, help_link};
 use wasm_bindgen::JsCast;
 use web_sys::{DomParser, Element, SupportedType, js_sys};
 
@@ -15,10 +15,12 @@ pub(crate) const ELEMENTS: &[&str] = &[
     "dl",
     "dt",
     "em",
+    "h1",
     "h2",
     "h3",
     "h4",
     "h5",
+    "h6",
     "hr",
     "i",
     "kbd",
@@ -42,7 +44,7 @@ pub(crate) const ELEMENTS: &[&str] = &[
     "var",
 ];
 
-pub fn render(target: &Element, package: &str, html: &str) {
+pub fn render(target: &Element, package: &str, html: &str, has_examples: bool) {
     let page = DomParser::new()
         .unwrap()
         .parse_from_string(html, SupportedType::TextHtml)
@@ -57,12 +59,16 @@ pub fn render(target: &Element, package: &str, html: &str) {
             node.remove();
             continue;
         }
-        let href = node.get_attribute("href");
+        let href = node
+            .tag_name()
+            .eq_ignore_ascii_case("a")
+            .then(|| node.get_attribute("href"))
+            .flatten();
         for name in node.get_attribute_names() {
             node.remove_attribute(&name.as_string().unwrap()).unwrap();
         }
         if let Some(href) = href {
-            link(&node, package, &href);
+            link(&node, package, &href, has_examples);
         }
     }
     target.set_text_content(None);
@@ -72,17 +78,34 @@ pub fn render(target: &Element, package: &str, html: &str) {
     target.set_scroll_top(0);
 }
 
-fn link(node: &Element, package: &str, href: &str) {
+fn link(node: &Element, package: &str, href: &str, has_examples: bool) {
     if href.starts_with("../Example/") {
-        node.remove(); // Runs through the R help server, which R4VS does not start.
+        if has_examples {
+            node.set_attribute("href", "#").unwrap();
+            node.set_attribute("data-run-examples", "true").unwrap();
+        } else {
+            node.remove();
+        }
     } else if href.starts_with("https://") || href.starts_with("http://") {
         node.set_attribute("href", href).unwrap();
-    } else if let Some((package, topic)) = help_link(package, href)
-        && let Ok(topic) = js_sys::decode_uri_component(topic)
-    {
-        node.set_attribute("href", "#").unwrap();
-        node.set_attribute("data-package", package).unwrap();
-        node.set_attribute("data-topic", &String::from(topic))
-            .unwrap();
+    } else if let Some(parsed) = help_link(package, href) {
+        match parsed {
+            HelpLink::Topic(package, topic) => {
+                if let Ok(topic) = js_sys::decode_uri_component(topic) {
+                    node.set_attribute("href", "#").unwrap();
+                    node.set_attribute("data-package", package).unwrap();
+                    node.set_attribute("data-topic", &String::from(topic))
+                        .unwrap();
+                }
+            }
+            HelpLink::Vignette(package, item) => {
+                if let Ok(item) = js_sys::decode_uri_component(item) {
+                    node.set_attribute("href", "#").unwrap();
+                    node.set_attribute("data-package", package).unwrap();
+                    node.set_attribute("data-vignette", &String::from(item))
+                        .unwrap();
+                }
+            }
+        }
     }
 }

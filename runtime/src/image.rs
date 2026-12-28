@@ -1,6 +1,7 @@
 //! Encode a plot rendered in R memory and write it as one binary reply frame.
+use crate::{deliver_frame, single_line_object, valid_marker};
 use std::ffi::{CStr, c_char};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 use std::slice;
 
 // R native rasters pack each pixel as 0xAABBGGRR. On little-endian targets
@@ -41,17 +42,21 @@ impl Theme {
 
     // R draws on a transparent device. Grey maps from the foreground (black) to the
     // background (white), other colours stay, and the result is laid on the background.
-    // Most pixels are fully transparent or opaque, so those skip the blend.
+    // Check transparency first: most plot pixels are empty background (a == 0).
+    #[inline]
     fn paint(&self, [r, g, b, a]: [u8; 4]) -> [u8; 3] {
+        if a == 0 {
+            return self.background;
+        }
         let colour = if r == g && g == b {
             self.grey[usize::from(r)]
         } else {
             [r, g, b]
         };
-        match a {
-            0 => self.background,
-            255 => colour,
-            _ => mix(self.background, colour, a),
+        if a == 255 {
+            colour
+        } else {
+            mix(self.background, colour, a)
         }
     }
 }
@@ -70,8 +75,10 @@ fn encode(
         png::ColorType::Rgba
     });
     encoder.set_depth(png::BitDepth::Eight);
-    // Interactive renders favour latency. Exports write their own files from R.
-    encoder.set_compression(png::Compression::Fast);
+    // Interactive renders favour latency: Fastest pairs FdeflateUltraFast with
+    // single-pass Up filtering instead of 5-filter Adaptive scanning per row.
+    // Exports write their own files directly from R.
+    encoder.set_compression(png::Compression::Fastest);
     let mut writer = encoder.write_header().map_err(io::Error::other)?;
     let Some(theme) = theme else {
         writer.write_image_data(rgba).map_err(io::Error::other)?;
@@ -82,23 +89,22 @@ fn encode(
     }
     // Paint one row at a time while streaming, so no second full-size raster is allocated.
     let mut stream = writer.stream_writer().map_err(io::Error::other)?;
-    let mut row = Vec::with_capacity(width as usize * 3);
+    let mut row = vec![[0u8; 3]; width as usize];
     for pixels in rgba.chunks_exact(width as usize * 4) {
-        row.clear();
         let (pixels, _) = pixels.as_chunks::<4>();
-        for &pixel in pixels {
-            row.extend(theme.paint(pixel));
+        for (dst, &src) in row.iter_mut().zip(pixels) {
+            *dst = theme.paint(src);
         }
-        stream.write_all(&row)?;
+        stream.write_all(row.as_flattened())?;
     }
     stream.finish().map_err(io::Error::other)
 }
 
 // The JSON object members after its opening brace, if the header fits on one line.
 fn members(header: &str) -> Option<&str> {
-    header
-        .strip_prefix('{')
-        .filter(|rest| rest.ends_with('}') && !rest.contains(['\n', '\r']))
+    single_line_object(header)
+        .then(|| header.strip_prefix('{'))
+        .flatten()
 }
 
 // The frame announces the PNG length before the JSON body. The supervisor reads
@@ -107,14 +113,6 @@ fn send(out: &mut impl Write, marker: &str, rest: &str, png: &[u8]) -> io::Resul
     write!(out, "\n{marker}{{\"image\":{},{rest}\n", png.len())?;
     out.write_all(png)?;
     out.flush()
-}
-
-fn deliver(out: impl Write, marker: &str, rest: &str, png: &[u8]) -> i32 {
-    // Once output starts only a complete frame keeps the channel usable.
-    let mut pipe = BufWriter::new(out);
-    let result = send(&mut pipe, marker, rest, png);
-    let _ = pipe.into_parts();
-    if result.is_ok() { 1 } else { -1 }
 }
 
 // SAFETY: view.c roots the raster, checks that it holds width × height packed
@@ -132,7 +130,7 @@ unsafe extern "C" fn r4vs_image(
     let prepared = std::panic::catch_unwind(|| {
         let marker = unsafe { CStr::from_ptr(marker) }.to_str().ok()?;
         let rest = members(unsafe { CStr::from_ptr(header) }.to_str().ok()?)?;
-        if marker.len() != 32 || !marker.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !valid_marker(marker) {
             return None;
         }
         let size = (width as usize)
@@ -140,7 +138,7 @@ unsafe extern "C" fn r4vs_image(
             .checked_mul(4)?;
         let rgba = unsafe { slice::from_raw_parts(pixels, size) };
         // Validate and encode before the first byte is written so a failure leaves no partial frame.
-        let mut png = Vec::new();
+        let mut png = Vec::with_capacity(64 * 1024);
         encode(
             rgba,
             width,
@@ -154,7 +152,7 @@ unsafe extern "C" fn r4vs_image(
     let Ok(Some((marker, rest, png))) = prepared else {
         return 0;
     };
-    deliver(io::stdout().lock(), marker, rest, &png)
+    deliver_frame(io::stdout().lock(), |pipe| send(pipe, marker, rest, &png))
 }
 
 #[test]
@@ -183,7 +181,10 @@ fn frame_holds_the_announced_png_and_fails_closed_on_a_short_pipe() {
         .unwrap();
     assert_eq!(decoded.info().width, 2);
     let mut short = [0; 8];
-    assert_eq!(deliver(&mut short[..], "abc", rest, &png), -1);
+    assert_eq!(
+        deliver_frame(&mut short[..], |pipe| send(pipe, "abc", rest, &png)),
+        -1
+    );
     assert_eq!(members("{\"a\":1}\n}"), None);
     // An invalid header is refused before output, so R reports an error instead of a broken pipe.
     let header = c"{\"a\":1\n}";
@@ -210,14 +211,24 @@ fn theme_maps_grey_keeps_colour_and_lays_transparency_on_the_background() {
     assert_eq!(theme.paint([255, 0, 0, 255]), [255, 0, 0]);
     assert_eq!(theme.paint([12, 34, 56, 0]), [0x1e; 3]);
     assert_eq!(theme.paint([255, 0, 0, 128]), [143, 15, 15]);
+    assert_eq!(theme.paint([0, 0, 0, 128]), [117; 3]);
     assert!(Theme::new(-1, 0).is_none());
-    let raster = [0u8, 0, 0, 255, 255, 0, 0, 0];
+    let raster = [
+        0u8, 0, 0, 255, 255, 0, 0, 0, // row 0
+        255, 0, 0, 255, 12, 34, 56, 0, // row 1
+    ];
     let mut png = Vec::new();
-    encode(&raster, 2, 1, Some(&theme), &mut png).unwrap();
+    encode(&raster, 2, 2, Some(&theme), &mut png).unwrap();
     let mut reader = png::Decoder::new(io::Cursor::new(&png))
         .read_info()
         .unwrap();
     let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
     reader.next_frame(&mut pixels).unwrap();
-    assert_eq!(pixels, [0xcc, 0xcc, 0xcc, 0x1e, 0x1e, 0x1e]);
+    assert_eq!(
+        pixels,
+        [
+            0xcc, 0xcc, 0xcc, 0x1e, 0x1e, 0x1e, // row 0
+            255, 0, 0, 0x1e, 0x1e, 0x1e, // row 1
+        ]
+    );
 }

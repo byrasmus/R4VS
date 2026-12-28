@@ -1,4 +1,11 @@
 [workspace]
-members = ["runtime", "workbench"]
+members = ["runtime", "runtime/report", "workbench"]
 default-members = ["runtime"]
 resolver = "3"
+
+[profile.release]
+# Searching a million rows took 56 ms instead of 79, and the files are smaller.
+codegen-units = 1
+lto = true
+# The built files are published. Without this they name the folders of whoever built them.
+trim-paths = "all"

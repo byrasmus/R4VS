@@ -4,7 +4,9 @@ Which user action now works? Link the issue or describe the requirement, and nam
 
 ## Simplicity
 
-What was deleted or reused? Why is the remaining change necessary? Which old callers were checked?
+What was deleted or reused? Which old callers were checked?
+
+For each custom solution, what did the best existing option lack? Link the comparison and regression test. What can still go wrong, and why is the gain worth that risk and the upkeep?
 
 ## Evidence
 
@@ -12,7 +14,7 @@ List local commands and outcomes. Include the real VS Code visual result for UI 
 
 ## Review
 
-For each feature, name the independent reviewer, cite the planned architecture decisions and code evidence, and record the reviewer's verdict. Every feature requires confirmation of compatibility before submission.
+For each feature, record the independent reviewer, reviewed revision, architecture decision, code evidence and final verdict under the independent review brief in `CONTRIBUTING.md`. Only `APPROVED` clears review before submission.
 
 Which findings were resolved and rechecked? Name remaining blockers.
 

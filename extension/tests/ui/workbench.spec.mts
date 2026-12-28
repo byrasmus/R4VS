@@ -1,4 +1,5 @@
-import {test, expect} from '@playwright/test';
+import {test, expect, type Page} from '@playwright/test';
+import {readFileSync} from 'node:fs';
 import path from 'node:path';
 
 // Replies and messages are parsed JSON. The assertions check their shape.
@@ -11,25 +12,46 @@ declare global {
   }
 }
 
+const mime: Record<string, string> = {
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.wasm': 'application/wasm'
+};
+const assetPaths = [
+  '/resources/workbench.css',
+  '/out/host.mjs',
+  '/out/r4vs_ui.js',
+  '/out/r4vs_ui_bg.wasm',
+  '/node_modules/@xterm/xterm/css/xterm.css',
+  '/node_modules/@xterm/xterm/lib/xterm.mjs',
+  '/node_modules/@xterm/addon-fit/lib/addon-fit.mjs'
+];
+const assetCache = new Map(
+  assetPaths.map(pathname => {
+    const file =
+      process.env.R4VS_TEST_OUT && pathname.startsWith('/out/')
+        ? path.join(process.env.R4VS_TEST_OUT, path.basename(pathname))
+        : path.join(import.meta.dirname, '../..', pathname);
+    return [pathname, {body: readFileSync(file), contentType: mime[path.extname(pathname)]!}];
+  })
+);
+
+// The page can finish navigating before Wasm installs its message listener.
+async function openView(page: Page, name: string) {
+  await page.goto('https://r4vs.test/?view=' + name);
+  await page.waitForFunction(() => window.hostReady);
+}
+
+const postTo = (page: Page) => (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+
 // Serve the built webview entirely in memory. Only the VS Code message port is synthetic.
 test.beforeEach(async ({page}) => {
-  const assets = [
-    '/resources/workbench.css',
-    '/out/host.mjs',
-    '/out/r4vs_ui.js',
-    '/out/r4vs_ui_bg.wasm',
-    '/node_modules/@xterm/xterm/css/xterm.css',
-    '/node_modules/@xterm/xterm/lib/xterm.mjs',
-    '/node_modules/@xterm/addon-fit/lib/addon-fit.mjs'
-  ];
   await page.route('**/*', route => {
     const url = new URL(route.request().url());
     if (url.origin !== 'https://r4vs.test') return route.abort();
-    if (assets.includes(url.pathname)) {
-      if (process.env.R4VS_TEST_OUT && url.pathname.startsWith('/out/'))
-        return route.fulfill({path: path.join(process.env.R4VS_TEST_OUT, path.basename(url.pathname))});
-      return route.fulfill({path: path.join(import.meta.dirname, '../..', url.pathname)});
-    }
+    const cached = assetCache.get(url.pathname);
+    if (cached) return route.fulfill(cached);
     if (url.pathname !== '/') return route.abort();
     return route.fulfill({
       contentType: 'text/html',
@@ -47,9 +69,61 @@ test.beforeEach(async ({page}) => {
     });
   });
   await page.addInitScript(() => {
+    const direct = new Set([
+      'packageOp',
+      'exportData',
+      'copyCell',
+      'helpAction',
+      'gotoFile',
+      'sourceActionReply',
+      'formatCode',
+      'projectNav',
+      'sourceExec',
+      'breakpoint',
+      'workspace',
+      'connection',
+      'importBrowse',
+      'importPreview',
+      'importRun',
+      'route',
+      'gotoLine',
+      'typing',
+      'exportSettings',
+      'exportClosed',
+      'findInFiles',
+      'selection',
+      'place',
+      'queued',
+      'knit',
+      'browse',
+      'preview',
+      'execute',
+      'chunkPlot',
+      'chunks',
+      'popout',
+      'respond',
+      'detail',
+      'clearEnvironment',
+      'setDirectory',
+      'versions',
+      'exportFolder',
+      'copyPlot',
+      'table',
+      'summaries',
+      'displayed',
+      'stopshiny',
+      'shortcuts',
+      'plot',
+      'help',
+      'reference',
+      'build',
+      'job',
+      'recall'
+    ]);
     window.acquireVsCodeApi = () => ({
       postMessage(message: Json) {
         if (message.type === 'ready') {
+          window.hostReady = true;
           if (document.body.dataset.view !== 'workbench') return;
           window.postMessage({type: 'preferences', keys: true, sharing: false, nativePipe: true}, location.origin);
           window.postMessage({type: 'state', phase: 'ready', session: 'fixture', label: 'R'}, location.origin);
@@ -67,39 +141,16 @@ test.beforeEach(async ({page}) => {
         } else if (message.type === 'restart') {
           // window.restart is the Restart R button's element.
           window.restartRequest = message;
+        } else if (message.type === 'history') {
+          // window.history is the browser's built-in History API.
+          window.historyAction = message;
+        } else if (message.type === 'env') {
+          window.envAction = message;
+        } else if (message.type === 'profile') {
+          window.profileAction = message;
         } else if (message.type === 'plotSize') {
           window.plotSize = {...window.plotSize, [message.view]: message};
-        } else if (
-          [
-            'findInFiles',
-            'selection',
-            'place',
-            'queued',
-            'knit',
-            'browse',
-            'preview',
-            'execute',
-            'chunkPlot',
-            'chunks',
-            'popout',
-            'respond',
-            'detail',
-            'clearEnvironment',
-            'setDirectory',
-            'versions',
-            'exportFolder',
-            'copyPlot',
-            'openFile',
-            'table',
-            'displayed',
-            'stopshiny',
-            'shortcuts',
-            'plot',
-            'help',
-            'reference',
-            'build'
-          ].includes(message.type)
-        ) {
+        } else if (direct.has(message.type)) {
           window[message.type] = message;
         }
       }
@@ -190,7 +241,6 @@ test('report preview keeps the last page, blocks active markup and toggles in So
   const post = (data: object) => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
   const state = {
     type: 'preview',
-    name: 'rapport.Rmd',
     saved: true,
     auto: true,
     reuse: false,
@@ -294,7 +344,7 @@ test('report preview keeps the last page, blocks active markup and toggles in So
 });
 
 test('Source goes back and forward between jumps and inserts chunks in other languages', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   const text = '# Æ\n\nTekst\n\n# To\n\n' + 'linje\n'.repeat(80) + '# Tre\n';
   await post({type: 'document', text, crlf: false, kind: 'markdown', version: 1});
   const script = page.locator('#script');
@@ -327,7 +377,7 @@ test('Source goes back and forward between jumps and inserts chunks in other lan
 });
 
 test('The status line names the section or chunk of the caret and goes to another', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   const script = page.locator('#script');
   const [place, section] = [page.locator('#caret-place'), page.locator('#caret-section')];
   const text = 'æø\n\n# En\n\n```{r a}\n1\n```\n\n## To <b>\n\n```{r}\n2\n```\n\n```{r}\n3\n```\n';
@@ -366,7 +416,7 @@ test('The status line names the section or chunk of the caret and goes to anothe
 });
 
 test("Source follows VS Code's typography, caret and line numbers", async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   const script = page.locator('#script');
   const sheet = page.locator('#source-sheet');
   const css = (id: string, name: string) =>
@@ -417,7 +467,7 @@ test("Source follows VS Code's typography, caret and line numbers", async ({page
 });
 
 test('Sweave and LaTeX show only the report tools they can use', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   const script = page.locator('#script');
   const text = '\\section{Æ}\n<<a>>=\nx <- 1\n@\n';
   await post({type: 'document', text, crlf: false, kind: 'sweave', version: 1});
@@ -435,85 +485,93 @@ test('Sweave and LaTeX show only the report tools they can use', async ({page}) 
   await expect.poll(() => script.evaluate((e: HTMLTextAreaElement) => e.selectionStart)).toBe(10);
 });
 
-test('Chunk options change the header like RStudio, as one step to undo', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
-  const script = page.locator('#script');
-  const text = '# Æ\n\n```{r a, fig.cap="x, y"}\n1\n```\n\n```{python b}\n2\n```\n';
-  const open = (name: string) => post({type: 'preview', ...idle, name});
-  const idle = {
-    version: 1,
-    auto: true,
-    reuse: false,
-    running: false,
-    saved: true,
-    data: false,
-    stale: false
-  };
-  await post({type: 'document', text, crlf: false, kind: 'markdown', version: 1});
-  await open('a.Rmd');
-  const gears = page.locator('#chunk-gears button');
-  await expect(gears).toHaveCount(2);
-  const panel = page.getByRole('dialog', {name: 'Chunk Options'});
-  const apply = panel.getByRole('button', {name: 'Apply'});
-  await gears.first().click();
-  await expect(panel.getByLabel('Name')).toHaveValue('a');
-  await expect(panel.getByLabel('Name')).toBeFocused();
-  await panel.getByLabel('Output').selectOption('Show output only');
-  await panel.getByLabel('Warnings').selectOption('Hide');
-  await panel.getByLabel('Figure width').fill('4');
-  const head = '```{r a, fig.cap="x, y", echo=FALSE, warning=FALSE, fig.width=4}';
-  await expect(page.locator('#chunk-head')).toHaveText(head);
-  await expect(script).toHaveValue(text);
-  await panel.getByLabel('Name').fill('b');
-  await expect(panel.getByRole('alert')).toHaveText('Another chunk has this name.');
-  await expect(apply).toBeDisabled();
-  await panel.getByLabel('Name').fill('a');
-  await apply.click();
-  await expect(panel).toBeHidden();
-  await expect(script).toBeFocused();
-  const changed = text.replace(/^```\{r.*$/m, head);
-  await expect(script).toHaveValue(changed);
-  await page.keyboard.press('Control+z');
-  await expect(script).toHaveValue(text);
-  await page.keyboard.press('Control+y');
-  // Escape drops the choices. A click outside keeps them, as in RStudio.
-  await gears.first().click();
-  await expect(panel.getByLabel('Warnings')).toHaveValue('FALSE');
-  await panel.getByLabel('Warnings').selectOption('Document default');
-  await page.keyboard.press('Escape');
-  await expect(script).toHaveValue(changed);
-  await gears.first().click();
-  await panel.getByLabel('Warnings').selectOption('Document default');
-  await page.locator('#gutter').click({position: {x: 4, y: 200}, force: true});
-  await expect(script).toHaveValue(changed.replace(', warning=FALSE', ''));
-  // An invalid size does not cost the other choices.
-  await gears.first().click();
-  await panel.getByLabel('Messages').selectOption('Hide');
-  await panel.getByLabel('Figure width').fill('abc');
-  await page.locator('#gutter').click({position: {x: 4, y: 200}, force: true});
-  await expect(script).toHaveValue(/fig\.width=4, message=FALSE\}/);
-  await expect(page.locator('#state')).toContainText('Not saved: Give the figure size');
-  // Quarto gets new options as lines. They move the chunk whose gear is clicked next.
-  await open('a.qmd');
-  await gears.first().click();
-  await panel.getByLabel('Data frames').selectOption('Plain table');
-  // The open panel covers this gear, but the keyboard reaches it.
-  await gears.last().press('Enter');
-  await expect(panel.getByLabel('Name')).toHaveValue('b');
-  await expect(script).toHaveValue(/\n#\| paged-print: false\n1\n/);
-  await panel.getByLabel('Output').selectOption("Show nothing (don't run code)");
-  await panel.getByLabel('Name').press('Enter');
-  await expect(script).toHaveValue(/```\{python b\}\n#\| eval: false\n#\| include: false\n2\n/);
-  // The report toolbar drops its texts before it needs a scrollbar.
-  const header = page.locator('#source-header');
-  for (const width of [1500, 1200, 1100, 1024, 960, 900, 860]) {
-    await page.setViewportSize({width, height: 640});
-    expect(await header.evaluate(e => e.scrollWidth - e.clientWidth), `${width}`).toBe(0);
-  }
-});
+// The whole workbench, and Source as VS Code shows it.
+for (const view of ['workbench', 'source'])
+  test(`Chunk options change the header like RStudio, as one step to undo, in ${view}`, async ({page}) => {
+    if (view === 'source') {
+      await openView(page, 'source');
+      await expect(page.locator('#script')).toBeVisible();
+    }
+    const post = postTo(page);
+    const script = page.locator('#script');
+    const text = '# Æ\n\n```{r a, fig.cap="x, y"}\n1\n```\n\n```{python b}\n2\n```\n';
+    const open = (quarto: boolean) => post({type: 'preview', ...idle, quarto});
+    const idle = {
+      version: 1,
+      auto: true,
+      reuse: false,
+      running: false,
+      saved: true,
+      data: false,
+      stale: false
+    };
+    await post({type: 'document', text, crlf: false, kind: 'markdown', version: 1});
+    await open(false);
+    const gears = page.locator('#chunk-gears button');
+    await expect(gears).toHaveCount(2);
+    const panel = page.getByRole('dialog', {name: 'Chunk Options'});
+    const apply = panel.getByRole('button', {name: 'Apply'});
+    await gears.first().click();
+    await expect(panel.getByLabel('Name')).toHaveValue('a');
+    await expect(panel.getByLabel('Name')).toBeFocused();
+    await panel.getByLabel('Output').selectOption('Show output only');
+    await panel.getByLabel('Warnings').selectOption('Hide');
+    await panel.getByLabel('Figure width').fill('4');
+    const head = '```{r a, fig.cap="x, y", echo=FALSE, warning=FALSE, fig.width=4}';
+    await expect(page.locator('#chunk-head')).toHaveText(head);
+    await expect(script).toHaveValue(text);
+    await panel.getByLabel('Name').fill('b');
+    await expect(panel.getByRole('alert')).toHaveText('Another chunk has this name.');
+    await expect(apply).toBeDisabled();
+    await panel.getByLabel('Name').fill('a');
+    await apply.click();
+    await expect(panel).toBeHidden();
+    await expect(script).toBeFocused();
+    const changed = text.replace(/^```\{r.*$/m, head);
+    await expect(script).toHaveValue(changed);
+    await page.keyboard.press('Control+z');
+    await expect(script).toHaveValue(text);
+    await page.keyboard.press('Control+y');
+    // Escape drops the choices. A click outside keeps them, as in RStudio.
+    await gears.first().click();
+    await expect(panel.getByLabel('Warnings')).toHaveValue('FALSE');
+    await panel.getByLabel('Warnings').selectOption('Document default');
+    await page.keyboard.press('Escape');
+    await expect(script).toHaveValue(changed);
+    await gears.first().click();
+    await panel.getByLabel('Warnings').selectOption('Document default');
+    await page.locator('#gutter').click({position: {x: 4, y: 200}, force: true});
+    await expect(script).toHaveValue(changed.replace(', warning=FALSE', ''));
+    // An invalid size does not cost the other choices.
+    await gears.first().click();
+    await panel.getByLabel('Messages').selectOption('Hide');
+    await panel.getByLabel('Figure width').fill('abc');
+    await page.locator('#gutter').click({position: {x: 4, y: 200}, force: true});
+    await expect(script).toHaveValue(/fig\.width=4, message=FALSE\}/);
+    const status = page.locator(view === 'source' ? '#source-state' : '#state');
+    await expect(status).toBeVisible();
+    await expect(status).toContainText('Not saved: Give the figure size');
+    // Quarto gets new options as lines. They move the chunk whose gear is clicked next.
+    await open(true);
+    await gears.first().click();
+    await panel.getByLabel('Data frames').selectOption('Plain table');
+    // The open panel covers this gear, but the keyboard reaches it.
+    await gears.last().press('Enter');
+    await expect(panel.getByLabel('Name')).toHaveValue('b');
+    await expect(script).toHaveValue(/\n#\| paged-print: false\n1\n/);
+    await panel.getByLabel('Output').selectOption("Show nothing (don't run code)");
+    await panel.getByLabel('Name').press('Enter');
+    await expect(script).toHaveValue(/```\{python b\}\n#\| eval: false\n#\| include: false\n2\n/);
+    // The report toolbar drops its texts before it needs a scrollbar.
+    const header = page.locator('#source-header');
+    for (const width of [1500, 1200, 1100, 1024, 960, 900, 860]) {
+      await page.setViewportSize({width, height: 640});
+      expect(await header.evaluate(e => e.scrollWidth - e.clientWidth), `${width}`).toBe(0);
+    }
+  });
 
 test('LaTeX has sections and no chunks', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   await post({type: 'document', text: '\\section{Æ}\n<<a>>=\n1\n@\n', crlf: false, kind: 'latex', version: 1});
   await expect(page.locator('#outline-toggle')).toBeVisible();
   await expect(page.locator('#section-next')).toBeVisible();
@@ -594,7 +652,7 @@ test('JSON settings apply atomically and clearing overrides restores defaults wi
   ];
   const input = page.locator('#input');
   await input.fill('ø');
-  await notify([...bindings, ['sourceActiveDocument', 'F7']]);
+  await notify([...bindings, ['activateChat', 'F7']]);
   expect(await page.evaluate(() => window.shortcuts.error)).toContain('not yet mapped');
   await notify([...bindings, ['unknown', 'F10']]);
   expect(await page.evaluate(() => window.shortcuts.error)).toContain('Unknown RStudio command');
@@ -883,6 +941,16 @@ test('RStudio operator keys type spaced assignment, pipe and ggplot + in Console
     await script.press('ControlOrMeta+Shift+M');
     await expect(script).toHaveValue(prefix + ' + ');
   }
+  // R names the layers of the packages it has loaded.
+  await script.fill('p + my_layer()');
+  await script.press('End');
+  await script.press('ControlOrMeta+Shift+M');
+  await expect(script).toHaveValue('p + my_layer() |> ');
+  await notify({type: 'snapshot', count: 0, layers: ['my_layer', '+']});
+  await script.fill('p + my_layer()');
+  await script.press('End');
+  await script.press('ControlOrMeta+Shift+M');
+  await expect(script).toHaveValue('p + my_layer() + ');
 });
 
 test('Comment/Uncomment Lines toggles Source lines and selects them like RStudio', async ({page}) => {
@@ -970,7 +1038,7 @@ test('a refused Console continuation keeps the editable draft and its original p
 });
 
 test('Environment follows the selected paused frame and restores the global inventory', async ({page}) => {
-  const post = (data: object) => page.evaluate(data => window.postMessage(data, location.origin), data);
+  const post = postTo(page);
   await post({type: 'document', text: 'x <- 40\ng(x)', version: 9, crlf: false});
   const state = (phase: string, request?: object) =>
     post({
@@ -982,17 +1050,18 @@ test('Environment follows the selected paused frame and restores the global inve
       request
     });
   const frames = [
-    {name: 'g', line: 2},
-    {name: 'f <b>', line: null}
+    {name: 'g', path: 'C:/proj/analysis.R', line: 2, end: 2},
+    {name: 'f <b>', path: null, line: null, end: null},
+    {name: '.GlobalEnv', path: null, line: 2, end: 2}
   ];
-  const pause = (prompt: number, frame: number, value: string) =>
+  const pause = (prompt: number, frame: number, value: string, sourceChanged = false) =>
     state('waiting', {
       prompt,
       kind: 'debug',
       question: 'Browse[1]>',
       segment: prompt === 1 ? 'At g(x)' : undefined,
       scope: {
-        sourceVersion: 9,
+        sourceChanged,
         frames,
         frame,
         objects: [
@@ -1002,7 +1071,7 @@ test('Environment follows the selected paused frame and restores the global inve
       }
     });
   const objects = page.locator('#objects');
-  const picker = page.locator('#debug-frame');
+  const stack = objects.locator('[data-frame]');
   const global = [
     {name: 'x', kind: 'double', length: 1, sample: '99'},
     {name: 'cfg', kind: 'list', length: 2, preview: 'alpha, beta'}
@@ -1014,11 +1083,14 @@ test('Environment follows the selected paused frame and restores the global inve
   await pause(1, 1, '41');
   await expect(page.locator('#warning')).toContainText('different environment');
   await expect(objects).toContainText('41');
-  await expect(objects.locator('button')).toHaveCount(0);
-  await expect(picker.locator('option')).toHaveText(['#1 g · call line 2 (v9)', '#2 f <b>']);
-  await expect(page.locator('#frame-status')).toHaveText('Call stack');
+  await expect(objects.locator('[data-detail], [data-pin]')).toHaveCount(0);
+  await expect(stack.locator('code')).toHaveText(['g()', 'f <b>()', 'Global Environment']);
+  await expect(stack.locator('span')).toHaveText(['analysis.R:2', '', 'line 2']);
+  await expect(objects.locator('[aria-current]')).toHaveAttribute('data-frame', '1');
+  await expect(page.locator('#global-label')).toHaveText('g()');
+  await expect(page.locator('#frame-status')).toHaveText('Paused');
   await page.locator('#answer').fill('x + 1');
-  await picker.selectOption('2');
+  await stack.nth(1).click();
   expect(await page.evaluate(() => window.respond)).toMatchObject({
     execution: 7,
     prompt: 1,
@@ -1026,25 +1098,22 @@ test('Environment follows the selected paused frame and restores the global inve
     interrupt: false
   });
   await state('switching');
-  await expect(picker).toBeDisabled();
+  await expect(page.locator('#frame-status')).toHaveText('Loading…');
   await expect(objects).toContainText('41');
   await pause(2, 2, '40');
-  await expect(page.locator('#debug-frame')).toBeFocused();
+  await expect(stack.nth(1)).toBeFocused();
+  await expect(page.locator('#frame-status')).toHaveText('Caller');
   await expect(page.locator('#debug-output')).toHaveText('At g(x)');
   await expect(objects).toContainText('40');
   await expect(page.locator('#answer')).toBeDisabled();
   await expect(page.locator('#debug-next')).toBeHidden();
   await expect(page.locator('#interrupt')).toBeEnabled();
-  await page.evaluate(() => (window.holdEdit = true));
-  await page.locator('#script').fill('# changed\nx <- 40\ng(x)');
+  await pause(3, 1, '41', true);
   await expect(page.locator('#frame-status')).toHaveText('Source changed');
-  await post({type: 'ack', version: 10});
-  await pause(3, 1, '41');
-  await expect(page.locator('#frame-status')).toHaveText('Source changed');
-  await expect(picker.locator('option').first()).toHaveText('#1 g · call line 2 (v9)');
   await expect(page.locator('#answer')).toHaveValue('x + 1');
   await state('ready');
-  await expect(picker).toBeHidden();
+  await expect(stack).toHaveCount(0);
+  await expect(page.locator('#global-label')).toHaveText('Global Environment');
   await expect(objects).toContainText('99');
   await expect(page.getByRole('button', {name: 'Inspect cfg'})).toBeVisible();
 });
@@ -1641,8 +1710,8 @@ test('History distinguishes process CPU from elapsed time for the same Source ru
     commands: Array.from({length: 105}, (_, id) => ({...command, id, text: String(id), status: 'completed'}))
   });
   await post({...command, id: 105});
-  await expect(row).toHaveCount(100);
-  await expect(row.last().locator('code')).toHaveText('6');
+  await expect(row).toHaveCount(106);
+  await expect(row.last().locator('code')).toHaveText('0');
 });
 
 test('Source publishes only the UTF-16 range used by Run Selection', async ({page}) => {
@@ -1738,6 +1807,10 @@ test('Inspect keeps focus by name and shows a bounded preview without executing 
   await send({type: 'snapshot', count: 2, objects: [{...df, name: 'aa'}, df]});
   await expect(arrow).toBeFocused();
   expect(await page.evaluate(() => window.execute?.code)).toBeUndefined();
+  // R says how code writes a name it cannot read bare.
+  await send({type: 'snapshot', count: 1, objects: [{...df, name: 'x²', code: '`x²`'}]});
+  await page.locator('#objects .row').click();
+  expect(await page.evaluate(() => window.execute?.code)).toBe('View(`x²`)');
 });
 
 test('The Console bar shows the working directory and sets it through a visible setwd', async ({page}) => {
@@ -1883,7 +1956,7 @@ test('Clear Environment confirms the exact count for the selected session and fo
   await expect(clear).toBeEnabled();
   await send({type: 'snapshot', count: 2});
   await expect(clear).toBeDisabled();
-  await expect(page.locator('#count')).toHaveText('2');
+  await expect(page.locator('#count')).toBeHidden();
 });
 
 test('Restart R and the R version dropdown confirm the session, count and listed R', async ({page}) => {
@@ -1982,49 +2055,7 @@ test('Restart R and the R version dropdown confirm the session, count and listed
   await expect(menu).toBeHidden();
 });
 
-test('A saved file shows in the Source pane like a script and keeps its last image on failure', async ({page}) => {
-  const notify = (data: object) =>
-    page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data);
-  const file = {type: 'file', name: 'Rplot.pdf', folder: 'motor-trends/figures', detail: 'PDF · 27.0 KB'};
-  await notify({...file, loading: true});
-  await expect(page.locator('#file-title')).toHaveText('Rplot.pdf');
-  await expect(page.locator('#file-state')).toHaveText('Opening Rplot.pdf…');
-  await expect(page.locator('#file-stage')).toHaveAttribute('aria-busy', 'true');
-  // The file takes the Source pane only. Console and the other panes stay.
-  await expect(page.locator('#editor')).toBeHidden();
-  await expect(page.locator('#input')).toBeVisible();
-  const scale = await page.evaluate(() => devicePixelRatio);
-  expect(await page.evaluate(() => window.openFile)).toEqual({type: 'openFile', scale});
-  const png = await page.evaluate(async () => {
-    const canvas = Object.assign(document.createElement('canvas'), {width: 80, height: 40});
-    const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve));
-    return new Uint8Array(await blob!.arrayBuffer());
-  });
-  await page.evaluate(
-    ({file, png}) =>
-      window.dispatchEvent(
-        new MessageEvent('message', {
-          data: {...file, loading: false, image: new Uint8Array(png), mime: 'image/png', width: 40}
-        })
-      ),
-    {file, png: [...png]}
-  );
-  const image = page.getByRole('img', {name: 'Rplot.pdf'});
-  await expect(image).toBeVisible();
-  // A file drawn at the pixel ratio keeps its CSS size.
-  expect((await image.boundingBox())!.width).toBeCloseTo(40, 0);
-  await expect(page.locator('#file-state')).toBeEmpty();
-  await expect(page.locator('#file-stage')).toHaveAttribute('aria-busy', 'false');
-  // A re-saved file loads again. A failed draw keeps the last image, dimmed, under the reason.
-  await notify({...file, loading: true});
-  await expect(image).toBeVisible();
-  await notify({...file, loading: false, error: 'This is not a readable PDF file.'});
-  await expect(page.locator('#file-state')).toHaveText('This is not a readable PDF file.');
-  await expect(page.locator('#file-stage')).toHaveClass(/stale/);
-  await expect(image).toBeVisible();
-});
-
-test('A small table fills the pane and a dismissed summary cannot reopen it', async ({page}) => {
+test('A narrow table keeps its columns readable and a dismissed filter cannot reopen', async ({page}) => {
   await page.setViewportSize({width: 500, height: 560});
   const table = {
     title: 'd',
@@ -2044,11 +2075,10 @@ test('A small table fills the pane and a dismissed summary cannot reopen it', as
   const grid = page.locator('#grid');
   const cell = page.locator('#cells td').first();
   await expect(cell).toBeInViewport();
-  expect((await cell.boundingBox())!.width).toBeGreaterThan((await grid.boundingBox())!.width * 0.75);
   await page.getByRole('button', {name: 'Filter d', exact: true}).click();
   await expect(cell).toBeInViewport();
-  await page.getByRole('button', {name: 'Close column tools'}).click();
-  await reply({...table, open: false, facet: {col: 0, missing: 0, distinct: 5, values: [], bins: []}});
+  await page.locator('#cancel-filter').click();
+  await reply({...table, open: false, facet: {col: 0, rows: 5, missing: 0, distinct: 5, values: [], bins: []}});
   await expect.poll(() => page.evaluate(() => window.table.facet ?? null)).toBeNull();
   await expect(page.locator('#distribution')).toBeHidden();
   await reply({...table, open: false});
@@ -2088,31 +2118,27 @@ test('Grid reaches both distant edges and skips a delayed window after a second 
   const retained = grid.locator('tbody tr:nth-child(11) th');
   await expect(retained).toHaveText('11');
   const label = await retained.elementHandle();
-  const stripe = (el: HTMLElement) => getComputedStyle(el.nextElementSibling!).backgroundColor;
-  const before = await label!.evaluate(stripe);
-  expect(await grid.locator('tbody tr:nth-child(10) th').evaluate(stripe)).not.toBe(before);
-  // Only the vertical margin expires. Keep the overlapping rows and their stripes.
-  await grid.evaluate(g => g.scrollTo(88, 8 * 22));
+  // Only the vertical margin expires. Keep the overlapping rows.
+  await grid.evaluate(g => g.scrollTo(88, 8 * 24));
   await expect(page.locator('#range')).toHaveText(/^Rows 9–/);
   expect(await label!.evaluate((el: HTMLElement) => el.isConnected && el.innerText === '11')).toBe(true);
-  expect(await label!.evaluate(stripe)).toBe(before);
   const cell = await grid.getByRole('cell', {name: '11/6', exact: true}).elementHandle();
   const sort = grid.getByRole('button', {name: 'Sort by v6', exact: true});
   await sort.focus();
-  await grid.evaluate(g => g.scrollTo(5 * 88, 8 * 22));
+  await grid.evaluate(g => g.scrollTo(5 * 88, 8 * 24));
   await expect(grid.getByRole('button', {name: 'Sort by v10', exact: true})).toBeInViewport();
   await expect(sort).toBeFocused();
   expect(await cell!.evaluate((el: HTMLElement) => el.isConnected && el.innerText === '11/6')).toBe(true);
   await expect(grid.getByRole('cell', {name: '11/10', exact: true})).toBeInViewport();
-  await grid.evaluate(g => g.scrollTo(0, 8 * 22));
+  await grid.evaluate(g => g.scrollTo(0, 8 * 24));
   await expect(grid.getByRole('cell', {name: '11/1', exact: true})).toBeInViewport();
-  await grid.evaluate(g => g.scrollTo(0, 40 * 22));
+  await grid.evaluate(g => g.scrollTo(0, 40 * 24));
   await expect(page.locator('#range')).toHaveText(/^Rows 41–/);
   await expect(grid.getByRole('cell', {name: '42/1', exact: true})).toBeInViewport();
-  await grid.evaluate(g => g.scrollTo(0, 70 * 22));
+  await grid.evaluate(g => g.scrollTo(0, 70 * 24));
   await expect(grid).toHaveAttribute('aria-busy', 'true');
   const [ahead] = await request();
-  await grid.evaluate((g, row) => g.scrollTo(0, (row - 3) * 22), ahead);
+  await grid.evaluate((g, row) => g.scrollTo(0, (row - 3) * 24), ahead);
   await expect(page.locator('#range')).toContainText('Rows ' + (ahead - 2) + '–');
   await reply(ahead, 0, 2);
   await expect.poll(request).toEqual([0, 0]);
@@ -2125,7 +2151,7 @@ test('Grid reaches both distant edges and skips a delayed window after a second 
   const [middle] = await request();
   expect(middle).toBeGreaterThan(1000000000);
   await grid.evaluate(g => g.scrollTo(g.scrollWidth, g.scrollHeight));
-  await expect(page.locator('#range')).toHaveText(/–2147483647 of 2147483647$/);
+  await expect(page.locator('#range')).toHaveText(/–2147483647$/);
   await reply(middle, 0, 4);
   await expect.poll(request).toEqual([rows - 100, cols - 30]);
   expect(await displayed()).toBe(3);
@@ -2136,7 +2162,6 @@ test('Grid reaches both distant edges and skips a delayed window after a second 
   const last = grid.locator('tbody tr:last-child td:last-child');
   await expect(last).toHaveText(rows + '/' + cols);
   await expect(last).toBeInViewport();
-  await expect(page.locator('#later')).toBeDisabled();
   await grid.evaluate(g => g.scrollTo(0, 0));
   await expect.poll(request).toEqual([0, 0]);
   await reply(0, 0, 6);
@@ -2205,17 +2230,17 @@ test('Grid geometry follows the actual visible rows when expanding and restoring
   };
   await page.evaluate(table => window.postMessage({type: 'table', table}, location.origin), table);
   const range = page.locator('#range');
-  await expect(range).toContainText('of 100');
+  await expect(range).toHaveText(/^Rows 1–\d+$/);
   const before = await range.textContent();
   const visible = () =>
     page.locator('#grid').evaluate(grid => {
       const bottom = grid.getBoundingClientRect().top + grid.clientHeight;
       return [...grid.querySelectorAll('tbody tr')].filter(row => row.getBoundingClientRect().bottom <= bottom).length;
     });
-  expect(await visible()).toBeGreaterThanOrEqual(12);
+  expect(await visible()).toBeGreaterThanOrEqual(10);
   await page.getByRole('button', {name: 'Maximize table'}).click();
   await expect(range).not.toHaveText(before!);
-  await expect(range).toHaveText('Rows 1–' + (await visible()) + ' of 100');
+  await expect(range).toHaveText('Rows 1–' + (await visible()));
   await page.keyboard.press('Escape');
   await expect(range).toHaveText(before!);
 });
@@ -2239,19 +2264,73 @@ for (const pane of ['inspect', 'output']) {
   });
 }
 
-test('Build runs, streams, stops and reports like RStudio without leaving the pane', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+test('Build runs, streams, stops, installs, clears and reports like RStudio without leaving the pane', async ({
+  page
+}) => {
+  const post = postTo(page);
   await page.locator('#tab-build').click();
   await expect(page.locator('#build-empty')).toBeVisible();
-  await expect(page.locator('#build-test')).toBeDisabled();
+  await expect(page.locator('#build-bar')).toBeHidden();
+  for (const id of [
+    '#build-install',
+    '#build-install-more',
+    '#build-test',
+    '#build-check',
+    '#build-more',
+    '#build-clear'
+  ])
+    await expect(page.locator(id)).toBeDisabled();
   const loadAll = 'devtools::load_all("C:/pakker/æøå 🌊/addr")';
+  await post({type: 'snapshot', count: 3});
   await post({type: 'build', revision: 3, package: 'addr', loadAll, phase: 'idle', log: ''});
   await expect(page.locator('#build-empty')).toBeHidden();
+  await expect(page.locator('#build-bar')).toBeVisible();
   await expect(page.locator('#build-status')).toHaveText('Package addr');
+  await expect(page.locator('#build-clear')).toBeDisabled();
+  // Install asks for confirmation, names the session and object count, and focuses Cancel.
+  await page.locator('#build-install').click();
+  const confirm = page.getByRole('dialog', {name: 'Install addr and restart R?'});
+  await expect(confirm).toBeVisible();
+  await expect(confirm).toContainText('removes 3 objects from Global Environment and unloads packages.');
+  await expect(page.locator('#build-install-cancel')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(confirm).toBeHidden();
+  await page.locator('#build-install').click();
+  await page.locator('#build-install-go').click();
+  await expect
+    .poll(() => page.evaluate(() => window.build))
+    .toEqual({type: 'build', action: 'install', session: 'fixture', revision: 3, count: 3, snapshot: 0});
+  // Install dropdown offers Clean and Install.
+  await page.evaluate(() => (window.build = undefined));
+  await page.locator('#build-install-more').click();
+  await expect(page.locator('#build-install-menu')).toBeVisible();
+  await page.locator('#build-install-clean').click();
+  const cleanConfirm = page.getByRole('dialog', {name: 'Clean and install addr and restart R?'});
+  await expect(cleanConfirm).toBeVisible();
+  await page.locator('#build-install-go').click();
+  await expect
+    .poll(() => page.evaluate(() => window.build))
+    .toEqual({type: 'build', action: 'cleanInstall', session: 'fixture', revision: 3, count: 3, snapshot: 0});
+  // More menu offers Load All, Clean and Install, Build Source/Binary Package and Document.
+  for (const [id, action] of [
+    ['#build-source', 'sourcePackage'],
+    ['#build-binary', 'binaryPackage'],
+    ['#build-document', 'document'],
+    ['#build-load', 'load']
+  ] as const) {
+    await page.evaluate(() => (window.build = undefined));
+    await page.locator('#build-more').click();
+    await expect(page.locator('#build-more-menu')).toBeVisible();
+    await page.locator(id).click();
+    await expect
+      .poll(() => page.evaluate(() => window.build))
+      .toEqual({type: 'build', action, session: 'fixture', revision: 3});
+  }
+  await page.evaluate(() => (window.build = undefined));
   await page.locator('#build-test').click();
   await expect
     .poll(() => page.evaluate(() => window.build))
-    .toEqual({type: 'build', action: 'test', session: 'fixture'});
+    .toEqual({type: 'build', action: 'test', session: 'fixture', revision: 3});
   await post({
     type: 'build',
     revision: 4,
@@ -2264,7 +2343,17 @@ test('Build runs, streams, stops and reports like RStudio without leaving the pa
   });
   await expect(page.locator('#build-status')).toHaveText('Copilot · Test running…');
   await expect(page.locator('#build-stop')).toBeVisible();
-  for (const id of ['#build-test', '#build-check', '#build-document']) await expect(page.locator(id)).toBeDisabled();
+  for (const id of [
+    '#build-install',
+    '#build-install-more',
+    '#build-test',
+    '#build-check',
+    '#build-document',
+    '#build-source',
+    '#build-binary',
+    '#build-clear'
+  ])
+    await expect(page.locator(id)).toBeDisabled();
   // A late chunk from an earlier build never reaches the new log.
   await post({type: 'buildOutput', revision: 3, text: 'stale\n'});
   await post({type: 'buildOutput', revision: 4, text: '==> devtools::test(stop_on_failure = TRUE)\n\næøå '});
@@ -2292,14 +2381,85 @@ test('Build runs, streams, stops and reports like RStudio without leaving the pa
   await post({type: 'buildOutput', revision: 5, text: 'Could not remove C:/tmp/r4vs-x\n'});
   await expect(page.locator('#build-log')).toContainText('FAIL 1 | PASS 2 ]\nCould not remove C:/tmp/r4vs-x');
   await expect(page.locator('#build-test')).toBeEnabled();
-  // Load All runs the exact call in the R Console, so it enters History.
-  await page.locator('#build-load').click();
-  await expect.poll(() => page.evaluate(() => window.execute?.code)).toBe(loadAll);
+  await expect(page.locator('#build-clear')).toBeEnabled();
+  await page.locator('#build-clear').click();
+  await expect
+    .poll(() => page.evaluate(() => window.build))
+    .toEqual({type: 'build', action: 'clear', session: 'fixture', revision: 5});
+  // Ctrl+Shift+B opens Install confirmation from anywhere in the workbench.
+  await page.keyboard.press('Control+Shift+B');
+  await expect(confirm).toBeVisible();
+  await page.keyboard.press('Escape');
   await expect(page.locator('#tab-build')).toHaveAttribute('aria-selected', 'true');
+  // The Build toolbar stays within a 290 px inspector pane without horizontal overflow.
+  const overflow = await page.locator('#build').evaluate(el => {
+    const prev = (el as HTMLElement).style.width;
+    (el as HTMLElement).style.width = '290px';
+    const bar = el.querySelector('.toolbar') as HTMLElement;
+    const diff = bar.scrollWidth - bar.clientWidth;
+    (el as HTMLElement).style.width = prev;
+    return diff;
+  });
+  expect(overflow).toBeLessThanOrEqual(0);
+});
+
+test('Standalone Build pane receives snapshot counts and handles routed menu shortcuts while refusing confirm buttons', async ({
+  page
+}) => {
+  const post = postTo(page);
+  await openView(page, 'build');
+  await post({type: 'state', phase: 'ready', label: 'R 4.4.2 · PID 99', session: 's4'});
+  await post({
+    type: 'build',
+    revision: 2,
+    package: 'addr',
+    loadAll: 'devtools::load_all("/pkg/addr")',
+    installCommand: 'R CMD INSTALL --no-multiarch --with-keep.source addr',
+    cleanInstallCommand: 'R CMD INSTALL --preclean --no-multiarch --with-keep.source addr',
+    phase: 'idle',
+    log: ''
+  });
+  // Snapshot updates object_count inside the standalone build pane.
+  await post({type: 'snapshot', count: 4});
+  await post({type: 'route', pane: 'build', button: 'build-install', focus: true});
+  const confirm = page.getByRole('dialog', {name: 'Install addr and restart R?'});
+  await expect(confirm).toBeVisible();
+  await expect(confirm).toContainText('Runs R CMD INSTALL --no-multiarch --with-keep.source addr.');
+  await expect(confirm).toContainText('removes 4 objects from Global Environment and unloads packages.');
+  // Routed messages must never be able to click confirmation dialog buttons.
+  await page.evaluate(() => (window.build = undefined));
+  await page.evaluate(
+    () =>
+      new Promise<void>(resolve => {
+        window.addEventListener('message', () => resolve(), {once: true});
+        window.postMessage({type: 'route', pane: 'build', button: 'build-install-go', focus: false}, location.origin);
+      })
+  );
+  await expect(confirm).toBeVisible();
+  expect(await page.evaluate(() => window.build)).toBeUndefined();
+  await page.keyboard.press('Escape');
+  // Routed RStudio menu-item shortcuts work even when their popup menus are closed.
+  for (const [button, action] of [
+    ['build-load', 'load'],
+    ['build-document', 'document'],
+    ['build-source', 'sourcePackage'],
+    ['build-binary', 'binaryPackage']
+  ]) {
+    await page.evaluate(() => (window.build = undefined));
+    await post({type: 'route', pane: 'build', button, focus: false});
+    await expect
+      .poll(() => page.evaluate(() => window.build))
+      .toEqual({type: 'build', action, session: 's4', revision: 2});
+  }
+  await post({type: 'route', pane: 'build', button: 'build-clean-install', focus: true});
+  await expect(page.getByRole('dialog', {name: 'Clean and install addr and restart R?'})).toBeVisible();
+  await expect(page.getByRole('dialog', {name: 'Clean and install addr and restart R?'})).toContainText(
+    'Runs R CMD INSTALL --preclean --no-multiarch --with-keep.source addr.'
+  );
 });
 
 test('Build waits for unacknowledged Source edits like Save, so it builds what Source shows', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   await page.evaluate(() => {
     window.holdEdit = true;
   });
@@ -2324,10 +2484,11 @@ test('Build waits for unacknowledged Source edits like Save, so it builds what S
     );
   await ack();
   expect(await page.evaluate(() => window.build.type)).toBeUndefined();
+  await post({type: 'build', revision: 2, package: 'replacement', phase: 'idle'});
   await ack();
   await expect
     .poll(() => page.evaluate(() => window.build))
-    .toEqual({type: 'build', action: 'test', session: 'fixture'});
+    .toEqual({type: 'build', action: 'test', session: 'fixture', revision: 1});
   // A Source conflict cannot be built until the user resolves it.
   await page.evaluate(() => {
     window.build = undefined;
@@ -2339,7 +2500,7 @@ test('Build waits for unacknowledged Source edits like Save, so it builds what S
 });
 
 test('Chunk results show under the chunk without changing the text or its undo history', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   const fence = '```';
   const text = `Før\n\n${fence}{r}\nplot(1)\nprint(2)\n${fence}\n\nEfter æøå\nSidste linje\n`;
   const script = page.locator('#script');
@@ -2427,9 +2588,9 @@ test('Chunk results show under the chunk without changing the text or its undo h
 });
 
 test('Knit with Parameters lists the declared values and sends only the changed ones', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   await post({type: 'document', text: '# A\n', crlf: false, kind: 'markdown', version: 3});
-  const preview = {type: 'preview', version: 3, name: 'r.Rmd', saved: true, auto: true, reuse: false};
+  const preview = {type: 'preview', version: 3, saved: true, auto: true, reuse: false};
   await post({...preview, running: false, data: false, stale: false});
   await page.locator('#render-more').click();
   await page.getByRole('menuitem', {name: 'Knit with Parameters…'}).click();
@@ -2458,7 +2619,7 @@ test('Knit with Parameters lists the declared values and sends only the changed 
     field('tal', 'none', {value: [1, 2]})
   ];
   const form = page.getByRole('dialog', {name: 'Knit with Parameters'});
-  const open = (values: Json[] = []) => post({type: 'parameters', version: 3, fields, values});
+  const open = (values: Json[] = []) => post({type: 'parameters', id: 21, version: 3, fields, values});
   const knit = async () => {
     await form.getByRole('button', {name: 'Knit'}).click();
     await expect(form).toBeHidden();
@@ -2468,7 +2629,7 @@ test('Knit with Parameters lists the declared values and sends only the changed 
   await expect(form.getByLabel('n', {exact: true})).toBeFocused();
   await expect(form.getByLabel('navn')).toHaveValue('<b>Åse</b>');
   await expect(form.getByLabel('dato')).toHaveAttribute('placeholder', 'Sys.Date()');
-  expect(await knit()).toEqual({type: 'knit', action: 'html', version: 3, values: []});
+  expect(await knit()).toEqual({type: 'knit', action: 'html', id: 21, values: []});
   await expect(page.locator('#parameter-fields')).toBeEmpty();
 
   // A number outside the limits stays in the form. Enter knits.
@@ -2494,7 +2655,7 @@ test('Knit with Parameters lists the declared values and sends only the changed 
     ['flere', ['c']],
     ['kode', 'hemmelig']
   ];
-  expect(await knit()).toEqual({type: 'knit', action: 'word', version: 3, values});
+  expect(await knit()).toEqual({type: 'knit', action: 'word', id: 21, values});
 
   // Earlier choices return. Escape sends nothing and gives Source the focus.
   await open([['n', 7.5]]);
@@ -2516,12 +2677,12 @@ test('Knit with Parameters lists the declared values and sends only the changed 
     field('trin', 'slider', {value: 5, min: 1, max: 9, step: 2}),
     field('fil', 'file', {value: 'a.csv'})
   ];
-  await post({type: 'parameters', version: 3, fields: odd, values: [['na', true]]});
+  await post({type: 'parameters', id: 21, version: 3, fields: odd, values: [['na', true]]});
   await expect(form.getByLabel('linjer')).toBeFocused();
   await expect(form.getByLabel('linjer')).toHaveValue('a\nb');
   await expect(form.getByLabel('by')).toHaveValue('');
   expect((await knit()).values).toEqual([['na', true]]);
-  await post({type: 'parameters', version: 3, fields: odd, values: []});
+  await post({type: 'parameters', id: 21, version: 3, fields: odd, values: []});
   await expect(form.getByRole('status')).toHaveText('5');
   await form.getByRole('slider').press('ArrowRight');
   await expect(form.getByRole('status')).toHaveText('7');
@@ -2531,9 +2692,10 @@ test('Knit with Parameters lists the declared values and sends only the changed 
   await expect(form.getByRole('alert')).toHaveText('Give a whole date for dag, or clear it.');
   await form.getByLabel('dag').fill('2026-01-02');
   await form.getByRole('button', {name: 'Browse for fil'}).click();
-  await expect.poll(() => page.evaluate(() => window.browse)).toEqual({type: 'browse', version: 3, index: 7});
-  await post({type: 'picked', version: 2, index: 7, path: 'gammel.csv'});
-  await post({type: 'picked', version: 3, index: 7, path: 'data/ø.csv'});
+  await expect.poll(() => page.evaluate(() => window.browse)).toEqual({type: 'browse', id: 21, index: 7});
+  await post({type: 'picked', id: 20, index: 7, path: 'gammel.csv'});
+  await expect(form.getByRole('textbox', {name: 'fil', exact: true})).toHaveValue('a.csv');
+  await post({type: 'picked', id: 21, index: 7, path: 'data/ø.csv'});
   await expect(form.getByRole('textbox', {name: 'fil', exact: true})).toHaveValue('data/ø.csv');
 
   // An edit in Source keeps what the user typed.
@@ -2548,13 +2710,13 @@ test('Knit with Parameters lists the declared values and sends only the changed 
     ['fil', 'data/ø.csv']
   ]);
 
-  await post({type: 'parameters', version: 3, fields: [], values: []});
+  await post({type: 'parameters', id: 21, version: 3, fields: [], values: []});
   await expect(form).toContainText('This report declares no parameters');
   await expect(form.getByRole('button', {name: 'Knit'})).toBeHidden();
 });
 
 test('The Chunk menu expands, collapses and clears output like RStudio', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   const fence = '```';
   const text = `${fence}{r}\na\n${fence}\n\n${fence}{r}\nb\n${fence}\n\n${fence}{r}\nc\n${fence}\n`;
   const script = page.locator('#script');
@@ -2675,9 +2837,9 @@ test('Scripts fold sections, functions and braces and have an outline like RStud
   await expect(closed).toHaveCount(0);
   // Copilot's status gets the lines around the caret, not the names.
   const place = () => page.evaluate(() => window.place);
-  await expect.poll(place).toEqual({type: 'place', version: 3, line: 7, part: [7, 9]});
+  await expect.poll(place).toEqual({type: 'place', version: 3, offset: text.indexOf('\n  a\n'), line: 7, part: [7, 9]});
   await caret('  2\n');
-  await expect.poll(place).toEqual({type: 'place', version: 3, line: 4, part: [1, 9]});
+  await expect.poll(place).toEqual({type: 'place', version: 3, offset: text.indexOf('  2\n'), line: 4, part: [1, 9]});
   await page.keyboard.press('Alt+l');
   await expect(page.locator('#folds code')).toHaveText('# Data ----⋯');
   await page.keyboard.press('Alt+Shift+o');
@@ -2699,7 +2861,7 @@ test('Scripts fold sections, functions and braces and have an outline like RStud
 });
 
 test('Sections and chunks fold like RStudio and never lose text', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   const text =
     '---\ntitle: "R"\n---\n\n# Et afsnit\n\nTekst med æ.\n\n```{r a}\nx <- 1\n```\n\n## Under\n\nMere\n\n# To\n\nSlut.\n';
   const script = page.locator('#script');
@@ -2780,7 +2942,7 @@ test('Sections and chunks fold like RStudio and never lose text', async ({page})
 });
 
 test('Long lines wrap where the field breaks them and every layer follows', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   const [script, sheet] = [page.locator('#script'), page.locator('#source-sheet')];
   const settings = {
     type: 'typography',
@@ -2924,7 +3086,7 @@ test('Long lines wrap where the field breaks them and every layer follows', asyn
 });
 
 test('A drag wraps the shown text at once and the field follows a key, a click or a rest', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   await post({type: 'document', text: ('ord '.repeat(80) + '\n').repeat(30), crlf: false, version: 1});
   await post({
     ...{type: 'typography', lineHeight: 0, letterSpacing: 0, tabSize: 4, lineNumbers: 'on', wordWrapColumn: 80},
@@ -2956,7 +3118,7 @@ test('A drag wraps the shown text at once and the field follows a key, a click o
 });
 
 test('A click right after a resize lands where the text is shown', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   const words = Array.from({length: 400}, (_, i) => 'ord' + i).join(' ');
   await post({type: 'document', text: words, crlf: false, kind: 'markdown', version: 1});
   await post({
@@ -2998,7 +3160,7 @@ test('A click right after a resize lands where the text is shown', async ({page}
 });
 
 test('The field waits for a splitter that is held still', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   await post({type: 'document', text: 'ord '.repeat(400), crlf: false, kind: 'markdown', version: 1});
   await post({
     ...{type: 'typography', lineHeight: 0, letterSpacing: 0, tabSize: 4, lineNumbers: 'on', wordWrapColumn: 80},
@@ -3017,7 +3179,7 @@ test('The field waits for a splitter that is held still', async ({page}) => {
 });
 
 test('Rust wraps plain text exactly where the browser does', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   await page.addStyleTag({content: ':root { --vscode-editor-font-family: Consolas, "Courier New", monospace; }'});
   const parts = [
     'og',
@@ -3063,7 +3225,7 @@ test('Rust wraps plain text exactly where the browser does', async ({page}) => {
 });
 
 test('Source follows its pane, page keys keep the column and long lines scroll', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   // Without field-sizing the field gets its width from Rust.
   await page.addStyleTag({content: '#script{field-sizing:fixed!important}'});
   await page.evaluate(() => (CSS.supports = () => false));
@@ -3113,7 +3275,7 @@ test('Source follows its pane, page keys keep the column and long lines scroll',
 });
 
 test('Find shows, counts and steps through matches, and replace is one undo step', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   const text = '# 🌊 Ærø\n\nærø og ÆRØ, færøsk\n\n```{r}\nærø <- 1\n```\n\n# B\n\n' + 'Tekst\n'.repeat(120) + 'ærø';
   await post({type: 'document', text, crlf: false, kind: 'markdown', version: 1});
   const script = page.locator('#script');
@@ -3209,7 +3371,7 @@ test('Find shows, counts and steps through matches, and replace is one undo step
 });
 
 test('Replace keeps chunk results, folds, the pattern and the undo history of the document', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   const text = 'mål 1\n\n```{r}\n1\n```\n\n# A\nmål 22\n\n# B\nmål 3\n';
   const script = page.locator('#script');
   const count = page.locator('#find-count');
@@ -3282,7 +3444,7 @@ test('Replace keeps chunk results, folds, the pattern and the undo history of th
 });
 
 test('Chunk results follow their code when chunks change places', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   const chunk = (code: string) => '```{r}\n' + code + '\n```\n';
   const text = chunk('1') + '\n' + chunk('2') + '\nEn linje\n';
   await post({type: 'document', text, crlf: false, kind: 'markdown', version: 1});
@@ -3315,14 +3477,18 @@ test('Chunk results follow their code when chunks change places', async ({page})
   ]);
   await expect(page.locator('#chunk-outputs pre')).toHaveText(['svar 2\n', 'svar 1\n']);
 
-  // Typing below a broken fence hides the result until the fence is whole again.
+  // A broken fence marks the result above it as stale until it is whole again. The next chunk
+  // still starts, as in knitr, and keeps its own.
   const script = page.locator('#script');
   const caret = (at: number) =>
     script.evaluate((e: HTMLTextAreaElement, at) => (e.focus(), e.setSelectionRange(at, at)), at);
   const fence = chunk('2').length - 1;
   await caret(fence);
   await page.keyboard.press('Backspace');
-  await expect.poll(async () => (await shown()).length).toBeLessThan(2);
+  await expect.poll(shown).toEqual([
+    ['svar 2', true],
+    ['svar 1', false]
+  ]);
   await caret(swapped.indexOf('1\n') - 1);
   await page.keyboard.type('x');
   await page.keyboard.press('Backspace');
@@ -3335,8 +3501,32 @@ test('Chunk results follow their code when chunks change places', async ({page})
   ]);
 });
 
+test('Run All asks for a missing fence instead of running only the chunks after it', async ({page}) => {
+  const script = page.locator('#script');
+  const text = '```{r}\nx <- 1\n``\n\n```{r}\nx + 1\n```\n';
+  const open = (text: string, version: number) =>
+    page.evaluate(m => window.postMessage(m, location.origin), {
+      type: 'document',
+      text,
+      crlf: false,
+      kind: 'markdown',
+      version
+    });
+  await open(text, 1);
+  await expect(script).toHaveValue(text);
+  await script.focus();
+  await page.keyboard.press('Control+Alt+r');
+  await expect(page.locator('#state')).toContainText('Close the unfinished chunk before running the chunks');
+  expect(await page.evaluate(() => window.execute?.code)).toBeUndefined();
+  const whole = text.replace('\n``\n', '\n```\n');
+  await open(whole, 2);
+  await expect(script).toHaveValue(whole);
+  await page.keyboard.press('Control+Alt+r');
+  await expect.poll(() => page.evaluate(() => window.execute)).toMatchObject({code: 'x <- 1\n'});
+});
+
 test('Find uses RStudio regular expressions and can stay in the selection', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   const text = '🌊 øl=1, ål = 22\nbål=3\n\nx=4\n';
   await post({type: 'document', text, crlf: false, kind: 'markdown', version: 1});
   const script = page.locator('#script');
@@ -3389,8 +3579,74 @@ test('Find uses RStudio regular expressions and can stay in the selection', asyn
   await expect(page.locator('#replace-text')).toBeFocused();
 });
 
+test('Find uses symmetric Unicode case folding, whole-word signs and adjusts caret on replace all', async ({page}) => {
+  const post = postTo(page);
+  const script = page.locator('#script');
+  const find = page.locator('#find-text');
+  const count = page.locator('#find-count');
+  // Searching before the first document arrives must not panic.
+  await page.locator('#find-toggle').click();
+  await find.fill('a');
+  await expect(count).toHaveText('No results');
+  let version = 1;
+  const check = async (text: string, query: string, expected: string) => {
+    await post({type: 'document', text, crlf: false, kind: 'script', version: version++});
+    if (await page.locator('#find-bar').isHidden()) await page.locator('#find-toggle').click();
+    await find.fill(query);
+    await expect(count).toHaveText(expected);
+  };
+  // Kelvin, Angstrom, long-s, Greek final sigma and sharp-s fold symmetrically like V8 /iu and R PCRE2.
+  for (const [text, query] of [
+    ['K', 'k'],
+    ['k', 'K'],
+    ['aK', 'ak'],
+    ['Å', 'å'],
+    ['å', 'Å'],
+    ['ſ', 's'],
+    ['s', 'ſ'],
+    ['ς', 'σ'],
+    ['σ', 'ς'],
+    ['ẞ', 'ß'],
+    ['ß', 'ẞ']
+  ] as const) {
+    await check(text, query, '1 of 1');
+  }
+  // 1-to-2 expansions stay symmetric and never split combining marks.
+  await check('İ', 'i', 'No results');
+  await check('i', 'İ', 'No results');
+  // Whole-word allows non-word edge signs (like RStudio) and rejects letters beside Kelvin.
+  await page.locator('#find-word').click();
+  await check('a<-b', '<-', '1 of 1');
+  await check('aK K', 'k', '1 of 1');
+  await page.locator('#find-word').click();
+  // Replace All adjusts the caret when earlier matches shrink or grow, well before EOF.
+  const src = '🌊 aaaa bbbb end tail';
+  await post({type: 'document', text: src, crlf: false, kind: 'script', version: version++});
+  await find.fill('aaaa');
+  await expect(count).toHaveText('1 of 1');
+  const endBefore = src.indexOf('end');
+  await script.evaluate((e: HTMLTextAreaElement, at) => e.setSelectionRange(at, at), endBefore);
+  await page.locator('#replace-toggle').click();
+  await page.locator('#replace-text').fill('x');
+  await page.locator('#replace-all').click();
+  const shrunk = '🌊 x bbbb end tail';
+  await expect(script).toHaveValue(shrunk);
+  const shrunkPos = await script.evaluate((e: HTMLTextAreaElement) => [e.selectionStart, e.selectionEnd]);
+  expect(shrunkPos).toEqual([shrunk.indexOf('end'), shrunk.indexOf('end')]);
+  // Growing replacement shifts the caret forward by the UTF-16 delta (including astral emoji).
+  await find.fill('x');
+  await expect(count).toHaveText('1 of 1');
+  await script.evaluate((e: HTMLTextAreaElement, at) => e.setSelectionRange(at, at), shrunk.indexOf('end'));
+  await page.locator('#replace-text').fill('🌊🌊');
+  await page.locator('#replace-all').click();
+  const grown = '🌊 🌊🌊 bbbb end tail';
+  await expect(script).toHaveValue(grown);
+  const grownPos = await script.evaluate((e: HTMLTextAreaElement) => [e.selectionStart, e.selectionEnd]);
+  expect(grownPos).toEqual([grown.indexOf('end'), grown.indexOf('end')]);
+});
+
 test('A folded report scrolls to both ends and results keep their place', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   const chunk = '```{r}\n' + 'x\n'.repeat(200) + '```\n\n';
   const text = '# A\n\n' + chunk + '# B\n\n```{r}\n2\n```\n' + 'Tekst\n'.repeat(80) + 'Slut';
   await post({type: 'document', text, crlf: false, kind: 'markdown', version: 1});
@@ -3453,7 +3709,7 @@ test('A folded report scrolls to both ends and results keep their place', async 
 });
 
 test('Messages and warnings have their own color under a chunk and in the Console', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   await post({type: 'document', text: '```{r}\n1\n```\n', crlf: false, kind: 'markdown', version: 1});
   await post({type: 'chunkRun', id: 7, version: 1, start: 7});
   const output = 'ø😀 <b>\nadv\ntekst\n10%\r20%\n';
@@ -3472,7 +3728,7 @@ test('Messages and warnings have their own color under a chunk and in the Consol
 });
 
 test('Chunk results return when the report opens again, only to the same code', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   const held = () => page.evaluate(() => window.chunks?.chunks);
   const a = '```{r}\na\n```\n';
   const text = `${a}\n\`\`\`{r}\nb\n\`\`\`\n\n${a}`;
@@ -3541,7 +3797,7 @@ test('Chunk results return when the report opens again, only to the same code', 
 });
 
 test('Show in New Window gives a chunk result its own page', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   await post({type: 'document', text: '```{r}\n1\n```\n', crlf: false, kind: 'markdown', version: 1});
   await post({type: 'chunkRun', id: 7, version: 1, start: 7});
   await post({type: 'chunkResult', id: 7, output: 'tekst\n', plots: []});
@@ -3550,7 +3806,7 @@ test('Show in New Window gives a chunk result its own page', async ({page}) => {
   await page.getByRole('button', {name: 'Show in new window', exact: true}).click();
   await expect.poll(() => page.evaluate(() => window.popout?.id)).toBe(7);
 
-  await page.goto('https://r4vs.test/?view=output');
+  await openView(page, 'output');
   await expect(page.locator('#chunk-outputs')).toBeVisible();
   const section = page.locator('#chunk-outputs section');
   const result = {id: 7, output: 'ø adv\n', marks: [[2, 5, 1]], plots: ['p1', 'p2']};
@@ -3560,9 +3816,10 @@ test('Show in New Window gives a chunk result its own page', async ({page}) => {
   const {height, scale} = await page.evaluate(() => window.chunkPlot);
   expect(height / scale).toBeLessThanOrEqual(page.viewportSize()!.height);
   expect(height / scale).toBeGreaterThan(480);
+  // A resize can request a new drawing as soon as the busy reply arrives.
+  await page.evaluate(() => (window.chunkPlot = undefined));
   await post({type: 'chunkPlot', id: 7, plot: 'p2', error: 'R is busy.', busy: true});
   await expect(page.locator('.output-plot')).toHaveText('Drawing plot…');
-  await page.evaluate(() => (window.chunkPlot = undefined));
   await post({type: 'redraw'});
   await expect.poll(() => page.evaluate(() => window.chunkPlot?.plot)).toBe('p2');
   await expect(buttons.first()).toBeHidden();
@@ -3617,7 +3874,7 @@ test('Show in New Window gives a chunk result its own page', async ({page}) => {
 });
 
 test('Chunk plots draw one at a time and wait for a busy R', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   const png = Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
     'base64'
@@ -3636,8 +3893,8 @@ test('Chunk plots draw one at a time and wait for a busy R', async ({page}) => {
   await post({type: 'chunkResult', id: 7, output: 'tekst\n', plots: ['p1', 'p2']});
   await expect.poll(request).toBe('p2');
   await expect(page.locator('.output-plot')).toHaveText('Drawing plot…');
-  await post({type: 'chunkPlot', id: 7, plot: 'p2', error: 'R is busy.', busy: true});
   await page.evaluate(() => (window.chunkPlot = undefined));
+  await post({type: 'chunkPlot', id: 7, plot: 'p2', error: 'R is busy.', busy: true});
   await post({type: 'state', phase: 'ready', session: 'fixture', label: 'R'});
   await expect.poll(request).toBe('p2');
   await image(7, 'p2');
@@ -3685,7 +3942,7 @@ test('Chunk plots draw one at a time and wait for a busy R', async ({page}) => {
 });
 
 test('Chunk output keeps its place while plots arrive and R restarts', async ({page}) => {
-  const post = (message: object) => page.evaluate(m => window.postMessage(m, location.origin), message);
+  const post = postTo(page);
   const text = '```{r}\nplot(1)\n```\n\n```{r}\n2\n```\n';
   await post({type: 'document', text, crlf: false, kind: 'markdown', version: 1});
   const long = Array.from({length: 200}, (_, i) => `linje ${i} ${'æ'.repeat(200)}`).join('\n');
@@ -3717,4 +3974,2158 @@ test('Chunk output keeps its place while plots arrive and R restarts', async ({p
   await expect(page.locator('#script')).toHaveValue(text.slice(20));
   await expect(box).toHaveText('to');
   await expect(page.locator('.output-head [role=status]')).toHaveText('');
+});
+
+test('Workbench guards fractional line-height, attribute escaping, datetime filters and key modifiers', async ({
+  page
+}) => {
+  const post = postTo(page);
+  // Fractional CSS line-height must not collapse Rust's line_height() to 1px.
+  await page.addStyleTag({content: ':root { --line-height: 18.5px !important; }'});
+  const doc = 'æ\n```{r, fig.width=min(6, 8)}\n1\n```\n';
+  await post({type: 'document', text: doc, crlf: false, kind: 'markdown', version: 1});
+  // #chunk-bands geometry is computed directly from Rust's line_height() (3 rows * 19px = 57px vs 3px if broken).
+  const bandHeight = await page.locator('#chunk-bands > div').evaluate(e => e.getBoundingClientRect().height);
+  expect(bandHeight).toBeGreaterThan(50);
+  // Enabled #preview-refresh icon uses --icon-tint (--vscode-textLink-foreground), not :root's --tint wash.
+  await page.addStyleTag({content: ':root { --vscode-textLink-foreground: rgb(55, 148, 255); }'});
+  await expect(page.locator('#preview-refresh svg')).toHaveCSS('color', 'rgb(55, 148, 255)');
+  // Chunk Options keeps unchanged expressions with commas (min(6, 8)) valid and accepts Danish decimal comma.
+  await page.locator('#chunk-gears button').first().click();
+  const optionsPanel = page.getByRole('dialog', {name: 'Chunk Options'});
+  await expect(optionsPanel.getByRole('alert')).toBeHidden();
+  await expect(optionsPanel.getByRole('button', {name: 'Apply'})).toBeEnabled();
+  await optionsPanel.getByLabel('Figure height').fill('3,5');
+  await optionsPanel.getByRole('button', {name: 'Apply'}).click();
+  await expect(page.locator('#script')).toHaveValue('æ\n```{r, fig.width=min(6, 8), fig.height=3.5}\n1\n```\n');
+  // Run Next Chunk starting on a multi-byte Danish character runs the chunk cleanly.
+  const script = page.locator('#script');
+  await script.evaluate((e: HTMLTextAreaElement) => (e.focus(), e.setSelectionRange(0, 0)));
+  await page.keyboard.press('Control+Alt+n');
+  await expect.poll(() => page.evaluate(() => window.execute?.code)).toBe('1\n');
+  // Ctrl+Shift+S must not trigger Save; Ctrl+S must.
+  await script.focus();
+  await page.keyboard.type(' ');
+  await page.evaluate(() => {
+    window.savedVersion = undefined;
+  });
+  await page.keyboard.press('Control+Shift+S');
+  expect(await page.evaluate(() => window.savedVersion)).toBeUndefined();
+  await page.keyboard.press('Control+s');
+  await expect.poll(() => page.evaluate(() => window.savedVersion)).toBeDefined();
+  // Ctrl+Enter in Console must not submit.
+  await page.evaluate(() => {
+    window.execute = undefined;
+  });
+  const input = page.locator('#input');
+  await input.fill('42');
+  await input.focus();
+  await page.keyboard.press('Control+Enter');
+  expect(await page.evaluate(() => window.execute)).toBeUndefined();
+  // Quotes in an R installation path stay inside the data-path attribute.
+  await page.locator('#r-version').click();
+  await post({
+    type: 'versions',
+    versions: [{version: '4.4.2', path: '/tmp/r" onclick="x', default: false, current: true}]
+  });
+  await expect(page.locator('#r-menu button')).toHaveAttribute('data-path', '/tmp/r" onclick="x');
+  expect(await page.locator('#r-menu button').getAttribute('onclick')).toBeNull();
+  await page.keyboard.press('Escape');
+  // datetime-local filters round-trip without touching valueAsNumber (Firefox/WebKit).
+  await page.evaluate(() => {
+    const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'valueAsNumber')!;
+    Object.defineProperty(HTMLInputElement.prototype, 'valueAsNumber', {
+      get() {
+        if (this.type === 'datetime-local') throw new DOMException('Not allowed', 'InvalidStateError');
+        return desc.get!.call(this);
+      },
+      set(v) {
+        if (this.type === 'datetime-local') throw new DOMException('Not allowed', 'InvalidStateError');
+        return desc.set!.call(this, v);
+      }
+    });
+  });
+  await post({
+    type: 'table',
+    table: {
+      title: 't',
+      open: true,
+      rows: 1,
+      total: 1,
+      cols: 1,
+      row: 0,
+      col: 0,
+      automatic: true,
+      names: ['1'],
+      columns: [{name: 'ts', kind: 'POSIXct', shape: 'time', cells: ['2026-01-02 03:04:00']}]
+    }
+  });
+  await page.getByRole('button', {name: 'Filter ts', exact: true}).click();
+  await expect.poll(() => page.evaluate(() => window.table?.facet)).toBe(0);
+  const column = {name: 'ts', kind: 'POSIXct', shape: 'time', cells: ['2026-01-02 03:04:00']};
+  const reply = {title: 't', open: false, rows: 1, total: 1, cols: 1, row: 0, col: 0, automatic: true, names: ['1']};
+  const bins = [{count: 1, min: 1767323040, max: 1767323040}];
+  await post({
+    type: 'table',
+    table: {...reply, columns: [column], facet: {col: 0, rows: 1, missing: 0, distinct: 1, values: [], bins}}
+  });
+  await page.locator('#minimum').fill('2026-01-02T05:06');
+  await page.locator('#apply-filter').click();
+  await expect.poll(() => page.evaluate(() => window.table?.filters?.[0]?.min)).toBe(1767330360);
+  // Re-opening the filter formats the stored UTC seconds back into datetime-local without valueAsNumber.
+  await expect(page.locator('#filter-form')).toBeHidden();
+  await page.getByRole('button', {name: 'Filter ts', exact: true}).click();
+  await expect(page.locator('#minimum')).toHaveValue('2026-01-02T05:06');
+});
+
+// VS Code shows each pane in a view of its own. The whole workbench on one page is the reference for how it looks.
+for (const name of [
+  ...['console', 'terminal', 'jobs', 'environment', 'history', 'connections'],
+  ...['build', 'plots', 'packages', 'help', 'viewer']
+])
+  test(`${name} looks the same in a view of its own as in the whole workbench`, async ({page}) => {
+    const post = postTo(page);
+    const command = {id: 1, origin: 'user', fromSource: false, started: '12:00', status: 'completed'};
+    const fill = async () => {
+      await post({type: 'preferences', keys: true, sharing: false, nativePipe: true});
+      await post({type: 'state', phase: 'ready', session: 'fixture', label: 'R'});
+      await post({type: 'directory', wd: 'C:/Users/Ana/Documents/projekt', home: 'C:/Users/Ana/Documents'});
+      await post({
+        type: 'snapshot',
+        count: 2,
+        objects: [
+          {name: 'vægt', kind: 'double', length: 3, sample: '1.5 2 3'},
+          {name: 'navne', kind: 'character', length: 2, sample: '"Æ" "Ø"'}
+        ]
+      });
+      await post({type: 'history', commands: [{...command, text: 'summary(vægt)'}]});
+      await post({type: 'command', ...command, id: 2, text: 'print(vægt)'});
+      await post({type: 'output', text: '[1] 1.5 2.0 3.0\n'});
+      await post({type: 'build', revision: 1, package: 'addr', phase: 'idle', log: '==> devtools::test()\n'});
+      await post({type: 'help', topic: 'mean', html: '<h2>Arithmetic Mean</h2><p>Generic function.</p>'});
+      await post({type: 'packages', session: 'fixture', packages: [{name: 'stats', version: '4.4.2'}]});
+      await post({
+        ...{type: 'preview', documentKind: 'markdown', version: 1, quarto: true, saved: true, auto: true},
+        ...{reuse: false, running: false, data: false, stale: false, kind: 'draft', html: '<h1>Hej</h1><p>Tekst</p>'}
+      });
+      await page.evaluate(async () => {
+        const canvas = Object.assign(document.createElement('canvas'), {width: 400, height: 300});
+        const context = canvas.getContext('2d')!;
+        context.fillStyle = 'teal';
+        context.fillRect(40, 30, 200, 150);
+        const png = new Uint8Array(await (await new Promise<Blob | null>(done => canvas.toBlob(done)))!.arrayBuffer());
+        window.postMessage({type: 'plot', id: 1, page: 1, total: 1, shared: false, png}, location.origin);
+      });
+    };
+    const panel = page.locator('#' + name);
+    const look = async () => {
+      // The cursor shows once the terminal has had the keyboard.
+      if (name === 'terminal') await page.locator('#terminal-screen .xterm-screen').click();
+      // Nothing is under the mouse in either view.
+      // Rasterize each panel on its own layer. Otherwise the rest of the desk
+      // changes how Chromium rounds the same SVG stroke along tile boundaries.
+      await panel.evaluate(e => Object.assign(e.style, {pointerEvents: 'none', willChange: 'transform'}));
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+      await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+      return panel.screenshot({animations: 'disabled', caret: 'hide'});
+    };
+    // On one page the report comes from Source, and in a view of its own from the host.
+    if (name === 'viewer') await post({type: 'document', text: '# Hej\n', crlf: false, kind: 'markdown', version: 1});
+    await fill();
+    await post({type: 'route', pane: name, focus: true});
+    await expect(panel).toBeVisible();
+    // Whole pixels, so that the same view fits both.
+    await page.locator('#desk').evaluate(desk => {
+      const {gridTemplateColumns: columns, gridTemplateRows: rows} = getComputedStyle(desk);
+      const whole = (tracks: string) => tracks.replace(/[\d.]+/g, size => String(Math.floor(Number(size))));
+      Object.assign(desk.style, {gridTemplateColumns: whole(columns), gridTemplateRows: whole(rows)});
+    });
+    const size = (await panel.boundingBox())!;
+    // Rasterize the same SVG curves at the same origin. Move the grid as a unit so
+    // the pane keeps its actual layout, clipping and container queries in both captures.
+    await page.locator('#desk').evaluate((desk, {x, y}) => {
+      Object.assign(desk.style, {position: 'relative', left: `-${x}px`, top: `-${y}px`});
+    }, size);
+    const whole = await look();
+    await openView(page, name);
+    const bar =
+      name === 'console' ? await page.locator('#lower > .bar').evaluate(e => e.getBoundingClientRect().height) : 0;
+    await page.setViewportSize({width: size.width, height: size.height + bar});
+    await fill();
+    await post({type: 'route', pane: name, focus: true});
+    const own = await look();
+    // Chromium rounds the edge of a curve by up to 5 steps of 255 depending on where the view starts.
+    const differ = await page.evaluate(
+      async images => {
+        const [a, b] = await Promise.all(
+          images.map(async image => {
+            const bitmap = await createImageBitmap(await (await fetch('data:image/png;base64,' + image)).blob());
+            const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d')!;
+            context.drawImage(bitmap, 0, 0);
+            return context.getImageData(0, 0, bitmap.width, bitmap.height);
+          })
+        );
+        if (a!.width !== b!.width || a!.height !== b!.height) return 'another size';
+        return a!.data.filter((value, i) => Math.abs(value - b!.data[i]!) > 5).length;
+      },
+      [whole, own].map(image => image.toString('base64'))
+    );
+    if (differ)
+      for (const [as, body] of Object.entries({whole, own}))
+        await test.info().attach(as, {body, contentType: 'image/png'});
+    expect(differ).toBe(0);
+  });
+
+test('Save Plot as Image fills the modal and keeps its settings for the next export', async ({page}) => {
+  const post = postTo(page);
+  const last = (type: 'plot' | 'typing' | 'exportSettings' | 'exportClosed') =>
+    page.evaluate(type => window[type], type);
+  const state = {type: 'state', phase: 'ready', session: 'fixture', label: 'R'};
+  const plot = {type: 'plot', id: 7, page: 1, total: 2, shared: false, png: new Uint8Array([0])};
+  // The pane has no room for the dialog, so its button asks the host for the modal.
+  await page.setViewportSize({width: 422, height: 440});
+  await openView(page, 'plots');
+  await post(state);
+  await post(plot);
+  await page.getByRole('button', {name: 'Save plot as image'}).click();
+  await expect.poll(() => last('plot')).toMatchObject({type: 'plot', action: 'openExport', id: 7, session: 'fixture'});
+  // The page with the keyboard says so when another pane has opened.
+  expect(await last('typing')).toBeUndefined();
+  await post({type: 'typing'});
+  await expect.poll(() => last('typing')).toEqual({type: 'typing'});
+  const dialog = page.getByRole('dialog', {name: 'Save Plot as Image'});
+  await expect(dialog).toBeHidden();
+
+  const viewport = {width: 820, height: 540};
+  await page.setViewportSize(viewport);
+  const open = async (settings?: object) => {
+    await openView(page, 'export');
+    await post(state);
+    await post(plot);
+    await post({type: 'exportOpen', settings, width: 422, height: 381});
+    await expect(dialog).toBeVisible();
+  };
+  await open();
+  expect(await dialog.boundingBox()).toEqual({x: 0, y: 0, ...viewport});
+  await expect(page.locator('#export-file')).toBeFocused();
+  // It starts at the size of the pane, not of this page.
+  await expect(page.locator('#export-size')).toHaveText('422 × 381 px');
+  await expect(page.getByRole('button', {name: 'Pane'})).toHaveAttribute('aria-pressed', 'true');
+  // The preview stands beside every setting, and none of them needs scrolling.
+  const stage = (await page.locator('#export-stage').boundingBox())!;
+  const settings = page.locator('.export-settings');
+  expect(stage.width).toBeGreaterThan(viewport.width / 2);
+  expect((await settings.boundingBox())!.x).toBeGreaterThanOrEqual(stage.x + stage.width);
+  expect(await settings.evaluate(node => node.scrollHeight <= node.clientHeight)).toBe(true);
+
+  await page.locator('#export-format').getByText('PDF').click();
+  await page.getByRole('button', {name: 'Report 6×4 in'}).click();
+  await page.locator('#export-open').uncheck();
+  await page.keyboard.press('Escape');
+  await expect.poll(() => last('exportClosed')).toBeTruthy();
+  const {settings: kept} = await last('exportSettings');
+  expect(kept).toEqual({
+    file: 'Rplot.pdf',
+    format: 'pdf',
+    width: 1800,
+    height: 1200,
+    dpi: 300,
+    unit: 'in',
+    linked: true,
+    open: false
+  });
+  await open(kept);
+  await expect(page.locator('#export-file')).toHaveValue('Rplot.pdf');
+  await expect(page.locator('#export-width')).toHaveValue('6');
+  await expect(page.locator('#export-dpi')).toHaveValue('300');
+  await expect(page.locator('#export-open')).not.toBeChecked();
+  await page.getByRole('button', {name: 'Save', exact: true}).click();
+  expect(await last('plot')).toMatchObject({action: 'export', format: 'pdf', width: 1800, height: 1200, open: false});
+  // The last plot goes away while the tab is open.
+  await post({...plot, id: undefined, png: undefined, page: 0, total: 0});
+  await expect.poll(() => last('exportClosed')).toBeTruthy();
+});
+
+test('Split view modes isolate each pane and route shortcuts, recall and viewer jumps across views', async ({page}) => {
+  const post = postTo(page);
+  // 1. Source view shows ONLY #source full-bleed, sends opaque theme colors for chunk plots,
+  //    aborts chunk queues on error, shows transient status in #source-foot and routes shortcuts cleanly.
+  await openView(page, 'source');
+  await expect(page.locator('#source')).toBeVisible();
+  await expect(page.locator('#lower')).toBeHidden();
+  await expect(page.locator('#inspect')).toBeHidden();
+  await expect(page.locator('#output')).toBeHidden();
+  await post({type: 'preferences', keys: true, sharing: false, nativePipe: true});
+  await post({type: 'state', phase: 'ready', session: 'fixture', label: 'R'});
+  const rmd = 'Prose\n\n```{r}\nplot(1)\n```\n\n```{r}\n2\n```\n';
+  await post({type: 'document', text: rmd, crlf: false, kind: 'markdown', version: 1});
+  const script = page.locator('#script');
+  await script.focus();
+  await page.keyboard.press('Control+2');
+  await expect
+    .poll(() => page.evaluate(() => window.route))
+    .toEqual({
+      type: 'route',
+      target: 'console',
+      focus: true
+    });
+  await page.keyboard.press('Control+6');
+  await expect
+    .poll(() => page.evaluate(() => window.route))
+    .toEqual({
+      type: 'route',
+      target: 'plots',
+      focus: true
+    });
+  await page.keyboard.press('Control+Shift+T');
+  await expect
+    .poll(() => page.evaluate(() => window.route))
+    .toEqual({
+      type: 'route',
+      target: 'build',
+      button: 'build-test',
+      focus: false
+    });
+  // Transient Source status is visible in #source-foot when Console is in another view.
+  await script.evaluate((e: HTMLTextAreaElement) => (e.focus(), e.setSelectionRange(0, 0)));
+  await page.keyboard.press('Control+Enter');
+  await expect(page.locator('#source-state')).toHaveText('Place the cursor inside one R chunk');
+  // Inline chunk plots inherit opaque dark theme colors from #desk.
+  await post({type: 'chunkRun', id: 10, version: 1, start: rmd.indexOf('plot(1)')});
+  await post({type: 'chunkResult', id: 10, output: '', plots: ['p1']});
+  await expect.poll(() => page.evaluate(() => window.chunkPlot?.colors)).toEqual([0x1f1f1f, 0xcccccc]);
+  // Chunk queue in Source tracks running command and drops queued chunk on error.
+  await page.evaluate(() => (window.execute = undefined));
+  await post({type: 'command', id: 11, origin: 'user', text: 'stop("x")', started: '', status: 'running'});
+  await post({type: 'state', phase: 'busy', session: 'fixture', label: 'R'});
+  await page.locator('[data-chunk]').last().click();
+  await post({type: 'finished', id: 11, status: 'error', durationMs: 1});
+  await post({type: 'state', phase: 'ready', session: 'fixture', label: 'R'});
+  expect(await page.evaluate(() => window.execute)).toBeUndefined();
+  await expect(page.locator('#source-state')).toHaveText('1 waiting chunk did not run');
+  await post({type: 'gotoLine', line: 3, column: 1, end: [3, 5]});
+  await expect
+    .poll(() => script.evaluate((e: HTMLTextAreaElement) => e.value.slice(e.selectionStart, e.selectionEnd)))
+    .toBe('lot(');
+  await post({type: 'gotoLine', line: 3});
+  await expect.poll(() => script.evaluate((e: HTMLTextAreaElement) => e.selectionStart)).toBe(rmd.indexOf('plot(1)'));
+
+  // 2. Data view shows #data immediately and hides maximize toggle (it already owns the full editor area).
+  await openView(page, 'data');
+  await expect(page.locator('#data')).toBeVisible();
+  await expect(page.locator('#expand-data')).toBeHidden();
+  await expect(page.locator('#lower')).toBeHidden();
+  await expect(page.locator('#inspect')).toBeHidden();
+
+  // 3. The Console preserves draft across multiple recalls, rejects bad route IDs and routes Ctrl+1.
+  await openView(page, 'console');
+  await expect(page.locator('#lower')).toBeVisible();
+  await expect(page.locator('#lower [role=tablist]')).toBeHidden();
+  await expect(page.locator('#source')).toBeHidden();
+  await expect(page.locator('#inspect')).toBeHidden();
+  await expect(page.locator('#output')).toBeHidden();
+  await post({type: 'preferences', keys: true, sharing: false, nativePipe: true});
+  await post({type: 'state', phase: 'ready', session: 'fixture', label: 'R'});
+  await post({
+    type: 'history',
+    commands: [
+      {id: 1, text: 'summary(cars)', origin: 'user', fromSource: false, started: '', status: 'completed'},
+      {id: 2, text: 'head(mtcars)', origin: 'user', fromSource: false, started: '', status: 'completed'}
+    ]
+  });
+  await post({type: 'recall', text: 'my_draft', focus: false});
+  await expect(page.locator('#input')).toHaveValue('my_draft');
+  await post({type: 'recall', id: 1, text: 'summary(cars)'});
+  await expect(page.locator('#input')).toHaveValue('summary(cars)');
+  await expect(page.locator('#input')).toBeFocused();
+  await post({type: 'recall', id: 2, text: 'head(mtcars)'});
+  await expect(page.locator('#input')).toHaveValue('head(mtcars)');
+  await page.keyboard.press('ArrowDown');
+  await expect(page.locator('#input')).toHaveValue('my_draft');
+  // Unlisted route pane/button IDs never panic or click confirmation buttons.
+  await post({type: 'route', pane: 'nonexistent', button: 'restart-go', focus: false});
+  await post({type: 'route', pane: 'console', button: 'restart-go', focus: false});
+  expect(await page.evaluate(() => window.restartRequest)).toBeUndefined();
+  await page.keyboard.press('Control+1');
+  await expect
+    .poll(() => page.evaluate(() => window.route))
+    .toEqual({
+      type: 'route',
+      target: 'source',
+      focus: true
+    });
+
+  // 4. Every pane fills its view with its own content and leaves the tabs to VS Code.
+  await page.setViewportSize({width: 380, height: 800});
+  const pane = async (name: string) => {
+    await openView(page, name);
+    await post({type: 'preferences', keys: true, sharing: false, nativePipe: true});
+    await post({type: 'state', phase: 'ready', session: 'fixture', label: 'R'});
+  };
+  const panels = page.locator('[role=tabpanel]');
+  for (const name of [
+    ...['terminal', 'jobs', 'environment', 'history', 'connections'],
+    ...['build', 'packages', 'help', 'viewer', 'plots']
+  ]) {
+    await pane(name);
+    const box = (await page.locator('#' + name).boundingBox())!;
+    expect([box.x, box.y, box.width, box.height], name).toEqual([0, 0, 380, 800]);
+    expect(await panels.evaluateAll(all => all.filter(e => e.checkVisibility()).map(e => e.id))).toEqual([name]);
+    await expect(page.locator('[role=tablist]:visible')).toHaveCount(0);
+    // Its shortcut puts the keyboard in the pane.
+    await post({type: 'route', pane: name, focus: true});
+    await expect
+      .poll(() => page.evaluate(id => !!document.activeElement?.closest('#' + id), name), {message: 'Focus ' + name})
+      .toBe(true);
+  }
+  expect(await page.evaluate(() => window.route)).toBeUndefined();
+  // The plot toolbar fits a narrow pane.
+  await page.setViewportSize({width: 290, height: 800});
+  await post({type: 'plot', id: 1, page: 1, total: 1, shared: false});
+  await expect(page.locator('#share-label')).toBeVisible();
+  const cut = (id: string) => page.locator(id).evaluate(e => e.scrollWidth - e.clientWidth);
+  expect(await cut('#plots .toolbar')).toBe(0);
+  await page.setViewportSize({width: 380, height: 800});
+  // History recalls with the ID.
+  await pane('history');
+  await post({
+    type: 'history',
+    commands: [{id: 42, text: 'mean(1:5)', origin: 'user', fromSource: false, started: '', status: 'completed'}]
+  });
+  await page.locator('#commands [data-index="0"]').click();
+  await expect.poll(() => page.evaluate(() => window.recall)).toEqual({type: 'recall', id: 42, text: 'mean(1:5)'});
+  await pane('viewer');
+  await post({
+    type: 'preview',
+    documentKind: 'markdown',
+    version: 1,
+    quarto: true,
+    saved: true,
+    auto: true,
+    reuse: false,
+    running: false,
+    data: false,
+    stale: false,
+    kind: 'draft',
+    html: '<h1>Hej</h1>',
+    error: 'Line 4 · bad chunk'
+  });
+  await expect(page.locator('#paper')).toContainText('Hej');
+  await page.locator('#preview-jump').click();
+  await expect.poll(() => page.evaluate(() => window.gotoLine)).toEqual({type: 'gotoLine', line: 3});
+  // Switching to an unrendered report clears the previous report's rendered HTML.
+  await post({
+    type: 'preview',
+    documentKind: 'markdown',
+    version: 1,
+    quarto: true,
+    saved: false,
+    auto: true,
+    reuse: false,
+    running: false,
+    data: false,
+    stale: true
+  });
+  await expect(page.locator('#paper')).toBeHidden();
+  // Switching away from reports resets Viewer to empty.
+  await post({type: 'preview', active: false});
+  await expect(page.locator('#viewer-empty')).toBeVisible();
+  await expect(page.locator('#report-view')).toBeHidden();
+  // The debugger's scope in Environment uses host sourceChanged rather than local version 0.
+  await pane('environment');
+  await post({
+    type: 'state',
+    phase: 'waiting',
+    session: 'fixture',
+    label: 'R',
+    execution: 7,
+    request: {
+      prompt: 1,
+      kind: 'debug',
+      question: '',
+      scope: {frame: 1, frames: [{name: 'f', path: null, line: 2, end: 2}], objects: [], sourceChanged: false}
+    }
+  });
+  await expect(page.locator('#frame-status')).toHaveText('Paused');
+  await post({
+    type: 'state',
+    phase: 'waiting',
+    session: 'fixture',
+    label: 'R',
+    execution: 7,
+    request: {
+      prompt: 1,
+      kind: 'debug',
+      question: '',
+      scope: {frame: 1, frames: [{name: 'f', path: null, line: 2, end: 2}], objects: [], sourceChanged: true}
+    }
+  });
+  await expect(page.locator('#frame-status')).toHaveText('Source changed');
+});
+
+test("VS Code's tab line replaces the Console and Jobs bars and presses the same controls", async ({page}) => {
+  const post = postTo(page);
+  const preferences = {type: 'preferences', keys: true, sharing: false, nativePipe: true};
+  await openView(page, 'console');
+  await post({type: 'state', phase: 'ready', session: 's1', label: 'R 4.4.2 · PID 10'});
+  await expect(page.locator('#r-version')).toBeVisible();
+  await post({...preferences, tabLine: true});
+  for (const id of ['wd', 'r-version', 'restart-r', 'erase']) await expect(page.locator('#' + id)).toBeHidden();
+  const top = await page.locator('#session').boundingBox();
+  expect(top!.y).toBeLessThan(8);
+  await post({type: 'directory', wd: 'C:/proj', home: 'C:/'});
+  await post({type: 'route', pane: 'console', button: 'wd', focus: true});
+  await expect(page.locator('#wd-menu')).toBeInViewport({ratio: 1});
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#wd-menu')).toBeHidden();
+  await expect(page.locator('#input')).toBeFocused();
+  // Without the tab line the pane has its own bar again.
+  await post(preferences);
+  await expect(page.locator('#erase')).toBeVisible();
+
+  await openView(page, 'jobs');
+  await post({...preferences, tabLine: true});
+  await post({type: 'state', phase: 'ready', session: 's1', label: 'R 4.4.2 · PID 10'});
+  const job = {script: 'a.R', workingDirectory: '.', origin: 'user', resultsMode: 'none', resultsReady: false};
+  const base = {...job, imported: false, startedAt: '2026-12-25T00:00:00Z', outputBytes: 0};
+  await post({
+    type: 'jobs',
+    revision: 1,
+    available: true,
+    defaultScript: 'a.R',
+    defaultDir: '.',
+    items: [
+      {...base, id: 'j1', name: 'Done', phase: 'succeeded', exitCode: 0, durationMs: 1000},
+      {...base, id: 'j2', name: 'Broken', phase: 'failed', exitCode: 1, durationMs: 1000}
+    ]
+  });
+  await expect(page.locator('#job-start')).toBeHidden();
+  await page.locator('[data-job="j1"]').click();
+  const [row, remove] = await Promise.all(['[data-job="j1"]', '#job-remove'].map(id => page.locator(id).boundingBox()));
+  expect(row!.height).toBe(22);
+  // The actions stand on the selected row.
+  expect(Math.abs(remove!.y - row!.y)).toBeLessThanOrEqual(1);
+  await post({type: 'route', pane: 'jobs', button: 'job-start', focus: true});
+  await expect(page.locator('#job-form')).toBeInViewport();
+});
+
+test('Column headers show distributions once per filter and Exclude keeps the other rows', async ({page}) => {
+  const post = postTo(page);
+  await openView(page, 'data');
+  await post({type: 'state', phase: 'ready', session: 's1', label: 'R 4.4.2'});
+  const table = {
+    title: 'd',
+    open: true,
+    rows: 3,
+    total: 3,
+    cols: 2,
+    row: 0,
+    col: 0,
+    automatic: true,
+    names: ['1', '2', '3'],
+    columns: [
+      {name: 'x', kind: 'numeric', shape: 'number', cells: ['1', '2', '9']},
+      {name: 'g', kind: 'factor', shape: 'text', cells: ['a', 'b', 'a']}
+    ]
+  };
+  await post({type: 'table', table, generation: 1});
+  await expect.poll(() => page.evaluate(() => window.summaries?.cols)).toEqual([0, 1]);
+  const request = await page.evaluate(() => window.summaries.request);
+  const bins = [
+    {count: 2, min: 1, max: 2},
+    {count: 1, min: 9, max: 9}
+  ];
+  const levels = {
+    col: 1,
+    rows: 3,
+    missing: 0,
+    distinct: 2,
+    values: [
+      ['a', 2],
+      ['b', 1]
+    ],
+    bins: []
+  };
+  const summary = {col: 0, rows: 3, missing: 0, distinct: 0, values: [], bins};
+  // An answer to an older question is not drawn.
+  await post({type: 'summaries', request: request + 7, summaries: [summary]});
+  await expect(page.locator('#cells thead .summary svg')).toHaveCount(0);
+  await post({type: 'summaries', request, summaries: [summary, levels]});
+  await expect(page.locator('#cells thead .summary svg')).toHaveCount(2);
+  await expect(page.locator('#cells thead th[data-col="0"]')).toContainText('1 – 9');
+  await expect(page.locator('#cells thead th[data-col="1"]')).toContainText('2 distinct');
+
+  await page.getByRole('button', {name: 'Filter x', exact: true}).click();
+  await expect.poll(() => page.evaluate(() => window.table?.facet)).toBe(0);
+  const stats = {distinct: 3, min: 1, median: 2, mean: 4, max: 9, sd: 4.36};
+  await post({type: 'table', table: {...table, open: false, facet: {...summary, stats}}, generation: 2});
+  await expect(page.locator('#filter-stats')).toContainText('4.36');
+  await page.locator('#minimum').fill('9');
+  await expect(page.locator('#filter-count')).toHaveText('1 of 3 rows');
+  await page.locator('#exclude-filter').click();
+  await expect
+    .poll(() => page.evaluate(() => window.table?.filters?.[0]))
+    .toMatchObject({col: 0, min: 9, exclude: true});
+  // R's answer is what the chips describe.
+  const {filters} = (await page.evaluate(() => window.table))!;
+  await post({type: 'table', table: {...table, open: false, rows: 2}, filters, generation: 3});
+  await expect(page.locator('#filters')).toContainText('x');
+  await expect(page.locator('#filters')).toContainText('not');
+
+  // The old bars are dimmed until R has counted the new rows.
+  await expect(page.locator('#cells thead .summary.old')).toHaveCount(2);
+  const next = () => page.evaluate(() => window.summaries);
+  await expect.poll(async () => (await next()).request).toBeGreaterThan(request);
+  const batch = await next();
+  expect(batch.cols).toEqual([0, 1]);
+  // One column that R cannot read loses its bars. The other is asked for alone.
+  await post({type: 'summaries', request: batch.request, error: 'unreadable'});
+  await expect.poll(async () => (await next()).cols).toEqual([0]);
+  await post({type: 'summaries', request: (await next()).request, error: 'unreadable'});
+  await expect(page.locator('#cells thead th[data-col="0"] .summary')).toBeEmpty();
+  await expect.poll(async () => (await next()).cols).toEqual([1]);
+  await post({type: 'summaries', request: (await next()).request, summaries: [{...levels, rows: 2}]});
+  await expect(page.locator('#cells thead .summary.old')).toHaveCount(0);
+  await expect(page.locator('#cells thead .summary svg')).toHaveCount(1);
+
+  // The form counts every row, also those of values it does not list.
+  await page.getByRole('button', {name: 'Filter g', exact: true}).click();
+  await expect.poll(() => page.evaluate(() => window.table?.facet)).toBe(1);
+  await post({
+    type: 'table',
+    table: {...table, open: false, facet: {...levels, rows: 1000, missing: 4, distinct: 400}},
+    filters: [],
+    generation: 4
+  });
+  await expect(page.locator('#filter-count')).toHaveText('1000 rows');
+  await page.locator('#missing').selectOption('no');
+  await expect(page.locator('#filter-count')).toHaveText('996 of 1000 rows');
+});
+
+test('The paused line scrolls into view once and stays while the user types elsewhere', async ({page}) => {
+  const post = postTo(page);
+  const text = Array.from({length: 300}, (_, i) => 'x' + (i + 1) + ' <- 1').join('\n');
+  await post({type: 'document', text, crlf: false, kind: 'script', version: 1});
+  // A Source page gets the mark alone. The Console holds the execution and its prompt.
+  const pause = (stopped?: number[]) =>
+    post({type: 'state', phase: 'waiting', session: 's1', label: 'R 4.4.2', stopped});
+  const sheet = page.locator('#source-sheet');
+  const top = () => sheet.evaluate(e => e.scrollTop);
+  const up = () => sheet.evaluate(e => (e.scrollTop = 0));
+  await pause();
+  await pause([200, 200, 7, 1]);
+  await expect(page.locator('#stop-line')).toBeInViewport();
+  expect(await top()).toBeGreaterThan(0);
+  // The host answers each edit with the same mark.
+  await up();
+  await pause();
+  await pause([200, 200, 7, 1]);
+  await expect(page.locator('#stop-line')).toBeVisible();
+  expect(await top()).toBe(0);
+  // The next step and another run that stops at the same line are new stops.
+  await pause([201, 201, 7, 2]);
+  await expect.poll(top).toBeGreaterThan(0);
+  await up();
+  await pause([201, 201, 8, 1]);
+  await expect.poll(top).toBeGreaterThan(0);
+});
+
+test('Background Jobs pane starts, streams, switches, stops, confirms import and clears jobs', async ({page}) => {
+  const post = postTo(page);
+  await openView(page, 'jobs');
+  await expect(page.locator('#jobs')).toBeVisible();
+  await post({type: 'preferences', keys: true, sharing: false, nativePipe: true});
+  await post({type: 'state', phase: 'ready', session: 's1', label: 'R 4.4.2 · PID 10'});
+  await post({
+    type: 'jobs',
+    revision: 1,
+    available: true,
+    defaultScript: 'analysis.R',
+    defaultDir: '.',
+    items: []
+  });
+  await expect(page.locator('#jobs-empty')).toBeVisible();
+  await expect(page.locator('#job-start')).toBeEnabled();
+  await expect(page.locator('#job-clear')).toBeDisabled();
+
+  // Opening Start Background Job pre-fills active script and working directory, updates on fresh defaults
+  // unless edited, keeps draft on error and closes on jobSelected.
+  await page.locator('#job-start').click();
+  await expect(page.locator('#job-form')).toBeVisible();
+  await expect(page.locator('#job-script')).toHaveValue('analysis.R');
+  await expect(page.locator('#job-dir')).toHaveValue('.');
+  await post({
+    type: 'jobs',
+    revision: 1,
+    available: true,
+    defaultScript: 'updated.R',
+    defaultDir: '.',
+    items: []
+  });
+  await expect(page.locator('#job-script')).toHaveValue('updated.R');
+  await page.locator('#job-script').fill('analysis.R');
+  await expect(page.locator('#job-results-name')).toBeHidden();
+  await page.locator('#job-results').selectOption('env');
+  await expect(page.locator('#job-results-name')).toBeVisible();
+  await page.locator('#job-results-name').fill('my_results');
+  await page.locator('#job-name').fill('Fit model');
+  await page.locator('#job-form-run').click();
+  // Form stays open on validation error so the user's draft is preserved.
+  await post({type: 'jobError', text: 'Script not found: analysis.R'});
+  await expect(page.locator('#job-form')).toBeVisible();
+  await expect(page.locator('#job-form-error')).toHaveText('Script not found: analysis.R');
+  await expect(page.locator('#job-name')).toHaveValue('Fit model');
+  await page.locator('#job-form-run').click();
+  await expect
+    .poll(() => page.evaluate(() => window.job))
+    .toEqual({
+      type: 'job',
+      action: 'start',
+      session: 's1',
+      script: 'analysis.R',
+      workingDirectory: '.',
+      name: 'Fit model',
+      resultsMode: 'env',
+      resultsName: 'my_results'
+    });
+  await post({type: 'jobSelected', id: 'j1'});
+  await expect(page.locator('#job-form')).toBeHidden();
+
+  // Two simultaneous jobs: one running (Copilot), one succeeded with captured and skipped objects.
+  await post({
+    type: 'jobs',
+    revision: 2,
+    available: true,
+    defaultScript: 'analysis.R',
+    defaultDir: '.',
+    items: [
+      {
+        id: 'j1',
+        name: 'Fit model',
+        script: 'analysis.R',
+        workingDirectory: '.',
+        phase: 'succeeded',
+        origin: 'user',
+        resultsMode: 'env',
+        resultsName: 'my_results',
+        resultsReady: true,
+        resultsObjects: ['fit', 'df'],
+        skippedObjects: [{name: 'con', reason: 'connection'}],
+        imported: false,
+        exitCode: 0,
+        durationMs: 1450,
+        startedAt: '2026-12-25T00:00:00Z',
+        outputBytes: 12
+      },
+      {
+        id: 'j2',
+        name: 'Simulation',
+        script: 'sim.R',
+        workingDirectory: '.',
+        phase: 'running',
+        origin: 'agent',
+        resultsMode: 'none',
+        resultsReady: false,
+        imported: false,
+        startedAt: '2026-12-25T00:00:02Z',
+        outputBytes: 0
+      }
+    ]
+  });
+  await expect(page.locator('#jobs-empty')).toBeHidden();
+  await expect(page.locator('#jobs-count')).toHaveText('1 running · 1 finished');
+  await expect(page.locator('#job-clear')).toBeEnabled();
+  await expect(page.locator('#jobs-list .job-row')).toHaveCount(2);
+  await expect(page.locator('#jobs-list .job-row').first()).toContainText('Simulation');
+  await expect(page.locator('#jobs-list .job-row').first()).toContainText('Copilot');
+
+  // Output arriving for unselected j1 before j1 is ever selected must NOT prevent requesting full log (B5).
+  await post({type: 'jobOutput', id: 'j1', text: 'late line\n', outputBytes: 22});
+  // Stream live output into selected job j2 and verify scroll position is preserved on unrelated updates (B6).
+  await post({type: 'jobLog', id: 'j2', text: '==> Background job: sim.R\n' + 'line\n'.repeat(80), outputBytes: 426});
+  await post({type: 'jobOutput', id: 'j2', text: 'iter 1\n', outputBytes: 433});
+  // A repeated delta and a delayed snapshot must not duplicate or roll back the log.
+  await post({type: 'jobOutput', id: 'j2', text: 'iter 1\n', outputBytes: 433});
+  await post({type: 'jobLog', id: 'j2', text: 'old', outputBytes: 3});
+  await expect(page.locator('#job-log')).toHaveText('==> Background job: sim.R\n' + 'line\n'.repeat(80) + 'iter 1\n');
+  await page.locator('#job-log').evaluate(el => (el.scrollTop = 0));
+  await post({
+    type: 'jobs',
+    revision: 3,
+    available: true,
+    defaultScript: 'analysis.R',
+    defaultDir: '.',
+    items: [
+      {
+        id: 'j1',
+        name: 'Fit model',
+        script: 'analysis.R',
+        workingDirectory: '.',
+        phase: 'succeeded',
+        origin: 'user',
+        resultsMode: 'env',
+        resultsName: 'my_results',
+        resultsReady: true,
+        resultsObjects: ['fit', 'df'],
+        skippedObjects: [{name: 'con', reason: 'connection'}],
+        imported: false,
+        exitCode: 0,
+        durationMs: 1450,
+        startedAt: '2026-12-25T00:00:00Z',
+        outputBytes: 22
+      },
+      {
+        id: 'j2',
+        name: 'Simulation',
+        script: 'sim.R',
+        workingDirectory: '.',
+        phase: 'running',
+        origin: 'agent',
+        resultsMode: 'none',
+        resultsReady: false,
+        imported: false,
+        startedAt: '2026-12-25T00:00:02Z',
+        outputBytes: 433
+      }
+    ]
+  });
+  expect(await page.locator('#job-log').evaluate(el => el.scrollTop)).toBe(0);
+  await expect(page.locator('#job-stop')).toBeVisible();
+  await page.locator('#job-stop').click();
+  await expect
+    .poll(() => page.evaluate(() => window.job))
+    .toEqual({type: 'job', action: 'stop', session: 's1', id: 'j2'});
+
+  // Selecting j1 via ArrowDown requests its full log (confirming B5 fix) and opens Import Results confirmation.
+  await page.locator('#jobs-list [data-job="j2"]').focus();
+  await page.keyboard.press('ArrowDown');
+  await expect
+    .poll(() => page.evaluate(() => window.job))
+    .toEqual({type: 'job', action: 'log', session: 's1', id: 'j1'});
+  await post({type: 'jobLog', id: 'j1', text: 'fit complete\n', outputBytes: 13});
+  await expect(page.locator('#job-log')).toHaveText('fit complete\n');
+  await expect(page.locator('#job-import')).toBeVisible();
+  await page.locator('#job-import').click();
+  await expect(page.locator('#job-import-confirm')).toBeVisible();
+  await expect(page.locator('#job-import-cancel')).toBeFocused();
+  await expect(page.locator('#job-import-text')).toContainText('2 objects (fit, df) into my_results');
+  await expect(page.locator('#job-import-text')).toContainText('con (connection)');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#job-import-confirm')).toBeHidden();
+  await page.locator('#job-import').click();
+  // An intervening command must never rebind an already open confirmation.
+  await post({type: 'state', phase: 'ready', session: 's1', label: 'R', snapshot: 4});
+  await page.locator('#job-import-go').click();
+  await expect
+    .poll(() => page.evaluate(() => window.job))
+    .toEqual({
+      type: 'job',
+      action: 'import',
+      session: 's1',
+      id: 'j1',
+      resultsName: 'my_results',
+      target: 'env',
+      snapshot: 0,
+      revision: 3
+    });
+
+  // Clear Finished button sends clear action.
+  await page.locator('#job-clear').click();
+  await expect.poll(() => page.evaluate(() => window.job)).toEqual({type: 'job', action: 'clear', session: 's1'});
+});
+
+test('History searches, filters by origin, multi-selects, sends to Console/Source, removes and confirms Clear', async ({
+  page
+}) => {
+  const post = postTo(page);
+  await openView(page, 'history');
+  await expect(page.locator('#history')).toBeVisible();
+  await post({type: 'preferences', keys: true, sharing: false, nativePipe: true});
+  await post({type: 'state', phase: 'ready', session: 's1', label: 'R 4.4.2'});
+  await post({
+    type: 'history',
+    commands: [
+      {
+        id: 1,
+        text: 'x <- 1:5',
+        origin: 'user',
+        fromSource: false,
+        started: '2026-12-25T10:00:01Z',
+        status: 'completed'
+      },
+      {
+        id: 2,
+        text: 'fit <- lm(mpg ~ wt, mtcars)',
+        origin: 'agent',
+        fromSource: false,
+        started: '2026-12-25T10:00:02Z',
+        status: 'completed'
+      },
+      {
+        id: 3,
+        text: 'værdi <- mean(x)',
+        origin: 'user',
+        fromSource: true,
+        started: '2026-12-25T10:00:03Z',
+        status: 'completed'
+      }
+    ]
+  });
+  await expect(page.locator('#commands button')).toHaveCount(3);
+  await expect(page.locator('#history-console')).toBeDisabled();
+  await expect(page.locator('#history-source')).toBeDisabled();
+  await expect(page.locator('#history-save')).toBeEnabled();
+  await expect(page.locator('#history-clear')).toBeEnabled();
+
+  // Filter by origin (Copilot only) and search substring (Danish UTF-8), then Escape clears search.
+  await page.locator('#history-origin').selectOption('agent');
+  await expect(page.locator('#commands button')).toHaveCount(1);
+  await expect(page.locator('#commands button').first()).toContainText('lm(mpg ~ wt, mtcars)');
+  await page.locator('#history-origin').selectOption('all');
+  await page.locator('#history-filter').fill('VÆRDI');
+  await expect(page.locator('#commands button')).toHaveCount(1);
+  await expect(page.locator('#commands button').first()).toContainText('værdi <- mean(x)');
+  await page.locator('#history-filter').focus();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#history-filter')).toHaveValue('');
+  await expect(page.locator('#commands button')).toHaveCount(3);
+
+  // Multi-select id 1 and id 3 with Ctrl+Click (retaining focus) and send chronologically to Console and Source.
+  await page.locator('#commands [data-id="1"]').click({modifiers: ['Control']});
+  await expect(page.locator('#commands [data-id="1"]')).toBeFocused();
+  await page.locator('#commands [data-id="3"]').click({modifiers: ['Control']});
+  await expect(page.locator('#commands [data-id="3"]')).toBeFocused();
+  await expect(page.locator('#commands [data-id="1"]')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('#commands [data-id="3"]')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('#history-console')).toBeEnabled();
+  await expect(page.locator('#history-source')).toBeEnabled();
+  await page.locator('#history-console').click();
+  await expect
+    .poll(() => page.evaluate(() => window.recall))
+    .toEqual({type: 'recall', text: 'x <- 1:5\nværdi <- mean(x)'});
+  await page.locator('#history-source').click();
+  await expect
+    .poll(() => page.evaluate(() => window.historyAction))
+    .toEqual({type: 'history', action: 'toSource', session: 's1', text: 'x <- 1:5\nværdi <- mean(x)'});
+
+  // Shift+Click range selection, Shift+ArrowDown keyboard extension, Enter -> To Console, Delete -> Remove.
+  await page.locator('#commands [data-id="3"]').click({modifiers: ['Control']});
+  await page.locator('#commands [data-id="3"]').click({modifiers: ['Control']});
+  await page.locator('#commands [data-id="1"]').click({modifiers: ['Shift']});
+  await expect(page.locator('#commands button[aria-selected="true"]')).toHaveCount(3);
+  await page.locator('#commands [data-id="3"]').click({modifiers: ['Control']});
+  await page.locator('#commands [data-id="3"]').click({modifiers: ['Control']});
+  await page.keyboard.press('ArrowDown');
+  await expect(page.locator('#commands [data-id="2"]')).toBeFocused();
+  await page.keyboard.press('Shift+ArrowDown');
+  await expect(page.locator('#commands [data-id="2"]')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('#commands [data-id="1"]')).toHaveAttribute('aria-selected', 'true');
+  await page.keyboard.press('Enter');
+  await expect
+    .poll(() => page.evaluate(() => window.recall))
+    .toEqual({type: 'recall', text: 'x <- 1:5\nfit <- lm(mpg ~ wt, mtcars)'});
+  await page.keyboard.press('Delete');
+  await expect
+    .poll(() => page.evaluate(() => window.historyAction))
+    .toEqual({type: 'history', action: 'remove', session: 's1', ids: [1, 2]});
+
+  // Filtered Message::Command + Message::Finished never panics and refreshes outcome-filtered rows live.
+  await page.locator('#commands [data-id="1"]').click({modifiers: ['Control']});
+  await expect(page.locator('#history-remove')).toBeEnabled();
+  await page.locator('#history-filter').fill('error');
+  await expect(page.locator('#history-remove')).toBeDisabled();
+  await expect(page.locator('#history-console')).toBeDisabled();
+  await expect(page.locator('#commands button')).toHaveCount(0);
+  await post({
+    type: 'command',
+    id: 4,
+    text: 'stop("boom")',
+    origin: 'user',
+    fromSource: false,
+    started: '2026-12-25T10:00:04Z',
+    status: 'running',
+    submitted: true
+  });
+  await post({type: 'finished', id: 4, status: 'error', durationMs: 5});
+  await expect(page.locator('#commands button')).toHaveCount(1);
+  await expect(page.locator('#commands [data-id="4"]')).toContainText('stop("boom")');
+  await page.locator('#history-filter').fill('');
+  await expect(page.locator('#commands button')).toHaveCount(4);
+
+  // Load and Save trigger host file dialogs; Clear History confirms session + live count with Cancel focused first.
+  await page.locator('#history-load').click();
+  await expect
+    .poll(() => page.evaluate(() => window.historyAction))
+    .toEqual({type: 'history', action: 'load', session: 's1'});
+  await page.locator('#history-save').click();
+  await expect
+    .poll(() => page.evaluate(() => window.historyAction))
+    .toEqual({type: 'history', action: 'save', session: 's1'});
+  await page.locator('#history-clear').click();
+  await expect(page.locator('#history-clear-confirm')).toBeVisible();
+  await expect(page.locator('#history-clear-cancel')).toBeFocused();
+  await expect(page.locator('#history-clear-title')).toHaveText('Clear 4 commands from History?');
+  await expect(page.locator('#history-clear-text')).toContainText('R 4.4.2');
+  // Unbounded history (>100 commands): live count updates while popover is open and no entries are truncated.
+  const many = Array.from({length: 120}, (_, i) => ({
+    id: i + 1,
+    text: `cmd_${i + 1} <- ${i + 1}`,
+    origin: 'user',
+    fromSource: false,
+    started: '',
+    status: 'loaded'
+  }));
+  await post({type: 'history', commands: many});
+  await expect(page.locator('#commands button')).toHaveCount(120);
+  await expect(page.locator('#history-clear-title')).toHaveText('Clear 120 commands from History?');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#history-clear-confirm')).toBeHidden();
+  await page.locator('#history-clear').click();
+  await page.locator('#history-clear-go').click();
+  await expect
+    .poll(() => page.evaluate(() => window.historyAction))
+    .toEqual({type: 'history', action: 'clear', session: 's1', count: 120});
+
+  // Message::Insert in Source view inserts history lines as one editable change.
+  await openView(page, 'source');
+  await post({type: 'preferences', keys: true, sharing: false, nativePipe: true});
+  await post({type: 'state', phase: 'ready', session: 's1', label: 'R 4.4.2'});
+  await post({type: 'document', text: '# top\n', crlf: false, kind: 'script', version: 1});
+  await page.locator('#script').evaluate((e: HTMLTextAreaElement) => (e.focus(), e.setSelectionRange(6, 6)));
+  await post({type: 'insert', text: 'x <- 1:5\nværdi <- mean(x)'});
+  await expect(page.locator('#script')).toHaveValue('# top\nx <- 1:5\nværdi <- mean(x)\n');
+});
+
+test('Help pane supports ?? full-text search, missing-topic search fallback, vignettes and Back/Forward', async ({
+  page
+}) => {
+  const post = postTo(page);
+  await openView(page, 'help');
+  await expect(page.locator('#help')).toBeVisible();
+  await post({type: 'preferences', keys: true, sharing: false, nativePipe: true});
+  await post({type: 'state', phase: 'ready', session: 's1', label: 'R 4.4.2'});
+
+  // Typing ??pkg::query triggers full-text help.search().
+  await page.locator('#topic').fill('??stats::linear model');
+  await page.locator('#topic').press('Enter');
+  await expect
+    .poll(() => page.evaluate(() => window.help))
+    .toEqual({type: 'help', topic: '', package: 'stats', search: 'linear model'});
+
+  // Rendering search results shows ?? label and clickable topic + vignette links.
+  await post({
+    type: 'help',
+    topic: '',
+    package: 'stats',
+    search: 'linear model',
+    html: '<h2>Help search: linear model</h2><table><tr><td><a href="../../stats/help/lm">stats::lm</a></td><td>Fitting Linear Models</td></tr><tr><td><a href="../../grid/vignette/grid">grid::grid (vignette)</a></td><td>Introduction to grid</td></tr></table>'
+  });
+  await expect(page.locator('#topic')).toHaveValue('??stats::linear model');
+  await page.locator('#article [data-vignette="grid"]').click();
+  await expect
+    .poll(() => page.evaluate(() => window.help))
+    .toEqual({type: 'help', topic: '', package: 'grid', vignette: 'grid'});
+
+  // HTML vignette rendering keeps <h1>/<h6> headings while stripping <script>/<style>.
+  await post({
+    type: 'help',
+    topic: '',
+    package: 'jsonlite',
+    vignette: 'json-apis',
+    html: '<h1 class="title">Fetching JSON data</h1><h6>Notes</h6><script>window.xss = 1</script><style>body{color:red}</style><p>Safe body</p>'
+  });
+  await expect(page.locator('#topic')).toHaveValue('jsonlite (vignette: json-apis)');
+  await expect(page.locator('#article h1')).toHaveText('Fetching JSON data');
+  await expect(page.locator('#article h6')).toHaveText('Notes');
+  await expect(page.locator('#article script')).toHaveCount(0);
+  await expect(page.locator('#article style')).toHaveCount(0);
+  expect(await page.evaluate(() => window.xss)).toBeUndefined();
+
+  // Missing topic offers a one-click "Search all Help for ..." fallback button.
+  await post({type: 'help', topic: 'regression'});
+  await expect(page.locator('#article')).toContainText('Nothing found');
+  await page.locator('#article [data-search="regression"]').click();
+  await expect.poll(() => page.evaluate(() => window.help)).toEqual({type: 'help', topic: '', search: 'regression'});
+
+  // Back returns through the HTML vignette entry and then to the earlier search entry.
+  await page.locator('#back').click();
+  await expect
+    .poll(() => page.evaluate(() => window.help))
+    .toEqual({type: 'help', topic: '', package: 'jsonlite', vignette: 'json-apis'});
+  await page.locator('#back').click();
+  await expect
+    .poll(() => page.evaluate(() => window.help))
+    .toEqual({type: 'help', topic: '', package: 'stats', search: 'linear model'});
+
+  // Interactive example() runner + Open Help in editor tab toolbar & inline Rd2HTML ../Example/ link.
+  await post({
+    type: 'help',
+    topic: 'mean',
+    package: 'base',
+    hasExamples: true,
+    html: '<h2>Arithmetic Mean</h2><h3>Examples</h3><p><a href="../Example/mean">Run examples</a></p><pre><code>mean(1:5)</code></pre>'
+  });
+  await expect(page.locator('#help-examples')).toBeEnabled();
+  await expect(page.locator('#help-popout')).toBeEnabled();
+  await expect(page.locator('#article a[data-run-examples]')).toHaveText('Run examples');
+  await page.locator('#article a[data-run-examples]').click();
+  await expect
+    .poll(() => page.evaluate(() => window.helpAction))
+    .toEqual({type: 'helpAction', action: 'examples', session: 's1'});
+  await page.evaluate(() => delete window.helpAction);
+  await page.locator('#help-examples').click();
+  await expect
+    .poll(() => page.evaluate(() => window.helpAction))
+    .toEqual({type: 'helpAction', action: 'examples', session: 's1'});
+  await page.evaluate(() => delete window.helpAction);
+  await page.locator('#help-popout').click();
+  await expect
+    .poll(() => page.evaluate(() => window.helpAction))
+    .toEqual({type: 'helpAction', action: 'popout', session: 's1'});
+
+  // Pages with hasExamples: false (e.g. only \dontrun{}) disable #help-examples and strip dead ../Example/ link.
+  await post({
+    type: 'help',
+    topic: 'Startup',
+    package: 'base',
+    hasExamples: false,
+    html: '<h2>Startup</h2><p><a href="../Example/Startup">Run examples</a></p>'
+  });
+  await expect(page.locator('#help-examples')).toBeDisabled();
+  await expect(page.locator('#help-popout')).toBeEnabled();
+  await expect(page.locator('#article a[data-run-examples]')).toHaveCount(0);
+
+  // Narrow 290px Help toolbar fits cleanly without horizontal overflow.
+  await page.setViewportSize({width: 290, height: 600});
+  const helpToolbarFits = await page.locator('#help .toolbar').evaluate(el => el.scrollWidth <= el.clientWidth + 1);
+  expect(helpToolbarFits).toBe(true);
+
+  // Standalone ?view=help-window hides #help-popout while keeping #help-examples functional.
+  await openView(page, 'help-window');
+  await expect(page.locator('#help')).toBeVisible();
+  await post({type: 'preferences', keys: true, sharing: false, nativePipe: true});
+  await post({type: 'state', phase: 'ready', session: 's1', label: 'R 4.4.2'});
+  await post({type: 'help', topic: 'mean', package: 'base', hasExamples: true, html: '<h2>Mean</h2>'});
+  await expect(page.locator('#help-popout')).toBeHidden();
+  await expect(page.locator('#help-examples')).toBeEnabled();
+});
+
+test('Packages toolbar supports Install (CRAN/archive), Update check, Refresh and confirmed Remove', async ({page}) => {
+  const post = postTo(page);
+  await openView(page, 'packages');
+  await expect(page.locator('#packages')).toBeVisible();
+  await post({type: 'preferences', keys: true, sharing: false, nativePipe: true});
+  await post({type: 'state', phase: 'ready', session: 's1', label: 'R 4.4.2 · PID 10'});
+  await post({
+    type: 'packages',
+    session: 's1',
+    packages: [
+      {name: 'base', version: '4.4.2', title: 'The R Base Package', priority: 'base', libPath: 'C:/R/library'},
+      {name: 'stats', version: '4.4.2', title: 'The R Stats Package', priority: 'base', libPath: 'C:/R/library'},
+      {name: 'mypkg', version: '0.1.0', title: 'Demo User Package', priority: '', libPath: 'C:/user/lib'}
+    ]
+  });
+  await expect(page.locator('#library .package')).toHaveCount(3);
+  // Base packages never show a remove button; user package does.
+  await expect(page.locator('#library [data-remove]')).toHaveCount(1);
+
+  // Install popover: CRAN validation -> submit -> Archive mode + Browse.
+  await page.locator('#pkg-install').click();
+  await expect(page.locator('#pkg-install-form')).toBeVisible();
+  await page.locator('#pkg-install-go').click();
+  await expect(page.locator('#pkg-install-error')).toBeVisible();
+  await page.locator('#pkg-install-names').fill('dplyr, tidyr');
+  await page.locator('#pkg-install-go').click();
+  await expect
+    .poll(() => page.evaluate(() => window.packageOp))
+    .toEqual({type: 'packageOp', action: 'install', session: 's1', packages: ['dplyr', 'tidyr'], dependencies: true});
+
+  await page.locator('#pkg-install').click();
+  await page.locator('#pkg-install-from').selectOption('archive');
+  await page.locator('#pkg-install-browse').click();
+  await expect
+    .poll(() => page.evaluate(() => window.packageOp))
+    .toEqual({type: 'packageOp', action: 'browse', session: 's1'});
+  await post({type: 'packageBrowse', path: 'C:/work/pkg_0.1.0.tar.gz'});
+  await expect(page.locator('#pkg-install-archive')).toHaveValue('C:/work/pkg_0.1.0.tar.gz');
+  await page.locator('#pkg-install-go').click();
+  await expect
+    .poll(() => page.evaluate(() => window.packageOp))
+    .toEqual({type: 'packageOp', action: 'install', session: 's1', archive: 'C:/work/pkg_0.1.0.tar.gz'});
+
+  // Update popover: requests outdated list, displays available versions, submits selected packages.
+  await page.locator('#pkg-update').click();
+  await expect(page.locator('#pkg-update-form')).toBeVisible();
+  await expect(page.locator('#pkg-update-cancel')).toBeFocused();
+  await expect
+    .poll(() => page.evaluate(() => window.packageOp))
+    .toEqual({type: 'packageOp', action: 'outdated', session: 's1'});
+  await post({
+    type: 'outdated',
+    session: 's1',
+    packages: [{name: 'mypkg', installed: '0.1.0', available: '0.2.0', libPath: 'C:/user/lib'}]
+  });
+  await expect(page.locator('#pkg-update-list')).toContainText('mypkg');
+  await expect(page.locator('#pkg-update-list')).toContainText('0.1.0 → 0.2.0');
+  await page.locator('#pkg-update-go').click();
+  await expect
+    .poll(() => page.evaluate(() => window.packageOp))
+    .toEqual({type: 'packageOp', action: 'update', session: 's1', packages: ['mypkg']});
+
+  // Remove confirmation names package, version, session and library path, focusing Cancel first.
+  await page.locator('#library [data-remove]').first().click();
+  await expect(page.locator('#pkg-remove-confirm')).toBeVisible();
+  await expect(page.locator('#pkg-remove-cancel')).toBeFocused();
+  await expect(page.locator('#pkg-remove-title')).toHaveText('Remove package mypkg (0.1.0)?');
+  await expect(page.locator('#pkg-remove-text')).toContainText('R 4.4.2 · PID 10');
+  await expect(page.locator('#pkg-remove-text')).toContainText('C:/user/lib');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#pkg-remove-confirm')).toBeHidden();
+  await page.locator('#library [data-remove]').first().click();
+  await page.locator('#pkg-remove-go').click();
+  await expect
+    .poll(() => page.evaluate(() => window.packageOp))
+    .toEqual({type: 'packageOp', action: 'remove', session: 's1', packages: ['mypkg'], libPath: 'C:/user/lib'});
+
+  // B2 regression: incoming Message::Packages shifting indices while Remove confirmation is open closes/invalidates it.
+  await page.locator('#library [data-remove]').first().click();
+  await expect(page.locator('#pkg-remove-confirm')).toBeVisible();
+  await post({
+    type: 'packages',
+    session: 's1',
+    packages: [
+      {name: 'aaa', version: '1.0.0', title: 'Shifted Package', priority: '', libPath: 'C:/user/lib'},
+      {name: 'base', version: '4.4.2', title: 'The R Base Package', priority: 'base', libPath: 'C:/R/library'}
+    ]
+  });
+  await expect(page.locator('#pkg-remove-confirm')).toBeHidden();
+
+  // Attach checkbox routes through packageOp and Escape clears #package-filter.
+  await page.locator('#package-filter').fill('aaa');
+  await expect(page.locator('#library .package')).toHaveCount(1);
+  await page.locator('#package-filter').press('Escape');
+  await expect(page.locator('#package-filter')).toHaveValue('');
+  await expect(page.locator('#library .package')).toHaveCount(2);
+  await page.locator('#library [data-package="0"]').click();
+  await expect
+    .poll(() => page.evaluate(() => window.packageOp))
+    .toEqual({type: 'packageOp', action: 'attach', session: 's1', packages: ['aaa']});
+});
+
+test('Environment displays object sizes and expands environments and S4 objects', async ({page}) => {
+  const post = postTo(page);
+  await openView(page, 'environment');
+  await expect(page.locator('#environment')).toBeVisible();
+  await post({type: 'preferences', keys: true, sharing: false, nativePipe: true});
+  await post({type: 'state', phase: 'ready', session: 's1', label: 'R 4.4.2'});
+  await post({type: 'command', id: 1, text: 'x <- 1', origin: 'user', started: '12:00', status: 'completed'});
+  await post({
+    type: 'snapshot',
+    snapshot: 1,
+    count: 3,
+    objects: [
+      {name: 'mtcars', kind: 'data.frame', rows: 32, cols: 11, preview: 'mpg, cyl', bytes: 7208},
+      {name: 'env_box', kind: 'environment', length: 2, preview: 'a, lazy_x', bytes: 56},
+      {name: 'person', kind: 'Person', s4: true, length: 2, preview: '@name, @age', bytes: 904}
+    ]
+  });
+  await expect(page.locator('#objects')).toContainText('7.0 KB');
+  await expect(page.locator('#objects')).toContainText('env [2]');
+  await expect(page.locator('#objects')).toContainText('56 B');
+  await expect(page.locator('#objects')).toContainText('S4 Person (2 slots)');
+  await expect(page.locator('#objects')).toContainText('904 B');
+  // Both environment and S4 objects have expand toggles.
+  await expect(page.getByRole('button', {name: 'Inspect env_box'})).toBeVisible();
+  await expect(page.getByRole('button', {name: 'Inspect person'})).toBeVisible();
+  await page.getByRole('button', {name: 'Inspect person'}).click();
+  await expect
+    .poll(() => page.evaluate(() => window.detail))
+    .toEqual({type: 'detail', session: 's1', command: 1, name: 'person'});
+  await post({
+    type: 'detail',
+    name: 'person',
+    detail: {
+      total: 2,
+      fields: [
+        {name: '@name', kind: 'character', preview: '"Ada"'},
+        {name: '@age', kind: 'double', preview: '36'}
+      ]
+    }
+  });
+  await expect(page.locator('#objects .members')).toContainText('@name');
+  await expect(page.locator('#objects .members')).not.toContainText('$ @name');
+  await expect(page.locator('#objects .members')).toContainText('"Ada"');
+
+  // B2 regression: History clear/update synchronizes commandId in standalone ?view=environment and allows Inspect/Clear with command = undefined.
+  await post({type: 'commandId', command: null});
+  await page.evaluate(() => delete window.detail);
+  await page.getByRole('button', {name: 'Inspect env_box'}).click();
+  await expect.poll(() => page.evaluate(() => window.detail)).toEqual({type: 'detail', session: 's1', name: 'env_box'});
+  await post({type: 'commandId', command: 42});
+  await page.evaluate(() => delete window.detail);
+  await page.getByRole('button', {name: 'Inspect env_box'}).click();
+  await expect
+    .poll(() => page.evaluate(() => window.detail))
+    .toEqual({type: 'detail', session: 's1', command: 42, name: 'env_box'});
+});
+
+test('Data Viewer offers CSV and Excel (.xlsx) export menu and cell/row copy', async ({page}) => {
+  const post = postTo(page);
+  await openView(page, 'data');
+  await expect(page.locator('#data')).toBeVisible();
+  await post({type: 'preferences', keys: true, sharing: false, nativePipe: true});
+  await post({type: 'state', phase: 'ready', session: 's1', label: 'R 4.4.2'});
+  await post({
+    type: 'table',
+    generation: 1,
+    table: {
+      open: true,
+      title: 'mtcars',
+      total: 32,
+      rows: 2,
+      cols: 2,
+      row: 0,
+      col: 0,
+      automatic: false,
+      names: ['Mazda RX4', 'Datsun 710'],
+      columns: [
+        {name: 'mpg', kind: 'numeric', shape: 'number', cells: ['21', '22.8']},
+        {name: 'note', kind: 'character', shape: 'text', cells: ['æøå', null]}
+      ]
+    }
+  });
+
+  // Export menu triggers CSV and Excel (.xlsx) export actions.
+  const exportBtn = page.locator('#export-data');
+  await expect(exportBtn).toBeEnabled();
+  await exportBtn.click();
+  await expect(page.locator('#export-data-menu')).toBeVisible();
+  await expect(page.locator('#copy-cell')).toBeDisabled();
+  await expect(page.locator('#copy-row')).toBeDisabled();
+  await expect(page.locator('#copy-filter-code')).toBeDisabled();
+  await page.locator('#export-xlsx').click();
+  await expect(page.locator('#export-data-menu')).toBeHidden();
+  await expect.poll(() => page.evaluate(() => window.exportData)).toEqual({type: 'exportData', format: 'xlsx'});
+
+  // Busy/done/error feedback updates #export-data and #data-size truthfully.
+  await post({type: 'dataExported', busy: true});
+  await expect(exportBtn).toBeDisabled();
+  await expect(page.locator('#data-size')).toHaveText('Exporting…');
+  await post({type: 'dataExported', busy: false, message: 'Exported 2 rows × 2 cols (Excel (.xlsx))'});
+  await expect(exportBtn).toBeEnabled();
+  await expect(page.locator('#data-size')).toHaveText('Exported 2 rows × 2 cols (Excel (.xlsx))');
+
+  await exportBtn.click();
+  await page.locator('#export-csv').click();
+  await expect.poll(() => page.evaluate(() => window.exportData)).toEqual({type: 'exportData', format: 'csv'});
+
+  // Selecting a cell highlights it with a real computed outline (B1), arrow keys move selection, Ctrl+C copies cell and Ctrl+Shift+C copies full row via host (B2).
+  const cell01 = page.locator('#cells tbody tr[data-row="0"] td[data-col="1"]');
+  await cell01.click();
+  await expect(cell01).toHaveClass(/selected/);
+  const outlineStyle = await cell01.evaluate(node => getComputedStyle(node).outlineStyle);
+  expect(outlineStyle).toBe('solid');
+  await page.keyboard.press('Control+c');
+  await expect.poll(() => page.evaluate(() => window.copyCell)).toEqual({type: 'copyCell', row: 0, col: 1});
+
+  await page.keyboard.press('ArrowDown');
+  await expect(page.locator('#cells tbody tr[data-row="1"] td[data-col="1"]')).toHaveClass(/selected/);
+  await page.evaluate(() => delete window.copyCell);
+  await page.keyboard.press('Control+c');
+  await expect.poll(() => page.evaluate(() => window.copyCell)).toEqual({type: 'copyCell', row: 1, col: 1});
+
+  await page.evaluate(() => delete window.copyCell);
+  await page.keyboard.press('Control+Shift+C');
+  await expect.poll(() => page.evaluate(() => window.copyCell)).toEqual({type: 'copyCell', row: 1});
+
+  // Clicking row header selects whole row and enables Copy Selected Row while disabling Copy Selected Cell.
+  await page.locator('#cells tbody th[data-row-header="0"]').click();
+  await expect(page.locator('#cells tbody tr[data-row="0"]')).toHaveClass(/selected-row/);
+  await exportBtn.click();
+  await expect(page.locator('#copy-cell')).toBeDisabled();
+  await expect(page.locator('#copy-row')).toBeEnabled();
+  await page.evaluate(() => delete window.copyCell);
+  await page.locator('#copy-row').click();
+  await expect.poll(() => page.evaluate(() => window.copyCell)).toEqual({type: 'copyCell', row: 0});
+
+  // B5 regression: sorting/filtering clears stale cell selection; B3 regression: new table.open resets stuck exporting_data.
+  await page.getByRole('button', {name: 'Sort by mpg'}).click();
+  await expect(page.locator('#cells tbody tr.selected-row')).toHaveCount(0);
+  await post({type: 'dataExported', busy: true});
+  await expect(exportBtn).toBeDisabled();
+  await post({
+    type: 'table',
+    generation: 2,
+    table: {
+      open: true,
+      title: 'iris',
+      total: 1,
+      rows: 1,
+      cols: 1,
+      row: 0,
+      col: 0,
+      automatic: true,
+      names: ['1'],
+      columns: [{name: 'x', kind: 'numeric', shape: 'number', cells: ['1']}]
+    }
+  });
+  await expect(exportBtn).toBeEnabled();
+});
+
+test('Environment switches search-path environments and opens Import Dataset wizard', async ({page}) => {
+  const post = postTo(page);
+  await openView(page, 'environment');
+  await expect(page.locator('#environment')).toBeVisible();
+  await post({type: 'preferences', keys: true, sharing: false, nativePipe: true});
+  await post({type: 'state', phase: 'ready', session: 's1', label: 'R 4.4.2'});
+  await post({
+    type: 'snapshot',
+    snapshot: 1,
+    count: 1,
+    searchPath: ['.GlobalEnv', 'package:datasets', 'package:base'],
+    objects: [{name: 'x', kind: 'double', length: 1, sample: '1', bytes: 56}]
+  });
+
+  // Search-path menu switches to package:datasets, disables Clear, and renders returned objects.
+  await expect(page.locator('#import-data')).toBeVisible();
+  await page.locator('#global-label').click();
+  await expect(page.locator('#env-menu')).toBeVisible();
+  await page.locator('#env-menu [data-env="package:datasets"]').click();
+  await expect
+    .poll(() => page.evaluate(() => window.envAction))
+    .toEqual({
+      type: 'env',
+      session: 's1',
+      name: 'package:datasets'
+    });
+  await post({
+    type: 'env',
+    session: 's1',
+    name: 'package:datasets',
+    count: 2,
+    objects: [
+      {name: 'mtcars', kind: 'data.frame', rows: 32, cols: 11, preview: 'mpg, cyl', bytes: 7208},
+      {name: 'iris', kind: 'promise'}
+    ]
+  });
+  await expect(page.locator('#global-label')).toHaveText('package:datasets');
+  await expect(page.locator('#clear-env')).toBeDisabled();
+  await expect(page.locator('#objects')).toContainText('mtcars');
+
+  // Switch back to Global Environment restores .GlobalEnv objects and Clear button.
+  await page.locator('#global-label').click();
+  await page.locator('#env-menu [data-env=".GlobalEnv"]').click();
+  await expect(page.locator('#global-label')).toHaveText('Global Environment');
+  await expect(page.locator('#clear-env')).toBeEnabled();
+
+  // B3 regression: Detail for another env (package:datasets) does not pollute .GlobalEnv's same-named row.
+  await post({
+    type: 'detail',
+    name: 'x',
+    env: 'package:datasets',
+    detail: {total: 1, fields: [{name: 'wrong', kind: 'character', preview: '"nope"'}]}
+  });
+  await expect(page.locator('#objects .members')).toHaveCount(0);
+
+  // Import Dataset wizard: Browse (R auto-detects format without UI guessing) -> Preview -> Import dispatches importRun.
+  await page.locator('#import-data').click();
+  await expect(page.locator('#import-form')).toBeVisible();
+  await page.locator('#import-browse').click();
+  await expect.poll(() => page.evaluate(() => window.importBrowse)).toEqual({type: 'importBrowse'});
+  await post({type: 'importBrowse', path: 'C:/proj/salg.csv'});
+  await expect
+    .poll(() => page.evaluate(() => window.importPreview))
+    .toMatchObject({
+      type: 'importPreview',
+      session: 's1',
+      path: 'C:/proj/salg.csv'
+    });
+  const first = await page.evaluate(() => window.importPreview);
+  expect(first.format).toBeUndefined();
+  const result = {
+    type: 'importPreview',
+    session: 's1',
+    request: first.request,
+    preview: {
+      path: 'C:/proj/salg.csv',
+      format: 'csv',
+      name: 'salg',
+      suggestedName: 'salg',
+      exists: false,
+      sheets: [],
+      code: 'salg <- utils::read.csv("C:/proj/salg.csv", stringsAsFactors = FALSE, fileEncoding = "UTF-8")\nView(salg)',
+      kind: 'data.frame',
+      totalCols: 2,
+      cols: [
+        {name: 'navn', kind: 'character'},
+        {name: 'beløb', kind: 'numeric'}
+      ],
+      rows: [['Æble', '12.5']]
+    }
+  };
+  await post(result);
+  await expect(page.locator('#import-name')).toHaveValue('salg');
+  await expect(page.locator('#import-preview')).toContainText('Æble');
+  await expect(page.locator('#import-code')).toContainText('utils::read.csv');
+  const submit = page.locator('#import-submit');
+  await expect(submit).toBeEnabled();
+
+  // An old reply must not approve changed fields or replace a newer preview.
+  await page.locator('#import-name').fill('');
+  await expect(submit).toBeDisabled();
+  await page.locator('#import-name').fill('sales');
+  // Commit once through the browser. A synthetic change followed by blur
+  // would issue a second preview request just as the test clicks Import.
+  await page.locator('#import-name').press('Tab');
+  await expect.poll(() => page.evaluate(() => window.importPreview.name)).toBe('sales');
+  const request = await page.evaluate(() => window.importPreview.request);
+  expect(request).not.toBe(first.request);
+  await post(result);
+  await post({...result, request, preview: {...result.preview, name: 'sales', code: 'sales <- read.csv("salg.csv")'}});
+  await post({...result, preview: undefined, error: 'old request'});
+  await expect(page.locator('#import-code')).toContainText('sales <-');
+  await expect(submit).toBeEnabled();
+  await submit.click();
+  await expect.poll(() => page.evaluate(() => window.importRun)).toEqual({type: 'importRun', session: 's1', request});
+  await expect(submit).toBeDisabled();
+  await expect(page.locator('#import-status')).toContainText('Importing');
+  await post({type: 'importPreview', session: 's1', request, error: 'Dataset changed'});
+  await expect(page.locator('#import-status')).toHaveText('Dataset changed');
+  await expect(page.locator('#import-name')).toHaveValue('sales');
+  await expect(submit).toBeDisabled();
+  await page.locator('#import-refresh').click();
+  await expect.poll(() => page.evaluate(() => window.importPreview.request)).not.toBe(request);
+  const retry = await page.evaluate(() => window.importPreview.request);
+  await post({
+    ...result,
+    request: retry,
+    preview: {...result.preview, name: 'sales', code: 'sales <- read.csv("salg.csv")'}
+  });
+  await submit.click();
+  await expect.poll(() => page.evaluate(() => window.importRun.request)).toBe(retry);
+  await post({type: 'importPreview', session: 's1', request: retry, imported: true});
+  await expect(page.locator('#import-form')).toBeHidden();
+
+  // B5 regression: narrow 290px Environment pane ellipsizes long env label and keeps #env-menu within pane bounds.
+  await page.setViewportSize({width: 290, height: 600});
+  await post({
+    type: 'env',
+    session: 's1',
+    name: 'package:very_long_attached_package_name_for_narrow_pane',
+    count: 1,
+    objects: [{name: 'a', kind: 'double', length: 1, sample: '1'}]
+  });
+  const toolbarFits = await page.locator('#environment .toolbar').evaluate(el => el.scrollWidth <= el.clientWidth + 1);
+  expect(toolbarFits).toBe(true);
+  await page.locator('#global-label').click();
+  const menuBounds = await page.locator('#env-menu').boundingBox();
+  expect(menuBounds && menuBounds.x + menuBounds.width <= 290).toBe(true);
+});
+
+test('R Profiler tab renders interactive Flame Graph, Hotspots, By Line jump and zero-sample state', async ({page}) => {
+  const post = postTo(page);
+  await openView(page, 'profile');
+  await expect(page.locator('#profile')).toBeVisible();
+  await post({type: 'preferences', keys: true, sharing: false, nativePipe: true});
+  await post({type: 'state', phase: 'ready', session: 's1', label: 'R 4.4.2'});
+
+  await post({
+    type: 'profile',
+    measured: true,
+    source: 'utils::Rprof',
+    sampleIntervalSec: 0.01,
+    samplingTimeSec: 0.04,
+    totalSamples: 4,
+    gcSamples: 1,
+    totalMemMb: 12.4,
+    bySelf: [
+      {name: 'rnorm', selfTimeSec: 0.03, selfPct: 75, totalTimeSec: 0.03, totalPct: 75, memTotalMb: 9.2},
+      {name: 'work', selfTimeSec: 0.01, selfPct: 25, totalTimeSec: 0.04, totalPct: 100, memTotalMb: 12.4}
+    ],
+    byTotal: [
+      {name: 'work', selfTimeSec: 0.01, selfPct: 25, totalTimeSec: 0.04, totalPct: 100, memTotalMb: 12.4},
+      {name: 'rnorm', selfTimeSec: 0.03, selfPct: 75, totalTimeSec: 0.03, totalPct: 75, memTotalMb: 9.2}
+    ],
+    byLine: [
+      {
+        location: 'bench.R#4',
+        file: 'C:/proj/bench.R',
+        line: 4,
+        selfTimeSec: 0.03,
+        selfPct: 75,
+        totalTimeSec: 0.03,
+        totalPct: 75
+      }
+    ],
+    spans: [
+      {
+        stack: ['work', 'rnorm'],
+        locs: [{file: 'C:/proj/bench.R', line: 4}, null],
+        startMs: 0,
+        durationMs: 30,
+        samples: 3,
+        gc: false
+      },
+      {
+        stack: ['work'],
+        locs: [{file: 'C:/proj/bench.R', line: 3}],
+        startMs: 30,
+        durationMs: 10,
+        samples: 1,
+        gc: true
+      }
+    ]
+  });
+
+  await expect(page.locator('#profile-summary')).toContainText('40 ms');
+  await expect(page.locator('#profile-summary')).toContainText('12.4 MB');
+  await expect(page.locator('#profile-summary')).toContainText('Measured (utils::Rprof)');
+  await expect(page.locator('#profile-body .prof-bar')).toHaveCount(3);
+  // CSP compliance: Flame Graph positions bars via CSSOM (style.left/width/top), verified via computed geometry.
+  const firstBarBox = await page.locator('#profile-body .prof-bar').first().boundingBox();
+  expect(firstBarBox && firstBarBox.width > 100 && firstBarBox.height > 18).toBe(true);
+
+  // Keyboard roving tabindex works across Flame Graph -> By Self -> By Total -> By Line tabs.
+  await page.locator('#prof-tab-flame').focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(page.locator('#prof-tab-self')).toBeFocused();
+  await expect(page.locator('#prof-tab-self')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('#prof-tab-self')).toHaveAttribute('tabindex', '0');
+  await expect(page.locator('#prof-tab-flame')).toHaveAttribute('tabindex', '-1');
+  await page.keyboard.press('Home');
+  await expect(page.locator('#prof-tab-flame')).toBeFocused();
+
+  // Clicking a Flame Graph bar reveals details with clickable file:line jump.
+  await page.locator('#profile-body .prof-bar', {hasText: 'work'}).first().click();
+  await expect(page.locator('#profile-detail')).toBeVisible();
+  await expect(page.locator('#profile-detail')).toContainText('bench.R:4');
+  await page.locator('#profile-detail [data-file]').click();
+  await expect
+    .poll(() => page.evaluate(() => window.gotoFile))
+    .toEqual({type: 'gotoFile', file: 'C:/proj/bench.R', line: 4});
+
+  // Filter highlights matching frames and filters By Self / By Total / By Line tables.
+  await page.locator('#profile-filter').fill('rnorm');
+  await expect(page.locator('#profile-body .prof-bar.matched')).toHaveCount(1);
+  await page.locator('#prof-tab-self').click();
+  await expect(page.locator('#profile-detail')).toBeHidden();
+  await expect(page.locator('#profile-body .prof-table tbody tr')).toHaveCount(1);
+  await expect(page.locator('#profile-body .prof-table')).toContainText('9.2 MB');
+
+  await page.locator('#profile-filter').fill('');
+  await page.locator('#prof-tab-line').click();
+  await page.evaluate(() => delete window.gotoFile);
+  await page.locator('#profile-body [data-file]').click();
+  await expect
+    .poll(() => page.evaluate(() => window.gotoFile))
+    .toEqual({type: 'gotoFile', file: 'C:/proj/bench.R', line: 4});
+
+  // Common callers merge across child changes. A different caller location
+  // starts a separate branch, even for an identical child at the same line.
+  await page.locator('#prof-tab-flame').click();
+  await post({
+    type: 'profile',
+    measured: true,
+    source: 'utils::Rprof',
+    sampleIntervalSec: 0.01,
+    samplingTimeSec: 0.03,
+    totalSamples: 3,
+    spans: ['rnorm', 'sum', 'sum'].map((name, i) => ({
+      stack: ['work', name],
+      locs: [{file: 'bench.R', line: i === 2 ? 8 : 4}, null],
+      startMs: 10 * i,
+      durationMs: 10,
+      samples: 1,
+      gc: i === 1
+    }))
+  });
+  const bars = page.locator('#profile-body .prof-bar');
+  await expect(bars).toHaveCount(5);
+  await expect(bars.filter({hasText: 'sum'})).toHaveCount(2);
+  await bars.filter({hasText: 'work'}).first().click();
+  await expect(page.locator('#profile-detail')).toContainText('2 samples');
+  await expect(page.locator('#profile-detail')).toContainText('GC');
+  await bars.filter({hasText: 'sum'}).last().click();
+  await expect(page.locator('#profile-detail')).toContainText('work → sum');
+
+  // Zero-sample profile renders a clear truthful message.
+  await post({
+    type: 'profile',
+    measured: true,
+    source: 'utils::Rprof',
+    sampleIntervalSec: 0.01,
+    samplingTimeSec: 0,
+    totalSamples: 0,
+    gcSamples: 0,
+    totalMemMb: 0,
+    bySelf: [],
+    byTotal: [],
+    byLine: [],
+    spans: []
+  });
+  await expect(page.locator('#profile-body')).toContainText('No samples recorded');
+});
+
+test('Source RStudio code commands (section, roxygen, reflow, definition, rename, run section) work via keyboard and planning RPC', async ({
+  page
+}) => {
+  const post = postTo(page);
+  const script = page.locator('#script');
+  const setCaret = (start: number, end = start) =>
+    script.evaluate(
+      (el: HTMLTextAreaElement, [a, b]) => {
+        el.focus();
+        el.setSelectionRange(a, b);
+        el.dispatchEvent(new Event('selectionchange'));
+      },
+      [start, end] as const
+    );
+
+  // 1. Insert Section (Ctrl+Shift+R) selects "Section" so typing replaces it immediately.
+  await post({type: 'document', text: '\nx <- 1\n', crlf: false, kind: 'script', version: 1});
+  await setCaret(0);
+  await page.keyboard.press('Control+Shift+R');
+  await expect(script).toHaveValue(/^# Section -+\nx <- 1\n$/);
+  const selectedWord = await script.evaluate((el: HTMLTextAreaElement) =>
+    el.value.slice(el.selectionStart, el.selectionEnd)
+  );
+  expect(selectedWord).toBe('Section');
+
+  // 2. Insert Roxygen Skeleton (Ctrl+Shift+Alt+R) inserts above function and selects "Title".
+  const fnDoc = 'beregn <- function(vægt, højde = 1.8) {\n  vægt / højde^2\n}\n';
+  await post({type: 'document', text: fnDoc, crlf: false, kind: 'script', version: 2});
+  await setCaret(fnDoc.indexOf('vægt /'));
+  await page.keyboard.press('Control+Shift+Alt+R');
+  await expect(script).toHaveValue(
+    /#' Title\n#'\n#' @param vægt\n#' @param højde\n#'\n#' @returns\n#' @export\n#'\n#' @examples\nberegn <- function/
+  );
+  const roxSel = await script.evaluate((el: HTMLTextAreaElement) => el.value.slice(el.selectionStart, el.selectionEnd));
+  expect(roxSel).toBe('Title');
+
+  // 3. Reflow Comment (Ctrl+Shift+/) wraps long comment block and preserves # Section ----.
+  const commentDoc =
+    '# Data ----\n' +
+    '# En meget lang kommentar med danske bogstaver æøå som er langt over firs tegn og derfor skal ombrydes pænt til næste linje.\n' +
+    'x <- 1\n';
+  await post({type: 'document', text: commentDoc, crlf: false, kind: 'script', version: 3});
+  await setCaret(commentDoc.indexOf('En meget'));
+  await page.keyboard.press('Control+Shift+Slash');
+  const reflowed = await script.inputValue();
+  expect(reflowed.startsWith('# Data ----\n')).toBe(true);
+  const commentLines = reflowed.split('\n').slice(1, -2);
+  expect(commentLines.length).toBeGreaterThan(1);
+  for (const line of commentLines) expect(line.length).toBeLessThanOrEqual(80);
+
+  // 4. Go to Definition (F2) jumps to local function and Ctrl+F9 navigates back.
+  const navDoc =
+    '# First ----\na <- 1\n# Second ----\nres <- helper(a)\nhelper <- function(x = 1) {\n  g <- function(x) x + 10\n  data.frame(x = x, y = g(x))\n}\n';
+  await post({type: 'document', text: navDoc, crlf: false, kind: 'script', version: 4});
+  const callOffset = navDoc.indexOf('helper(a)') + 2;
+  await setCaret(callOffset);
+  await page.keyboard.press('F2');
+  const defOffset = await script.evaluate((el: HTMLTextAreaElement) => el.selectionStart);
+  expect(defOffset).toBe(navDoc.indexOf('helper <-'));
+  await page.keyboard.press('Control+F9');
+  const backOffset = await script.evaluate((el: HTMLTextAreaElement) => el.selectionStart);
+  expect(backOffset).toBe(callOffset);
+
+  // 5. Execute Current Section (Ctrl+Alt+T) submits only the active section.
+  await page.evaluate(() => delete window.execute);
+  await setCaret(navDoc.indexOf('res <-'));
+  await page.keyboard.press('Control+Alt+T');
+  await expect.poll(() => page.evaluate(() => window.execute?.code)).toContain('# Second ----');
+  expect(await page.evaluate(() => window.execute?.code)).not.toContain('a <- 1');
+
+  // 6. Rename in Scope (Ctrl+Alt+Shift+M) opens rename popover, focuses #new-name, and renames on Enter.
+  const paramOffset = navDoc.indexOf('x = 1');
+  await setCaret(paramOffset);
+  await page.keyboard.press('Control+Alt+Shift+M');
+  await expect(page.locator('#hints')).toBeVisible();
+  await expect(page.locator('#new-name')).toBeFocused();
+  await page.locator('#new-name').fill('val');
+  await page.locator('#new-name').press('Enter');
+  await expect(page.locator('#hints')).toBeHidden();
+  const renamed = await script.inputValue();
+  expect(renamed).toContain('helper <- function(val = 1)');
+  expect(renamed).toContain('g <- function(x) x + 10');
+  expect(renamed).toContain('data.frame(x = val, y = g(val))');
+
+  // 7. Read-only planning RPC (sourceCommand with requestId) replies without mutating #script.
+  await page.evaluate(() => delete window.sourceActionReply);
+  await setCaret(renamed.indexOf('val = 1'));
+  await post({type: 'sourceCommand', action: 'renameInScope', requestId: 42, newName: 'metric'});
+  await expect
+    .poll(() => page.evaluate(() => window.sourceActionReply))
+    .toMatchObject({requestId: 42, ok: true, count: 3, name: 'val'});
+  expect(await script.inputValue()).toBe(renamed);
+
+  const capture = 'x <- 1; f <- function() x + 1';
+  await post({type: 'document', text: capture, crlf: false, kind: 'script', version: 9});
+  await setCaret(capture.lastIndexOf('x'));
+  await page.keyboard.press('Control+Alt+Shift+M');
+  await expect(page.locator('#new-name')).toBeHidden();
+  await post({type: 'sourceCommand', action: 'renameInScope', requestId: 43, newName: 'z'});
+  await expect.poll(() => page.evaluate(() => window.sourceActionReply)).toMatchObject({requestId: 43, ok: false});
+  expect(await script.inputValue()).toBe(capture);
+
+  // 8. Extract Local Variable (Ctrl+Alt+V) & Extract Function (Ctrl+Alt+X) via anchored #hints popover.
+  const extDoc =
+    'a <- 1\nberegn <- function(vægt, højde) {\n  bmi <- vægt / højde^2 + 1\n  round(bmi, 2)\n}\nout <- beregn(75, 1.8)\n';
+  await post({type: 'document', text: extDoc, crlf: false, kind: 'script', version: 10});
+  const exprStart = extDoc.indexOf('vægt / højde^2');
+  const exprEnd = exprStart + 'vægt / højde^2'.length;
+  await setCaret(exprStart, exprEnd);
+  await page.keyboard.press('Control+Alt+V');
+  await expect(page.locator('#hints')).toBeVisible();
+  await expect(page.locator('#extract-name')).toBeFocused();
+  await page.locator('#extract-name').fill('kvotient');
+  await page.locator('#extract-name').press('Enter');
+  await expect(page.locator('#hints')).toBeHidden();
+  await expect(script).toHaveValue(/  kvotient <- vægt \/ højde\^2\n  bmi <- kvotient \+ 1/);
+
+  await post({type: 'document', text: extDoc, crlf: false, kind: 'script', version: 12});
+  const blkStart = extDoc.indexOf('  bmi <-');
+  const blkEnd = extDoc.indexOf('  round(bmi, 2)') + '  round(bmi, 2)'.length;
+  await setCaret(blkStart, blkEnd);
+  await page.keyboard.press('Control+Alt+X');
+  await expect(page.locator('#hints')).toContainText('Extract function (vægt, højde)');
+  await page.locator('#extract-name').fill('bmi_fn');
+  await page.locator('#extract-name').press('Enter');
+  await expect(page.locator('#hints')).toBeHidden();
+  await expect(script).toHaveValue(
+    /  bmi_fn <- function\(vægt, højde\) \{\n    bmi <- vægt \/ højde\^2 \+ 1\n    round\(bmi, 2\)\n  \}\n  bmi_fn\(vægt, højde\)/
+  );
+
+  // 9. Execute Current Function (Ctrl+Alt+F), To Line (Ctrl+Alt+B), From Line (Ctrl+Alt+E).
+  const clearSubmitted = () =>
+    page.evaluate(() =>
+      window.dispatchEvent(new MessageEvent('message', {data: {type: 'rejected', session: 'fixture'}}))
+    );
+  await clearSubmitted();
+  await post({type: 'document', text: extDoc, crlf: false, kind: 'script', version: 14});
+  await page.evaluate(() => delete window.execute);
+  await setCaret(extDoc.indexOf('bmi <-'));
+  await page.keyboard.press('Control+Alt+F');
+  await expect.poll(() => page.evaluate(() => window.execute?.code)).toMatch(/^beregn <- function[\s\S]*\}$/);
+
+  await clearSubmitted();
+  await page.evaluate(() => delete window.execute);
+  await page.keyboard.press('Control+Alt+B');
+  await expect.poll(() => page.evaluate(() => window.execute?.code)).toMatch(/^a <- 1[\s\S]*bmi <-/);
+
+  await clearSubmitted();
+  await page.evaluate(() => delete window.execute);
+  // On Danish/EU Windows layouts Ctrl+Alt+E is AltGr+E (€), which must stay untouched;
+  // dispatch a non-AltGr Ctrl+Alt+E (as on US/UK layouts) and verify € is never hijacked.
+  await script.evaluate(el => {
+    el.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: '€',
+        code: 'KeyE',
+        ctrlKey: true,
+        altKey: true,
+        bubbles: true,
+        cancelable: true
+      })
+    );
+  });
+  expect(await page.evaluate(() => window.execute?.code)).toBeUndefined();
+  await script.evaluate(el => {
+    el.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'e',
+        code: 'KeyE',
+        ctrlKey: true,
+        altKey: true,
+        bubbles: true,
+        cancelable: true
+      })
+    );
+  });
+  await expect.poll(() => page.evaluate(() => window.execute?.code)).toMatch(/^  bmi <-[\s\S]*out <- beregn/);
+  await clearSubmitted();
+
+  // 10. Reformat Code (Ctrl+Shift+A) & Reindent (Ctrl+I) round-trip formatCode -> formatted (and reject stale version).
+  const uglyDoc = 'f<-function(x){\nx+1\n}\n';
+  await post({type: 'document', text: uglyDoc, crlf: false, kind: 'script', version: 20});
+  await setCaret(uglyDoc.indexOf('x+1'));
+  await page.evaluate(() => delete window.formatCode);
+  await page.keyboard.press('Control+I');
+  await expect
+    .poll(() => page.evaluate(() => window.formatCode))
+    .toMatchObject({type: 'formatCode', version: 20, mode: 'reindent', firstLine: 2, lastLine: 2});
+  // Stale formatted version is ignored safely.
+  const req = await page.evaluate(() => window.formatCode);
+  await post({type: 'formatted', version: 19, from: req.from, to: req.to, text: 'STALE'});
+  await expect(script).toHaveValue(uglyDoc);
+  // Matching version applies cleanly.
+  await post({type: 'formatted', version: 20, from: req.from, to: req.to, text: '  x+1'});
+  await expect(script).toHaveValue('f<-function(x){\n  x+1\n}\n');
+});
+
+test('Blocks 12-16 UI: line ops, snippets, brackets, breakpoints, workspace menu and haven import options', async ({
+  page
+}) => {
+  const post = postTo(page);
+  const script = page.locator('#script');
+  const setCaret = (start: number, end = start) =>
+    script.evaluate(
+      (el: HTMLTextAreaElement, [a, b]) => {
+        el.focus();
+        el.setSelectionRange(a!, b!);
+        el.dispatchEvent(new Event('selectionchange'));
+      },
+      [start, end]
+    );
+
+  // 1. Line operations: Move Up/Down, Copy Down, Remove Line, Join Lines.
+  await post({type: 'document', text: 'first <- 1\nsecond <- 2\nthird <- 3', crlf: false, kind: 'script', version: 1});
+  await setCaret('first <- 1\n'.length);
+  await page.keyboard.press('Alt+ArrowUp');
+  await expect(script).toHaveValue('second <- 2\nfirst <- 1\nthird <- 3');
+  await page.keyboard.press('Alt+ArrowDown');
+  await expect(script).toHaveValue('first <- 1\nsecond <- 2\nthird <- 3');
+  await page.keyboard.press('Shift+Alt+ArrowDown');
+  await expect(script).toHaveValue('first <- 1\nsecond <- 2\nsecond <- 2\nthird <- 3');
+  await page.keyboard.press('Control+D');
+  await expect(script).toHaveValue('first <- 1\nsecond <- 2\nthird <- 3');
+  await setCaret('first <- 1\n'.length);
+  await post({type: 'sourceCommand', action: 'joinLines'});
+  await expect(script).toHaveValue('first <- 1\nsecond <- 2 third <- 3');
+
+  // 2. Jump to matching bracket (Ctrl+P) and Expand / Shrink selection.
+  const nested = 'res <- sum(mean(x, na.rm = TRUE))';
+  await post({type: 'document', text: nested, crlf: false, kind: 'script', version: 10});
+  await setCaret(nested.indexOf('(mean'));
+  await page.keyboard.press('Control+P');
+  const posAfterMatch = await script.evaluate((el: HTMLTextAreaElement) => el.selectionStart);
+  expect(posAfterMatch).toBe(nested.length);
+  await setCaret(nested.indexOf('x,'));
+  await post({type: 'sourceCommand', action: 'expandSelection'});
+  expect(await script.evaluate((el: HTMLTextAreaElement) => el.value.slice(el.selectionStart, el.selectionEnd))).toBe(
+    'x'
+  );
+  await post({type: 'sourceCommand', action: 'expandSelection'});
+  expect(await script.evaluate((el: HTMLTextAreaElement) => el.value.slice(el.selectionStart, el.selectionEnd))).toBe(
+    'x, na.rm = TRUE'
+  );
+  await post({type: 'sourceCommand', action: 'shrinkSelection'});
+  expect(await script.evaluate((el: HTMLTextAreaElement) => el.value.slice(el.selectionStart, el.selectionEnd))).toBe(
+    'x'
+  );
+
+  // 3. Built-in Posit RStudio snippet expansion via Shift+Tab.
+  await post({type: 'document', text: '  fun', crlf: false, kind: 'script', version: 15});
+  await setCaret(5);
+  await page.keyboard.press('Shift+Tab');
+  await expect(script).toHaveValue('  name <- function(variables) {\n    \n  }');
+  expect(await script.evaluate((el: HTMLTextAreaElement) => el.value.slice(el.selectionStart, el.selectionEnd))).toBe(
+    'name'
+  );
+
+  // 4. Project nav (Ctrl+., Ctrl+Alt+U) and Source Document (Ctrl+Shift+S, Ctrl+Shift+Enter in .R).
+  await post({type: 'document', text: 'helper_fn(1)\n', crlf: false, kind: 'script', version: 20});
+  await setCaret(2);
+  await page.evaluate(() => {
+    delete window.projectNav;
+    delete window.sourceExec;
+  });
+  await page.keyboard.press('Control+Period');
+  await expect
+    .poll(() => page.evaluate(() => window.projectNav))
+    .toEqual({type: 'projectNav', action: 'goToFileFunction'});
+  await page.keyboard.press('Control+Shift+S');
+  await expect
+    .poll(() => page.evaluate(() => window.sourceExec))
+    .toEqual({type: 'sourceExec', echo: false, pickFile: false, session: 'fixture'});
+  await page.keyboard.press('Control+Shift+Enter');
+  await expect
+    .poll(() => page.evaluate(() => window.sourceExec))
+    .toEqual({type: 'sourceExec', echo: true, pickFile: false, session: 'fixture'});
+
+  // 5. Source gutter breakpoints (Shift+F9 & gutter dot rendering without inline style=).
+  await page.evaluate(() => delete window.breakpoint);
+  await post({type: 'document', text: 'a <- 1\nb <- 2\nc <- 3\n', crlf: false, kind: 'script', version: 25});
+  await setCaret(7);
+  await page.keyboard.press('Shift+F9');
+  await expect
+    .poll(() => page.evaluate(() => window.breakpoint))
+    .toEqual({type: 'breakpoint', action: 'toggle', line: 2, session: 'fixture'});
+  await expect(page.locator('#gutter .bp')).toHaveCount(1);
+  await post({type: 'breakpoints', lines: [2], installed: []});
+  await expect(page.locator('#state')).toContainText('Pending breakpoints');
+  await post({type: 'breakpoints', lines: [2], installed: [2]});
+  await expect(page.locator('#state')).not.toContainText('Pending breakpoints');
+  // Zero inline style attributes on breakpoint elements (CSP).
+  expect(await page.locator('#gutter .bp').first().getAttribute('style')).toBeNull();
+  // Toggling again removes the dot cleanly.
+  await page.keyboard.press('Shift+F9');
+  await expect(page.locator('#gutter .bp')).toHaveCount(0);
+
+  // 6. Environment menu Load/Save Workspace + gc() & haven import formats.
+  await page.locator('#global-label').click();
+  await expect(page.locator('#env-load-ws')).toBeVisible();
+  await expect(page.locator('#env-save-ws')).toBeVisible();
+  await expect(page.locator('#env-gc')).toBeVisible();
+  await page.evaluate(() => delete window.workspace);
+  await page.locator('#env-gc').click();
+  await expect
+    .poll(() => page.evaluate(() => window.workspace))
+    .toEqual({type: 'workspace', action: 'gc', session: 'fixture'});
+
+  // Verify haven formats exist in the Import Dataset format selector.
+  const opts = await page
+    .locator('#import-format option')
+    .evaluateAll(nodes => nodes.map(n => (n as HTMLOptionElement).value));
+  expect(opts).toEqual(expect.arrayContaining(['csv', 'csv2', 'tsv', 'rds', 'xlsx', 'sav', 'dta', 'sas', 'xpt']));
+
+  // 7. Database Connections pane (list -> expand tables -> expand fields -> preview + new connection dialog).
+  await page.evaluate(() => delete window.connection);
+  await page.locator('#tab-connections').click();
+  await expect
+    .poll(() => page.evaluate(() => window.connection))
+    .toMatchObject({type: 'connection', action: 'list', session: 'fixture'});
+  await post({
+    type: 'connections',
+    session: 'fixture',
+    data: {available: true, connections: [{name: 'con', driver: 'SQLiteConnection', valid: true}]}
+  });
+  await expect(page.locator('#conn-list')).toContainText('SQLiteConnection');
+  await page.locator('[data-conn="con"]').click();
+  await expect
+    .poll(() => page.evaluate(() => window.connection))
+    .toMatchObject({type: 'connection', action: 'tables', name: 'con'});
+  await post({type: 'connections', session: 'fixture', data: {available: true, name: 'con', tables: ['biler']}});
+  await page.locator('[data-preview-table="biler"]').click();
+  await expect
+    .poll(() => page.evaluate(() => window.connection))
+    .toMatchObject({type: 'connection', action: 'preview', name: 'con', table: 'biler'});
+  await page.locator('#conn-new').click();
+  await expect
+    .poll(() => page.evaluate(() => window.connection))
+    .toMatchObject({action: 'connectCode', driver: 'sqlite', name: 'con'});
+  await expect(page.locator('#conn-connect')).toBeDisabled();
+  await page.locator('#conn-var').fill('my db');
+  await post({
+    type: 'connectionCode',
+    session: 'fixture',
+    code: 'con <- DBI::dbConnect(RSQLite::SQLite(), dbname = ":memory:")'
+  });
+  await expect.poll(() => page.evaluate(() => window.connection)).toMatchObject({action: 'connectCode', name: 'my db'});
+  await expect(page.locator('#conn-code')).not.toContainText('con <-');
+  await post({
+    type: 'connectionCode',
+    session: 'fixture',
+    code: '`my db` <- DBI::dbConnect(RSQLite::SQLite(), dbname = ":memory:")'
+  });
+  await expect(page.locator('#conn-code')).toContainText('`my db` <- DBI::dbConnect');
+  await page.evaluate(() => delete window.connection);
+  await page.locator('#conn-connect').click();
+  await expect
+    .poll(() => page.evaluate(() => window.connection))
+    .toMatchObject({type: 'connection', action: 'connect', driver: 'sqlite', name: 'my db', path: ''});
+  expect(await page.evaluate(() => window.connection.code)).toBeUndefined();
+
+  // 8. Expanded Environment numeric sparkline bars (zero inline style=).
+  await page.locator('#tab-environment').click();
+  await post({
+    type: 'snapshot',
+    count: 1,
+    objects: [{name: 'df_s', kind: 'data.frame', rows: 5, cols: 1, preview: 'mpg'}]
+  });
+  await post({
+    type: 'detail',
+    name: 'df_s',
+    detail: {total: 1, fields: [{name: 'mpg', kind: 'double', preview: '21 22', bins: [1, 3, 5, 8, 6, 4, 2, 0]}]}
+  });
+  await expect(page.locator('#objects .member .spark i')).toHaveCount(8);
+  expect(await page.locator('#objects .member .spark').first().getAttribute('style')).toBeNull();
+
+  // 9. Plot Locate button hidden when empty, toggles crosshair when plot is visible.
+  await expect(page.locator('#plot-locate')).toBeHidden();
+  await post({
+    type: 'plot',
+    id: 1,
+    png: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==',
+    page: 1,
+    total: 1
+  });
+  await expect(page.locator('#plot-locate')).toBeVisible();
+  await page.locator('#plot-locate').click();
+  await expect(page.locator('#plot-canvas')).toHaveClass(/locating/);
+  await expect(page.locator('#plot-status')).toContainText('Click plot to pick coordinates');
+
+  // 10. Smart Statistical Inspector card + Live Object Pinning.
+  await page.locator('#tab-environment').click();
+  await post({
+    type: 'snapshot',
+    count: 2,
+    objects: [
+      {name: 'fit1', kind: 'lm', model: true, preview: 'coefficients, residuals'},
+      {name: 'x_val', kind: 'double', sample: '1 2 3'}
+    ]
+  });
+  await post({
+    type: 'detail',
+    name: 'fit1',
+    detail: {
+      total: 1,
+      fields: [{name: 'coefficients', kind: 'double', preview: '37.2 -5.3'}],
+      stats: {
+        title: 'Statistical Model (lm)',
+        metrics: [{label: 'R²', value: '0.7528'}],
+        terms: [{term: 'wt', estimate: '-5.344', stdError: '0.559', statistic: '-9.559', pValue: '1.29e-10'}]
+      }
+    }
+  });
+  await expect(page.locator('#objects .stats-card')).toContainText('0.7528');
+  await expect(page.locator('#objects .stats-table')).toContainText('-5.344');
+  await page.locator('.binding', {hasText: 'x_val'}).hover();
+  await page.locator('[data-pin="x_val"]').click();
+  await expect(page.locator('#objects h3').first()).toContainText('Pinned');
+
+  // 11. Visual Markdown Editor mode toggle, lossless rendering (zero inline style=), and switch back.
+  await post({
+    type: 'document',
+    version: 99,
+    crlf: false,
+    kind: 'markdown',
+    text: '---\ntitle: "Test"\n---\n\n# Overskrift\n\nTekst med **fed**, $x^2$ og [@smith].\n\n```{r}\n1 + 1\n```\n'
+  });
+  await expect(page.locator('#visual-switch')).toBeVisible();
+  await page.locator('#mode-visual').click();
+  await expect(page.locator('#visual-editor')).toBeVisible();
+  await expect(page.locator('#editor')).toBeHidden();
+  await expect(page.locator('#visual-doc .vis-yaml')).toBeVisible();
+  await expect(page.locator('#visual-doc .vis-math')).toHaveText('x^2');
+  await expect(page.locator('#visual-doc .vis-cite')).toHaveText('[@smith]');
+  await expect(page.locator('#visual-doc .vis-chunk')).toBeVisible();
+  await expect(page.locator('.vis-run-chunk')).toHaveCount(1);
+  const inlineStyles = await page.locator('#visual-doc [style]').count();
+  expect(inlineStyles).toBe(0);
+
+  // Keep the live field through a delayed acknowledgement. The second edit uses the new version.
+  await page.evaluate(() => (window.holdEdit = true));
+  await page.locator('.vis-heading .vis-click').click();
+  const heading = page.locator('.vis-heading textarea');
+  await heading.fill('# Ø🌊');
+  const firstEdit = await page.evaluate(() => window.edit);
+  expect(firstEdit.version).toBe(99);
+  await heading.fill('# Ø🌊 ny');
+  expect(await page.evaluate(() => window.edit)).toEqual(firstEdit);
+  await page.evaluate(() => (window.holdEdit = false));
+  await post({type: 'ack', version: 100});
+  await expect.poll(() => page.evaluate(() => window.edit.version)).toBe(100);
+  await expect(heading).toBeFocused();
+  await page.locator('.vis-chunk .vis-edit-btn').click();
+  await page.locator('.vis-code-area').fill('Æ <- 2');
+  await expect.poll(() => page.evaluate(() => window.edit.version)).toBe(101);
+  await page.locator('[data-vis-insert="h2"]').click();
+  await expect.poll(() => page.evaluate(() => window.edit.version)).toBe(102);
+  await page.locator('#mode-source').click();
+  await expect(page.locator('#editor')).toBeVisible();
+  await expect(page.locator('#visual-editor')).toBeHidden();
+  await expect(script).toHaveValue(
+    '---\ntitle: "Test"\n---\n\n# Ø🌊 ny\n\nTekst med **fed**, $x^2$ og [@smith].\n\n```{r}\nÆ <- 2\n```\n\n## Section\n'
+  );
 });

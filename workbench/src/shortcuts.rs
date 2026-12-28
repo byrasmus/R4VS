@@ -20,7 +20,36 @@ impl Operation {
     fn surfaces(self) -> &'static [Surface] {
         use Surface::*;
         match self {
-            Self::Run { .. } | Self::CommentLines | Self::Travel { .. } => &[Source],
+            Self::Run { .. }
+            | Self::CommentLines
+            | Self::InsertSection
+            | Self::InsertRoxygen
+            | Self::ReflowComment
+            | Self::ExecuteSection
+            | Self::ExecuteToLine
+            | Self::ExecuteFromLine
+            | Self::ExecuteFunction
+            | Self::GoToDefinition
+            | Self::FindUsages
+            | Self::SourceDocument { .. }
+            | Self::SourceFile
+            | Self::RenameInScope
+            | Self::ExtractFunction
+            | Self::ExtractVariable
+            | Self::ReformatCode
+            | Self::Reindent
+            | Self::MoveLines { .. }
+            | Self::CopyLinesDown
+            | Self::RemoveLine
+            | Self::JoinLines
+            | Self::JumpToMatching
+            | Self::ExpandSelection
+            | Self::ShrinkSelection
+            | Self::InsertSnippet
+            | Self::ToggleBreakpoint
+            | Self::ClearBreakpoints
+            | Self::Travel { .. } => &[Source],
+            Self::GoToFileFunction => &[Source, Console, Find, Other],
             _ if self.report() => &[Source],
             Self::ClearConsole | Self::BlockExternalTerminal => &[Console],
             Self::Tab(_) | Self::FocusSource | Self::Explorer => {
@@ -29,7 +58,7 @@ impl Operation {
             Self::Find | Self::FindSelection | Self::FindNext { .. } | Self::ReplaceAndFind => {
                 &[Source, Find]
             }
-            Self::HelpSearch | Self::Button(..) | Self::RefreshPackages | Self::FindInFiles => {
+            Self::HelpSearch | Self::Button(..) | Self::FindInFiles => {
                 &[Source, Console, Find, Other]
             }
             _ => &[Source, Console],
@@ -66,16 +95,33 @@ fn parse(text: &str, mac: bool) -> Option<Chord> {
         .is_some_and(|n| !n.starts_with('0') && matches!(n.parse::<u8>(), Ok(1..=24)));
     let editing = matches!(modifiers, CTRL | META)
         && matches!(key.as_str(), "s" | "a" | "x" | "c" | "v" | "z" | "y");
-    let text_key = key == "-" || (key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric());
+    let text_key = matches!(key.as_str(), "-" | "/" | ".")
+        || (key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric());
     let modified = modifiers & (CTRL | META | ALT) != 0
-        && (text_key || matches!(key.as_str(), "enter" | "return" | "pageup" | "pagedown"));
+        && (text_key
+            || matches!(
+                key.as_str(),
+                "enter"
+                    | "return"
+                    | "pageup"
+                    | "pagedown"
+                    | "up"
+                    | "down"
+                    | "arrowup"
+                    | "arrowdown"
+            ));
     let alt_gr = !mac && text_key && modifiers & (CTRL | ALT) == CTRL | ALT;
     if editing || (!function && !modified) || alt_gr {
         return None;
     }
     Some(Chord {
         modifiers,
-        key: if key == "return" { "enter".into() } else { key },
+        key: match key.as_str() {
+            "return" => "enter".into(),
+            "up" => "arrowup".into(),
+            "down" => "arrowdown".into(),
+            _ => key,
+        },
     })
 }
 
@@ -124,18 +170,25 @@ impl Keymap {
             for value in keys.split('|') {
                 // Allow the catalog's own Ctrl+Alt letters only when AltGraph is up.
                 // User-defined Ctrl+Alt text bindings stay reserved.
-                let own = !mac && action.report() && default.split('|').any(|key| key == value);
-                let letter = value.strip_prefix("Ctrl+Alt+").filter(|_| own);
-                let chord = match letter {
-                    Some(letter) => {
-                        let key = letter.trim_start_matches("Shift+");
-                        let shift = if key == letter { 0 } else { SHIFT };
+                let own =
+                    !mac && action.catalog_ctrl_alt() && default.split('|').any(|key| key == value);
+                let letter = own.then(|| {
+                    value
+                        .strip_prefix("Ctrl+Alt+Shift+")
+                        .or_else(|| value.strip_prefix("Ctrl+Shift+Alt+"))
+                        .map(|key| (key, SHIFT))
+                        .or_else(|| value.strip_prefix("Ctrl+Alt+").map(|key| (key, 0)))
+                });
+                let chord = match letter.flatten() {
+                    Some((key, shift))
+                        if key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric() =>
+                    {
                         Some(Chord {
                             modifiers: CTRL | ALT | shift,
                             key: key.to_ascii_lowercase(),
                         })
                     }
-                    None => parse(value, mac),
+                    _ => parse(value, mac),
                 }
                 .ok_or_else(|| format!("Unsupported or reserved shortcut for {id}: {value}"))?;
                 if let Some(other) = bindings.iter().find(|other| {
@@ -159,16 +212,42 @@ impl Keymap {
         Ok(Self(bindings))
     }
 
-    pub(super) fn lookup(&self, surface: Surface, key: &str, modifiers: u8) -> Option<Operation> {
+    pub(super) fn lookup(
+        &self,
+        surface: Surface,
+        key: &str,
+        code: &str,
+        modifiers: u8,
+    ) -> Option<Operation> {
         let key = if key == "–" { "-" } else { key };
-        self.0
-            .iter()
-            .find(|b| {
-                b.chord.modifiers == modifiers
-                    && b.chord.key.eq_ignore_ascii_case(key)
-                    && b.action.surfaces().contains(&surface)
+        let find = |candidate: &str| {
+            self.0
+                .iter()
+                .find(|b| {
+                    b.chord.modifiers == modifiers
+                        && b.chord.key.eq_ignore_ascii_case(candidate)
+                        && b.action.surfaces().contains(&surface)
+                })
+                .map(|b| b.action)
+        };
+        find(key)
+            .or_else(|| {
+                // On US keyboards Shift+/ produces "?", while code is "Slash".
+                (code == "Slash" && (modifiers & SHIFT) != 0 && (modifiers & (CTRL | META)) != 0)
+                    .then(|| find("/"))
+                    .flatten()
             })
-            .map(|b| b.action)
+            .or_else(|| {
+                // macOS Cmd+Option+<letter> reports a composed character in `event.key`.
+                // Restrict to META+ALT so Option+digit typing on Danish layouts stays untouched.
+                if (modifiers & (META | ALT)) != (META | ALT) {
+                    return None;
+                }
+                let letter = code.strip_prefix("Key")?;
+                (letter.len() == 1 && letter.as_bytes()[0].is_ascii_alphabetic())
+                    .then(|| find(letter))
+                    .flatten()
+            })
     }
 }
 
@@ -182,15 +261,21 @@ mod tests {
             for (page, function, button) in [("PageUp", "F11", "prev"), ("PageDown", "F12", "next")]
             {
                 let plot = Some(Operation::Button("plots", button));
-                assert_eq!(keys.lookup(Surface::Source, page, primary | SHIFT), plot);
-                assert_eq!(keys.lookup(Surface::Console, function, primary | ALT), plot);
                 assert_eq!(
-                    keys.lookup(Surface::Terminal, function, primary | ALT),
+                    keys.lookup(Surface::Source, page, "", primary | SHIFT),
+                    plot
+                );
+                assert_eq!(
+                    keys.lookup(Surface::Console, function, "", primary | ALT),
+                    plot
+                );
+                assert_eq!(
+                    keys.lookup(Surface::Terminal, function, "", primary | ALT),
                     None
                 );
             }
             assert_eq!(
-                keys.lookup(Surface::Other, "F5", CTRL),
+                keys.lookup(Surface::Other, "F5", "", CTRL),
                 (!mac).then_some(Operation::Tab("connections"))
             );
         }
@@ -201,17 +286,20 @@ mod tests {
         for (mac, next, all) in [(false, ("F3", 0), CTRL), (true, ("g", META), META)] {
             let keys = Keymap::resolve(&[], mac).unwrap();
             for surface in [Surface::Source, Surface::Find] {
-                assert_eq!(keys.lookup(surface, "f", all), Some(Operation::Find));
+                assert_eq!(keys.lookup(surface, "f", "", all), Some(Operation::Find));
                 let found = |back| Some(Operation::FindNext { back });
-                assert_eq!(keys.lookup(surface, next.0, next.1), found(false));
-                assert_eq!(keys.lookup(surface, next.0, next.1 | SHIFT), found(true));
-                let action = keys.lookup(surface, "J", all | SHIFT);
+                assert_eq!(keys.lookup(surface, next.0, "", next.1), found(false));
+                assert_eq!(
+                    keys.lookup(surface, next.0, "", next.1 | SHIFT),
+                    found(true)
+                );
+                let action = keys.lookup(surface, "J", "", all | SHIFT);
                 assert_eq!(action, Some(Operation::ReplaceAndFind));
             }
-            assert_eq!(keys.lookup(Surface::Other, "f", all), None);
+            assert_eq!(keys.lookup(Surface::Other, "f", "", all), None);
             let files = Some(Operation::FindInFiles);
-            assert_eq!(keys.lookup(Surface::Console, "F", all | SHIFT), files);
-            assert_eq!(keys.lookup(Surface::Terminal, "F", all | SHIFT), None);
+            assert_eq!(keys.lookup(Surface::Console, "F", "", all | SHIFT), files);
+            assert_eq!(keys.lookup(Surface::Terminal, "F", "", all | SHIFT), None);
         }
     }
 
@@ -220,6 +308,7 @@ mod tests {
         let keys = Keymap::resolve(&[], false).unwrap();
         for (key, modifiers, action) in [
             ("i", CTRL | ALT, Operation::InsertChunk),
+            ("k", CTRL | SHIFT, Operation::Knit),
             ("P", CTRL | ALT | SHIFT, Operation::RunChunksAbove),
             ("n", CTRL | ALT, Operation::RunNextChunk),
             ("r", CTRL | ALT, Operation::RunAllChunks),
@@ -242,11 +331,38 @@ mod tests {
                 },
             ),
         ] {
-            assert_eq!(keys.lookup(Surface::Source, key, modifiers), Some(action));
-            assert_eq!(keys.lookup(Surface::Console, key, modifiers), None);
+            assert_eq!(
+                keys.lookup(Surface::Source, key, "", modifiers),
+                Some(action)
+            );
+            assert_eq!(keys.lookup(Surface::Console, key, "", modifiers), None);
         }
         let own = [("insertChunk".into(), "Ctrl+Alt+E".into())];
         assert!(Keymap::resolve(&own, false).is_err());
+
+        // macOS Cmd+Option+<letter> reports composed characters in event.key, resolved via code.
+        let mac = Keymap::resolve(&[], true).unwrap();
+        assert_eq!(
+            mac.lookup(Surface::Source, "ç", "KeyC", META | ALT),
+            Some(Operation::RunChunk)
+        );
+        assert_eq!(
+            mac.lookup(Surface::Source, "Dead", "KeyI", META | ALT),
+            Some(Operation::InsertChunk)
+        );
+        assert_eq!(
+            mac.lookup(Surface::Source, "¬", "KeyL", META | ALT),
+            Some(Operation::Fold {
+                close: true,
+                all: false,
+            })
+        );
+        assert_eq!(
+            mac.lookup(Surface::Source, "K", "KeyK", META | SHIFT),
+            Some(Operation::Knit)
+        );
+        // Plain Option without Cmd must never hijack Danish typing via physical key codes.
+        assert_eq!(mac.lookup(Surface::Source, "[", "Digit8", ALT), None);
     }
 
     #[test]
@@ -257,11 +373,11 @@ mod tests {
         ];
         let map = Keymap::resolve(&overrides, false).unwrap();
         assert_eq!(
-            map.lookup(Surface::Source, "F8", 0),
+            map.lookup(Surface::Source, "F8", "", 0),
             Some(Operation::CommentLines)
         );
         assert_eq!(
-            map.lookup(Surface::Console, "F8", 0),
+            map.lookup(Surface::Console, "F8", "", 0),
             Some(Operation::ClearConsole)
         );
     }
@@ -276,15 +392,18 @@ mod tests {
             ("activateFiles".into(), String::new()),
         ];
         let map = Keymap::resolve(&overrides, false).unwrap();
-        assert_eq!(map.lookup(Source, "r", CTRL), Some(Run { advance: true }));
-        assert_eq!(map.lookup(Source, "F8", 0), Some(Run { advance: true }));
         assert_eq!(
-            map.lookup(Source, "Enter", CTRL),
+            map.lookup(Source, "r", "", CTRL),
+            Some(Run { advance: true })
+        );
+        assert_eq!(map.lookup(Source, "F8", "", 0), Some(Run { advance: true }));
+        assert_eq!(
+            map.lookup(Source, "Enter", "", CTRL),
             Some(Run { advance: false })
         );
-        assert_eq!(map.lookup(Console, "r", CTRL), Some(ClearConsole));
-        assert_eq!(map.lookup(Terminal, "5", CTRL), None);
-        assert_eq!(map.lookup(Source, "Enter", ALT), None);
+        assert_eq!(map.lookup(Console, "r", "", CTRL), Some(ClearConsole));
+        assert_eq!(map.lookup(Terminal, "5", "", CTRL), None);
+        assert_eq!(map.lookup(Source, "Enter", "", ALT), None);
         for invalid in [
             "Ctrl+2",
             "F1",
@@ -306,8 +425,14 @@ mod tests {
         }
         let mac =
             Keymap::resolve(&[("executeCode".into(), "Cmd+R|Option+F8".into())], true).unwrap();
-        assert_eq!(mac.lookup(Source, "r", META), Some(Run { advance: true }));
-        assert_eq!(mac.lookup(Source, "F8", ALT), Some(Run { advance: true }));
+        assert_eq!(
+            mac.lookup(Source, "r", "", META),
+            Some(Run { advance: true })
+        );
+        assert_eq!(
+            mac.lookup(Source, "F8", "", ALT),
+            Some(Run { advance: true })
+        );
     }
     #[test]
     fn shortcuts_follow_each_platform_exactly() {
@@ -316,7 +441,7 @@ mod tests {
         let shortcut = |surface, key: &str, mods, mac| {
             Keymap::resolve(&[], mac)
                 .unwrap()
-                .lookup(surface, key, mods)
+                .lookup(surface, key, "", mods)
         };
         let (win, mac) = (false, true);
         assert_eq!(
@@ -363,5 +488,83 @@ mod tests {
         assert_eq!(shortcut(Terminal, "2", CTRL, win), Some(Tab("console")));
         assert_eq!(shortcut(Terminal, "l", CTRL, win), None);
         assert_eq!(shortcut(Terminal, "c", CTRL | SHIFT, win), None);
+    }
+
+    #[test]
+    fn source_code_commands_match_rstudio_shortcuts_and_stay_in_source() {
+        use Operation::*;
+        use Surface::*;
+        let win = Keymap::resolve(&[], false).unwrap();
+        let mac = Keymap::resolve(&[], true).unwrap();
+        for (key, code, mods, expected) in [
+            ("R", "KeyR", CTRL | SHIFT, InsertSection),
+            ("R", "KeyR", CTRL | SHIFT | ALT, InsertRoxygen),
+            ("/", "Digit7", CTRL | SHIFT, ReflowComment),
+            ("?", "Slash", CTRL | SHIFT, ReflowComment),
+            ("t", "KeyT", CTRL | ALT, ExecuteSection),
+            ("b", "KeyB", CTRL | ALT, ExecuteToLine),
+            ("e", "KeyE", CTRL | ALT, ExecuteFromLine),
+            ("f", "KeyF", CTRL | ALT, ExecuteFunction),
+            ("F2", "F2", 0, GoToDefinition),
+            ("M", "KeyM", CTRL | ALT | SHIFT, RenameInScope),
+            ("x", "KeyX", CTRL | ALT, ExtractFunction),
+            ("v", "KeyV", CTRL | ALT, ExtractVariable),
+            ("A", "KeyA", CTRL | SHIFT, ReformatCode),
+            ("i", "KeyI", CTRL, Reindent),
+            (".", "Period", CTRL, GoToFileFunction),
+            ("u", "KeyU", CTRL | ALT, FindUsages),
+            ("S", "KeyS", CTRL | SHIFT, SourceDocument { echo: false }),
+            ("g", "KeyG", CTRL | ALT, SourceFile),
+            ("ArrowUp", "ArrowUp", ALT, MoveLines { down: false }),
+            ("ArrowDown", "ArrowDown", ALT, MoveLines { down: true }),
+            ("ArrowDown", "ArrowDown", SHIFT | ALT, CopyLinesDown),
+            ("d", "KeyD", CTRL, RemoveLine),
+            ("p", "KeyP", CTRL, JumpToMatching),
+            ("ArrowUp", "ArrowUp", CTRL | SHIFT, ExpandSelection),
+            ("ArrowDown", "ArrowDown", CTRL | SHIFT, ShrinkSelection),
+            ("F9", "F9", SHIFT, ToggleBreakpoint),
+        ] {
+            assert_eq!(
+                win.lookup(Source, key, code, mods),
+                Some(expected),
+                "win {key}/{code}"
+            );
+            if expected != GoToFileFunction {
+                assert_eq!(win.lookup(Console, key, code, mods), None);
+            }
+            assert_eq!(win.lookup(Terminal, key, code, mods), None);
+        }
+        for (key, code, mods, expected) in [
+            ("R", "KeyR", META | SHIFT, InsertSection),
+            ("R", "KeyR", CTRL | SHIFT, InsertSection),
+            ("‰", "KeyR", META | SHIFT | ALT, InsertRoxygen),
+            ("?", "Slash", CTRL | SHIFT, ReflowComment),
+            ("†", "KeyT", META | ALT, ExecuteSection),
+            ("∫", "KeyB", META | ALT, ExecuteToLine),
+            ("Dead", "KeyE", META | ALT, ExecuteFromLine),
+            ("ƒ", "KeyF", META | ALT, ExecuteFunction),
+            ("F2", "F2", 0, GoToDefinition),
+            ("Â", "KeyM", META | ALT | SHIFT, RenameInScope),
+            ("≈", "KeyX", META | ALT, ExtractFunction),
+            ("√", "KeyV", META | ALT, ExtractVariable),
+            ("A", "KeyA", META | SHIFT, ReformatCode),
+            ("i", "KeyI", META, Reindent),
+        ] {
+            assert_eq!(
+                mac.lookup(Source, key, code, mods),
+                Some(expected),
+                "mac {key}/{code}"
+            );
+            assert_eq!(mac.lookup(Console, key, code, mods), None);
+            assert_eq!(mac.lookup(Terminal, key, code, mods), None);
+        }
+        // User-defined Ctrl+Alt text overrides stay blocked on Windows/Linux.
+        assert!(
+            Keymap::resolve(
+                &[("executeCurrentSection".into(), "Ctrl+Alt+Z".into())],
+                false
+            )
+            .is_err()
+        );
     }
 }

@@ -1,12 +1,13 @@
 use super::commands::Operation;
 use super::shortcuts::{ALT, CTRL, Keymap, META, SHIFT, Surface};
 use super::{
-    HISTORY_LIMIT, byte_at_utf16, css_rgb, escape, execution, help, highlight, history_cursor,
+    byte_at_utf16, css_rgb, escape, execution, format_bytes, help, highlight, history_cursor,
     next_window, operator_insertion, pipe_operator, r_type, short_path, split_topic,
-    toggle_comment, topic_at, view_call,
+    toggle_comment, topic_at,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fmt::Write;
 use std::ops::Range;
 use wasm_bindgen::{JsCast, prelude::*};
@@ -22,6 +23,65 @@ extern "C" {
     // the host for the image.
     #[wasm_bindgen(js_namespace=window,js_name=r4vsCopy)]
     fn copy_event(value: JsValue);
+    #[wasm_bindgen(js_namespace=window,js_name=r4vsFind)]
+    fn find_matches(
+        pattern: &str,
+        fallback: Option<&str>,
+        ignore_case: bool,
+        per_line: bool,
+        expected_len: u32,
+    ) -> JsValue;
+    #[wasm_bindgen(js_namespace=window,js_name=r4vsFindGroups)]
+    fn find_groups(
+        pattern: &str,
+        fallback: Option<&str>,
+        ignore_case: bool,
+        per_line: bool,
+        expected_len: u32,
+        ranges: &[u32],
+    ) -> JsValue;
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceActionPlan {
+    request_id: u32,
+    ok: bool,
+    version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    to: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replacement: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_indent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chunks: Option<Vec<(usize, String)>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    topic: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_column: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -32,13 +92,13 @@ enum Action<'a> {
     },
     // VS Code's file dialog for one field of the parameter form.
     Browse {
-        version: u32,
+        id: u32,
         index: usize,
     },
     // A report written with chosen parameters, bound to the version the form was made for.
     Knit {
         action: &'a str,
-        version: u32,
+        id: u32,
         values: Vec<(String, parameters::Value)>,
     },
     Feedback {
@@ -60,7 +120,34 @@ enum Action<'a> {
     },
     Build {
         action: &'a str,
+        session: String,
+        revision: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        snapshot: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        count: Option<usize>,
+    },
+    Job {
+        action: &'a str,
         session: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        snapshot: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        revision: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        script: Option<&'a str>,
+        #[serde(rename = "workingDirectory", skip_serializing_if = "Option::is_none")]
+        working_directory: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<&'a str>,
+        #[serde(rename = "resultsMode", skip_serializing_if = "Option::is_none")]
+        results_mode: Option<&'a str>,
+        #[serde(rename = "resultsName", skip_serializing_if = "Option::is_none")]
+        results_name: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target: Option<&'a str>,
     },
     Selection {
         version: u32,
@@ -79,12 +166,23 @@ enum Action<'a> {
     // The caret's line and the lines of the section, chunk or function around it, from one.
     Place {
         version: u32,
+        offset: u32,
         line: usize,
         #[serde(skip_serializing_if = "Option::is_none")]
         part: Lines,
     },
     Clear {
         session: &'a str,
+    },
+    History {
+        action: &'a str,
+        session: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        text: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ids: Option<&'a [u32]>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        count: Option<usize>,
     },
     #[serde(rename = "setDirectory")]
     SetDirectory {
@@ -108,10 +206,50 @@ enum Action<'a> {
     },
     Save,
     Explorer,
+    #[serde(rename = "formatCode")]
+    FormatCode {
+        session: &'a str,
+        version: u32,
+        mode: &'a str,
+        from: u32,
+        to: u32,
+        code: &'a str,
+        #[serde(rename = "baseIndent", skip_serializing_if = "str::is_empty")]
+        base_indent: &'a str,
+        #[serde(rename = "firstLine", skip_serializing_if = "Option::is_none")]
+        first_line: Option<usize>,
+        #[serde(rename = "lastLine", skip_serializing_if = "Option::is_none")]
+        last_line: Option<usize>,
+    },
+    #[serde(rename = "sourceActionReply")]
+    SourceActionReply(SourceActionPlan),
     // VS Code owns the search in files. It starts from the text selected here.
     #[serde(rename = "findInFiles")]
     FindInFiles {
         query: &'a str,
+    },
+    #[serde(rename = "projectNav")]
+    ProjectNav {
+        action: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        symbol: Option<&'a str>,
+    },
+    #[serde(rename = "sourceExec")]
+    SourceExec {
+        echo: bool,
+        #[serde(rename = "pickFile")]
+        pick_file: bool,
+        session: &'a str,
+    },
+    Breakpoint {
+        action: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        line: Option<usize>,
+        session: &'a str,
+    },
+    Workspace {
+        action: &'a str,
+        session: &'a str,
     },
     Plot {
         action: &'a str,
@@ -130,10 +268,6 @@ enum Action<'a> {
         name: &'a str,
         open: bool,
     },
-    #[serde(rename = "openFile")]
-    OpenFile {
-        scale: f64,
-    },
     #[serde(rename = "copyPlot")]
     CopyPlot {
         id: usize,
@@ -146,6 +280,12 @@ enum Action<'a> {
     ExportFolder {
         browse: bool,
     },
+    #[serde(rename = "exportSettings")]
+    ExportSettings {
+        settings: export::Settings,
+    },
+    #[serde(rename = "exportClosed")]
+    ExportClosed,
     #[serde(rename = "plotSize")]
     PlotSize {
         view: &'a str,
@@ -158,11 +298,71 @@ enum Action<'a> {
     },
     Detail {
         session: &'a str,
-        command: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        command: Option<u32>,
         name: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        env: Option<&'a str>,
+    },
+    Env {
+        session: &'a str,
+        name: &'a str,
+    },
+    #[serde(rename = "importBrowse")]
+    ImportBrowse,
+    #[serde(rename = "importPreview")]
+    ImportPreview {
+        request: u32,
+        session: &'a str,
+        path: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        format: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<&'a str>,
+        header: bool,
+        skip: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sheet: Option<&'a str>,
+        view: bool,
+        #[serde(rename = "colTypes", skip_serializing_if = "Option::is_none")]
+        col_types: Option<&'a std::collections::BTreeMap<String, String>>,
+    },
+    #[serde(rename = "importRun")]
+    ImportRun {
+        session: &'a str,
+        request: u32,
+    },
+    Connection {
+        action: &'a str,
+        session: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        driver: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        table: Option<&'a str>,
+    },
+    #[serde(rename = "editorMode")]
+    EditorMode {
+        mode: &'a str,
     },
     Packages {
         session: &'a str,
+    },
+    #[serde(rename = "packageOp")]
+    PackageOp {
+        action: &'a str,
+        session: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        packages: Option<&'a [String]>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        archive: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dependencies: Option<bool>,
+        #[serde(rename = "libPath", skip_serializing_if = "Option::is_none")]
+        lib_path: Option<&'a str>,
     },
     Reference {
         session: &'a str,
@@ -170,11 +370,26 @@ enum Action<'a> {
         package: &'a str,
         topic: &'a str,
     },
-    Csv {
-        text: &'a str,
+    #[serde(rename = "exportData")]
+    ExportData {
+        format: &'a str,
+    },
+    #[serde(rename = "copyFilterCode")]
+    CopyFilterCode {},
+    #[serde(rename = "copyCell")]
+    CopyCell {
+        row: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        col: Option<usize>,
     },
     Displayed {
         generation: u32,
+    },
+    Summaries {
+        request: u32,
+        cols: &'a [usize],
+        search: &'a str,
+        filters: &'a [Filter],
     },
     Table {
         filters: &'a [Filter],
@@ -187,7 +402,17 @@ enum Action<'a> {
     },
     Help {
         topic: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
         package: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        search: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        vignette: Option<&'a str>,
+    },
+    #[serde(rename = "helpAction")]
+    HelpCommand {
+        action: &'a str,
+        session: &'a str,
     },
     // Shows a chunk's result in a window of its own.
     Popout {
@@ -242,6 +467,33 @@ enum Action<'a> {
         to: usize,
         text: &'a str,
     },
+    // To Source or to the pane with this name.
+    Route {
+        target: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        button: Option<&'a str>,
+        focus: bool,
+    },
+    Recall {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<u32>,
+        text: &'a str,
+    },
+    #[serde(rename = "gotoLine")]
+    GotoLine {
+        line: usize,
+    },
+    #[serde(rename = "gotoFile")]
+    GotoFile {
+        file: &'a str,
+        line: usize,
+    },
+    Profile {
+        action: &'a str,
+        session: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<&'a str>,
+    },
 }
 
 fn send(action: Action) {
@@ -260,7 +512,17 @@ struct InputRequest {
 #[derive(Deserialize)]
 struct StackFrame {
     name: String,
+    // The file and line this frame has reached.
+    path: Option<String>,
     line: Option<u32>,
+}
+
+#[derive(PartialEq, Eq)]
+struct HelpVisit {
+    topic: String,
+    package: Option<String>,
+    search: Option<String>,
+    vignette: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -268,43 +530,138 @@ struct DebugScope {
     frame: u32,
     frames: Vec<StackFrame>,
     objects: Vec<Binding>,
-    #[serde(rename = "sourceVersion")]
-    source_version: Option<u32>,
+    #[serde(default, rename = "sourceChanged")]
+    source_changed: bool,
+}
+
+fn frame_label(name: &str) -> String {
+    match name {
+        ".GlobalEnv" => "Global Environment".to_owned(),
+        "" | "<call>" => name.to_owned(),
+        _ => format!("{name}()"),
+    }
 }
 
 #[derive(Deserialize)]
 struct Binding {
     name: String,
+    // The name as R code, only when R does not read it bare.
+    code: Option<String>,
     kind: String,
     rows: Option<usize>,
     cols: Option<usize>,
     preview: Option<String>,
     sample: Option<String>,
     length: Option<u64>,
+    #[serde(default)]
+    bytes: Option<u64>,
+    #[serde(default)]
+    s4: bool,
+    #[serde(default)]
+    model: bool,
+    #[serde(default)]
+    bins: Option<Vec<u8>>,
+}
+
+#[derive(Deserialize)]
+struct StatMetric {
+    label: String,
+    value: String,
+}
+
+#[derive(Deserialize)]
+struct StatTerm {
+    term: String,
+    estimate: String,
+    #[serde(rename = "stdError")]
+    std_error: String,
+    statistic: String,
+    #[serde(rename = "pValue")]
+    p_value: String,
+}
+
+#[derive(Deserialize)]
+struct StatSummary {
+    title: String,
+    #[serde(default)]
+    metrics: Vec<StatMetric>,
+    #[serde(default)]
+    terms: Vec<StatTerm>,
 }
 
 #[derive(Deserialize)]
 struct Detail {
     total: usize,
     fields: Vec<Binding>,
+    #[serde(default)]
+    stats: Option<StatSummary>,
 }
 
 impl Detail {
     fn html(&self) -> String {
         let mut html = String::new();
+        if let Some(st) = &self.stats {
+            write!(
+                html,
+                "<div class='stats-card'><strong>{}</strong>",
+                escape(&st.title)
+            )
+            .unwrap();
+            if !st.metrics.is_empty() {
+                html.push_str("<div class='stats-metrics'>");
+                for m in &st.metrics {
+                    write!(
+                        html,
+                        "<span class='stats-metric'><small>{}</small><code>{}</code></span>",
+                        escape(&m.label),
+                        escape(&m.value)
+                    )
+                    .unwrap();
+                }
+                html.push_str("</div>");
+            }
+            if !st.terms.is_empty() {
+                html.push_str("<table class='stats-table'><thead><tr><th>Term</th><th>Est</th><th>SE</th><th>Stat</th><th>p</th></tr></thead><tbody>");
+                for t in &st.terms {
+                    write!(
+                        html,
+                        "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                        escape(&t.term),
+                        escape(&t.estimate),
+                        escape(&t.std_error),
+                        escape(&t.statistic),
+                        escape(&t.p_value)
+                    )
+                    .unwrap();
+                }
+                html.push_str("</tbody></table>");
+            }
+            html.push_str("</div>");
+        }
         // Rows read like str(): `$ mpg  num  21 21 22.8 …`.
         for field in &self.fields {
             let name = escape(&field.name);
-            let label = if field.name.starts_with("[[") {
+            let label = if field.name.starts_with("[[") || field.name.starts_with('@') {
                 name.clone()
             } else {
                 format!("$ {name}")
             };
             let value = escape(field.preview.as_deref().unwrap_or_default());
+            let mut spark = String::new();
+            if let Some(bins) = &field.bins
+                && bins.len() == 8
+            {
+                spark.push_str("<span class='spark' aria-hidden='true'>");
+                for &b in bins {
+                    let lvl = b.min(8);
+                    write!(spark, "<i class='b{lvl}'></i>").unwrap();
+                }
+                spark.push_str("</span>");
+            }
             write!(
                 html,
                 "<div class='member'><code title='{name}'>{label}</code>\
-                <small title='{kind}'>{}</small><span title='{value}'>{value}</span></div>",
+                <small title='{kind}'>{}</small>{spark}<span title='{value}'>{value}</span></div>",
                 escape(&r_type(&field.kind, None)),
                 kind = escape(&field.kind),
             )
@@ -336,15 +693,31 @@ struct Filter {
     text: String,
     values: Vec<String>,
     missing: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    exclude: bool,
 }
 
 #[derive(Deserialize)]
 struct Facet {
     col: usize,
+    rows: usize,
     missing: usize,
     distinct: usize,
     values: Vec<(String, usize)>,
     bins: Vec<Bin>,
+    #[serde(default)]
+    stats: Option<ColumnStats>,
+}
+
+// R's own statistics for the rows the table shows. R has no spread for a single value.
+#[derive(Deserialize)]
+struct ColumnStats {
+    distinct: usize,
+    min: Option<f64>,
+    median: Option<f64>,
+    mean: Option<f64>,
+    max: Option<f64>,
+    sd: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -366,10 +739,6 @@ fn select_box(id: &str) -> web_sys::HtmlSelectElement {
     el(id).unchecked_into()
 }
 
-fn column_index() -> Option<usize> {
-    select_box("column").value().parse().ok()
-}
-
 // One window of the table R is viewing.
 #[derive(Deserialize)]
 struct Table {
@@ -379,11 +748,16 @@ struct Table {
     title: String,
     total: usize,
     rows: usize,
+    #[serde(default, rename = "filterCode")]
+    filter_code: Option<String>,
     cols: usize,
     row: usize,
     col: usize,
     names: Vec<String>,
     columns: Vec<Column>,
+    // Columns the user hid from view. R, filters and sharing still have them.
+    #[serde(skip)]
+    hidden: std::collections::BTreeSet<usize>,
 }
 
 impl Table {
@@ -416,26 +790,34 @@ impl Table {
     }
 
     fn write_cells(&self, html: &mut String, i: usize, cols: &Range<usize>) {
-        for column in &self.columns[cols.start - self.col..cols.end - self.col] {
-            let number = matches!(column.kind.as_str(), "numeric" | "integer");
+        for (offset, column) in self.columns[cols.start - self.col..cols.end - self.col]
+            .iter()
+            .enumerate()
+        {
+            let col = cols.start + offset;
+            if self.hidden.contains(&col) {
+                continue;
+            }
+            let number = column.shape == "number";
             match &column.cells[i] {
                 Some(text) if number => {
                     write!(
                         html,
-                        "<td class='number' title='{0}'>{0}</td>",
+                        "<td data-col='{col}' class='number' title='{0}'>{0}</td>",
                         escape(text)
                     )
                 }
-                Some(text) if matches!(column.kind.as_str(), "factor" | "logical" | "ordered") => {
+                Some(text) => {
                     write!(
                         html,
-                        "<td><span class='category' title='{0}'>{0}</span></td>",
+                        "<td data-col='{col}' title='{0}'>{0}</td>",
                         escape(text)
                     )
                 }
-                Some(text) => write!(html, "<td title='{0}'>{0}</td>", escape(text)),
-                None if number => write!(html, "<td class='number missing'>NA</td>"),
-                None => write!(html, "<td class='missing'>NA</td>"),
+                None if number => {
+                    write!(html, "<td data-col='{col}' class='number missing'>NA</td>")
+                }
+                None => write!(html, "<td data-col='{col}' class='missing'>NA</td>"),
             }
             .unwrap();
         }
@@ -446,12 +828,18 @@ impl Table {
             let i = row - self.row;
             let name = &self.names[i];
             // Stripe by logical row, even when the first row is removed.
-            html.push_str(if row % 2 == 1 {
-                "<tr class='even'>"
-            } else {
-                "<tr>"
-            });
-            write!(html, "<th scope='row' title='{0}'>{0}</th>", escape(name)).unwrap();
+            write!(
+                html,
+                "<tr data-row='{row}'{}>",
+                if row % 2 == 1 { " class='even'" } else { "" }
+            )
+            .unwrap();
+            write!(
+                html,
+                "<th scope='row' data-row-header='{row}' title='{0}'>{0}</th>",
+                escape(name)
+            )
+            .unwrap();
             self.write_cells(html, i, cols);
             html.push_str("</tr>");
         }
@@ -461,13 +849,16 @@ impl Table {
         if self.cols > WINDOW_COLS {
             return COLUMN_WIDTH;
         }
+        if self.hidden.contains(&index) {
+            return 0;
+        }
         let col = &self.columns[index - self.col];
         let min = match col.shape.as_str() {
-            "number" => 64,
+            "number" => 80,
             "time" => 152,
             _ => 96,
         };
-        min.max(30 + 7 * col.name.chars().take(20).count())
+        min.max(58 + 7 * col.name.chars().take(20).count())
     }
 
     fn column_left(&self, column: usize, origin: usize) -> usize {
@@ -495,10 +886,15 @@ impl Table {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Package {
     name: String,
     version: String,
     title: Option<String>,
+    #[serde(default)]
+    priority: Option<String>,
+    #[serde(default)]
+    lib_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -519,6 +915,10 @@ struct Command {
 }
 
 impl Command {
+    fn failed(&self) -> bool {
+        matches!(self.status.as_str(), "error" | "rejected")
+    }
+
     fn outcome(&self) -> String {
         let mut text = self.status.clone();
         if let Some(ms) = self.duration_ms {
@@ -551,7 +951,37 @@ enum Message {
         revision: u32,
         text: String,
     },
+    Jobs(jobs::State),
+    #[serde(rename = "jobOutput")]
+    JobOutput {
+        id: String,
+        text: String,
+        #[serde(rename = "outputBytes")]
+        output_bytes: u64,
+    },
+    #[serde(rename = "jobLog")]
+    JobLog {
+        id: String,
+        text: String,
+        #[serde(rename = "outputBytes")]
+        output_bytes: u64,
+    },
+    #[serde(rename = "jobSelected")]
+    JobSelected {
+        id: String,
+    },
+    #[serde(rename = "jobBrowse")]
+    JobBrowse {
+        field: String,
+        value: String,
+    },
+    #[serde(rename = "jobError")]
+    JobError {
+        text: String,
+    },
     Preferences {
+        #[serde(default, rename = "tabLine")]
+        tab_line: bool,
         keys: bool,
         sharing: bool,
         #[serde(rename = "nativePipe")]
@@ -568,6 +998,11 @@ enum Message {
         kind: crate::source::Kind,
     },
     Preview(report::Preview),
+    #[serde(rename = "latexSections")]
+    LatexSections {
+        version: u32,
+        sections: Vec<(usize, usize, String)>,
+    },
     Ack {
         version: u32,
     },
@@ -587,6 +1022,10 @@ enum Message {
         // R stopped after a restart, so the Console keeps its lines, History and draft.
         #[serde(default, rename = "keepConsole")]
         keep_console: bool,
+        // The first and last line R is paused at in this document.
+        #[serde(default)]
+        // The first and last line, the execution and its prompt.
+        stopped: Option<(usize, usize, u64, u64)>,
     },
     Directory {
         wd: Option<String>,
@@ -604,7 +1043,52 @@ enum Message {
         objects: Option<Vec<Binding>>,
         count: usize,
         attached: Option<Vec<String>>,
+        #[serde(rename = "searchPath")]
+        search_path: Option<Vec<String>>,
+        layers: Option<HashSet<String>>,
+        #[serde(default)]
+        command: Option<u32>,
     },
+    Env {
+        session: String,
+        name: String,
+        objects: Option<Vec<Binding>>,
+        count: Option<usize>,
+        error: Option<String>,
+    },
+    #[serde(rename = "importBrowse")]
+    ImportBrowse {
+        path: String,
+    },
+    #[serde(rename = "importPreview")]
+    ImportPreview {
+        request: u32,
+        #[serde(default)]
+        imported: bool,
+        session: String,
+        preview: Option<import::ImportPreviewData>,
+        error: Option<String>,
+    },
+    Connections {
+        session: String,
+        data: Option<connections::ConnectionsReply>,
+        error: Option<String>,
+    },
+    #[serde(rename = "connectionCode")]
+    ConnectionCode {
+        session: String,
+        code: Option<String>,
+        error: Option<String>,
+    },
+    #[serde(rename = "connectionBrowse")]
+    ConnectionBrowse {
+        path: String,
+    },
+    #[serde(rename = "setEditorMode")]
+    SetEditorMode {
+        mode: String,
+    },
+    Profile(Box<profile::ProfileData>),
     Reference {
         session: String,
         snapshot: u32,
@@ -615,6 +1099,7 @@ enum Message {
     },
     Detail {
         name: Option<String>,
+        env: Option<String>,
         detail: Option<Detail>,
         error: Option<String>,
     },
@@ -664,11 +1149,23 @@ enum Message {
     ExportFolder {
         label: String,
     },
-    File(file::Shown),
+    #[serde(rename = "exportOpen")]
+    ExportOpen {
+        settings: Option<export::Settings>,
+        width: u32,
+        height: u32,
+    },
     Exported {
         error: Option<String>,
         #[serde(default)]
         cancelled: bool,
+    },
+    #[serde(rename = "dataExported")]
+    DataExported {
+        #[serde(default)]
+        busy: bool,
+        message: Option<String>,
+        error: Option<String>,
     },
     Copied {
         error: Option<String>,
@@ -677,6 +1174,15 @@ enum Message {
         session: String,
         packages: Option<Vec<Package>>,
         error: Option<String>,
+    },
+    Outdated {
+        session: String,
+        packages: Option<Vec<packages::OutdatedPackage>>,
+        error: Option<String>,
+    },
+    #[serde(rename = "packageBrowse")]
+    PackageBrowse {
+        path: String,
     },
     Table {
         filters: Option<Vec<Filter>>,
@@ -689,15 +1195,30 @@ enum Message {
         table: Option<Table>,
         error: Option<String>,
     },
+    // The header distributions the table asked for, or none when R could not count them.
+    Summaries {
+        request: u32,
+        #[serde(default)]
+        summaries: Option<Vec<Facet>>,
+    },
     Help {
+        #[serde(default)]
         topic: String,
         package: Option<String>,
+        search: Option<String>,
+        vignette: Option<String>,
         html: Option<String>,
         error: Option<String>,
+        #[serde(default, rename = "hasExamples")]
+        has_examples: bool,
     },
     Command(Command),
     History {
         commands: Vec<Command>,
+    },
+    #[serde(rename = "commandId")]
+    CommandId {
+        command: Option<u32>,
     },
     Finished {
         id: u32,
@@ -722,6 +1243,57 @@ enum Message {
         text: String,
     },
     Clear,
+    Route {
+        pane: Option<String>,
+        button: Option<String>,
+        #[serde(default)]
+        focus: bool,
+    },
+    Recall {
+        #[serde(default)]
+        id: Option<u32>,
+        text: String,
+        focus: Option<bool>,
+    },
+    #[serde(rename = "gotoLine")]
+    GotoLine {
+        line: usize,
+        #[serde(default)]
+        column: u32,
+        end: Option<(usize, u32)>,
+    },
+    #[serde(rename = "sourceCommand")]
+    SourceCommand {
+        action: String,
+        #[serde(default, rename = "requestId")]
+        request_id: Option<u32>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default, rename = "newName")]
+        new_name: Option<String>,
+        #[serde(default)]
+        width: Option<usize>,
+        #[serde(default)]
+        line: Option<usize>,
+        #[serde(default)]
+        snippet: Option<String>,
+        #[serde(default)]
+        echo: Option<bool>,
+    },
+    Breakpoints {
+        lines: Vec<usize>,
+        installed: Vec<usize>,
+    },
+    Formatted {
+        version: u32,
+        from: u32,
+        to: u32,
+        text: Option<String>,
+        error: Option<String>,
+    },
+    Insert {
+        text: String,
+    },
 }
 
 #[derive(Default, PartialEq)]
@@ -745,13 +1317,18 @@ struct Ui {
     selection: Option<(u32, u32, u32, bool)>,
     // The run shown under the selected chunk, and whether the chunk changed since.
     selected_output: Option<(u32, bool)>,
-    caret_lines: Option<(u32, usize, Lines)>,
+    caret_lines: Option<(u32, u32, Lines)>,
     pending: bool,
     save: Option<Action<'static>>,
     // A build waits like Save, so it never runs files older than Source shows.
-    build: Option<(&'static str, String)>,
+    build: Option<Action<'static>>,
+    // A cross-view Build button waits for pending Source edits before routing to Inspector.
+    // A pane, the button to press in it, and whether it takes focus (e.g. a confirmation popover).
+    route_after_edit: Option<(&'static str, &'static str, bool)>,
     keys: bool,
     shortcuts: Option<Keymap>,
+    // What R says can join a plot with +.
+    layers: HashSet<String>,
     native_pipe: bool,
     session: String,
     // R version and PID of the selected session, as the Console bar shows them.
@@ -768,6 +1345,8 @@ struct Ui {
     submitted: Option<String>,
     // The chunks left in a run of several and the command now running.
     queue: Option<Queue>,
+    running_command: Option<u32>,
+    last_command: Option<u32>,
     queued_lines: Vec<usize>,
     // Whether R can run a chunk now or after the code it runs.
     queues: bool,
@@ -776,16 +1355,27 @@ struct Ui {
     outputs: output::Outputs,
     // UTF-16 offsets of the folded lines in order.
     folds: Vec<usize>,
+    // 1-based line numbers with active Source breakpoints.
+    breakpoints: std::collections::BTreeSet<usize>,
+    // 1-based first and last line of the statement R is paused at.
+    stopped: Option<(usize, usize)>,
+    // The execution and prompt whose line was last brought into view.
+    shown_stop: Option<(u64, u64)>,
     // The chunk options being edited, and whether new ones become #| lines.
     options: Option<options::Draft>,
     form: Option<parameters::Form>,
     find: find::Find,
     quarto: bool,
+    // True while the Inspector Viewer holds an active Markdown report preview.
+    preview_markdown: bool,
     outline: String,
     history: Vec<Command>,
     cursor: usize,
     draft: String,
     objects: Vec<Binding>,
+    search_path: Vec<String>,
+    active_env: String,
+    env_objects: Option<(String, Vec<Binding>, usize)>,
     // R counted more objects than it listed, so a Clear count cannot be confirmed.
     partial: bool,
     // R's own object count, which a restart confirmation names.
@@ -796,13 +1386,19 @@ struct Ui {
     // The object count the confirmation names, which the host checks again.
     restart_count: usize,
     expanded: Option<(String, String)>,
+    pinned: std::collections::BTreeSet<String>,
     plot_id: Option<usize>,
     sharing: bool,
     shared: bool,
     packages: Vec<Package>,
     package_load: PackageLoad,
-    visited: Vec<(String, Option<String>)>,
+    visited: Vec<HelpVisit>,
     place: usize,
+    help_has_page: bool,
+    help_has_examples: bool,
+    // Selected cell (row, Some(col)) or whole row (row, None) in Data Viewer.
+    selected_cell: Option<(usize, Option<usize>)>,
+    exporting_data: bool,
     table: Option<Table>,
     vertical: super::ScrollTrack,
     horizontal: super::ScrollTrack,
@@ -810,14 +1406,24 @@ struct Ui {
     painted_cols: Range<usize>,
     sort: Option<(usize, bool)>,
     filters: Vec<Filter>,
-    card_row: usize,
+    // The column the filter form is open for, and the levels picked there.
+    filter_col: Option<usize>,
+    filter_pick: Vec<String>,
+    // Each header's distribution with the state of filters and data it was counted in.
+    headers: std::collections::HashMap<usize, (u32, Option<Facet>)>,
+    header_state: u32,
+    header_id: u32,
+    header_request: Option<u32>,
+    header_cols: Vec<usize>,
+    // The state with a column R could not summarise. Its columns are then asked for one at a time.
+    header_single: Option<u32>,
     loading: bool,
     stale: bool,
 }
 
 // These sizes match the table rules in workbench.css and table_window in session.R.
-const ROW_HEIGHT: usize = 22;
-const HEADER_HEIGHT: usize = 52;
+const ROW_HEIGHT: usize = 24;
+const HEADER_HEIGHT: usize = 78;
 // Horizontal window offsets must remain stable even for columns outside the loaded slice.
 const COLUMN_WIDTH: usize = 88;
 const WINDOW_ROWS: usize = 100;
@@ -852,7 +1458,20 @@ fn focus(id: &str) {
     let options = web_sys::FocusOptions::new();
     // Source keeps its scroll position. A command that moves the caret shows it.
     options.set_prevent_scroll(id == "script");
-    let _ = el(id).focus_with_options(&options);
+    let mut target = el(id);
+    // VS Code's tab line can stand in for a pane's own buttons, and it takes no focus from a page.
+    if target.offset_parent().is_none() && !target.hidden() {
+        if target.closest("#lower > .bar").unwrap().is_some() {
+            target = el(if field("answer").offset_parent().is_some() {
+                "answer"
+            } else {
+                "input"
+            });
+        } else if target.closest("#jobs > .toolbar").unwrap().is_some() {
+            target = el("jobs");
+        }
+    }
+    let _ = target.focus_with_options(&options);
 }
 fn listen<E: FromWasmAbi + 'static>(
     target: &web_sys::EventTarget,
@@ -869,6 +1488,24 @@ use wasm_bindgen::convert::FromWasmAbi;
 
 fn click(id: &str, f: impl Fn() + 'static) {
     listen(&el(id), "click", move |_: web_sys::Event| f());
+}
+
+// Chromium spins a focused number field on wheel; values are typed, never scrolled (design.md).
+fn prevent_number_wheel(target: &web_sys::EventTarget) {
+    listen(target, "wheel", |e: web_sys::Event| {
+        if let Some(input) = e
+            .target()
+            .and_then(|t| t.dyn_into::<HtmlInputElement>().ok())
+            && input.type_() == "number"
+            && web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.active_element())
+                .as_deref()
+                == Some(input.as_ref())
+        {
+            e.prevent_default();
+        }
+    });
 }
 
 #[wasm_bindgen]
@@ -898,9 +1535,93 @@ fn row_index(event: &MouseEvent, attribute: &str) -> Option<usize> {
     row.get_attribute(attribute)?.parse().ok()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Workbench,
+    Source,
+    Data,
+    Profile,
+    Pane(&'static str),
+}
+
+// The tabs that VS Code shows as panes around the files. The host has the same names.
+const PANES: [&str; 11] = [
+    "console",
+    "terminal",
+    "jobs",
+    "environment",
+    "history",
+    "connections",
+    "build",
+    "plots",
+    "packages",
+    "help",
+    "viewer",
+];
+
+fn view_mode() -> ViewMode {
+    let view = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.body())
+        .and_then(|b| b.get_attribute("data-view"));
+    match view.as_deref() {
+        Some("source") => ViewMode::Source,
+        Some("data") => ViewMode::Data,
+        Some("profile") => ViewMode::Profile,
+        // Save Plot as Image in a tab of its own shows only the dialog of that pane.
+        Some("export") => ViewMode::Pane("plots"),
+        // Help in an editor tab of its own reuses the Help pane without a second popout button.
+        Some("help-window") => ViewMode::Pane("help"),
+        Some(view) => PANES
+            .into_iter()
+            .find(|pane| *pane == view)
+            .map_or(ViewMode::Workbench, ViewMode::Pane),
+        None => ViewMode::Workbench,
+    }
+}
+
+fn pane_owner(name: &str) -> &'static str {
+    PANES
+        .into_iter()
+        .find(|pane| *pane == name)
+        .unwrap_or("source")
+}
+
+fn owns_pane(name: &str) -> bool {
+    match view_mode() {
+        ViewMode::Workbench => true,
+        ViewMode::Source | ViewMode::Data => pane_owner(name) == "source",
+        ViewMode::Profile => false,
+        ViewMode::Pane(pane) => pane == name,
+    }
+}
+
+fn set_source_status(text: &str) {
+    el(if owns_pane("console") {
+        "state"
+    } else {
+        "source-state"
+    })
+    .set_inner_text(text);
+}
+
 // Selects a tab without loading its content, so it is safe while UI is borrowed.
 fn select(name: &str) {
-    let selected = el(&format!("tab-{name}"));
+    if !owns_pane(name) {
+        send(Action::Route {
+            target: pane_owner(name),
+            button: None,
+            focus: false,
+        });
+        return;
+    }
+    let Some(selected) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(&format!("tab-{name}")))
+        .and_then(|e| e.dyn_into::<HtmlElement>().ok())
+    else {
+        return;
+    };
     let tabs = selected.parent_element().unwrap().children();
     for i in 0..tabs.length() {
         let tab: HtmlElement = tabs.item(i).unwrap().unchecked_into();
@@ -910,7 +1631,8 @@ fn select(name: &str) {
         tab.set_tab_index(if on { 0 } else { -1 });
         el(&tab.get_attribute("aria-controls").unwrap()).set_hidden(!on);
     }
-    desk_class("viewing", !el("viewer").hidden());
+    let in_inspect = matches!(name, "environment" | "history" | "connections" | "build");
+    desk_class("viewing", !in_inspect && !el("viewer").hidden());
 }
 
 fn desk_class(name: &str, on: bool) {
@@ -925,18 +1647,40 @@ fn expand_data(on: bool) {
 }
 
 fn show(name: &str) {
+    if !owns_pane(name) {
+        send(Action::Route {
+            target: pane_owner(name),
+            button: None,
+            focus: false,
+        });
+        return;
+    }
     select(name);
     match name {
         "terminal" => open_terminal(),
         "history" => UI.with_borrow(Ui::history),
+        "connections" => connections::refresh(),
         "packages" => UI.with_borrow_mut(Ui::load_packages),
         _ => {}
     }
 }
 
 fn show_and_focus(name: &str) {
+    if !owns_pane(name) {
+        send(Action::Route {
+            target: pane_owner(name),
+            button: None,
+            focus: true,
+        });
+        return;
+    }
     show(name);
-    focus(&format!("tab-{name}"));
+    // VS Code has the tab of a pane.
+    if let ViewMode::Pane(pane) = view_mode() {
+        focus(pane);
+    } else {
+        focus(&format!("tab-{name}"));
+    }
 }
 
 fn visible(origin: usize, offset: usize, length: usize, unit: usize) -> Range<usize> {
@@ -944,13 +1688,43 @@ fn visible(origin: usize, offset: usize, length: usize, unit: usize) -> Range<us
 }
 
 fn ask_help(topic: &str) {
-    show("help");
-    if topic.is_empty() {
+    let trimmed = topic.trim();
+    if trimmed.is_empty() {
+        if !owns_pane("help") {
+            send(Action::Route {
+                target: "help",
+                button: Some("topic"),
+                focus: true,
+            });
+            return;
+        }
+        show("help");
         focus("topic");
         return;
     }
-    let (package, topic) = split_topic(topic);
-    send(Action::Help { topic, package });
+    show("help");
+    if let Some(query) = trimmed.strip_prefix("??") {
+        let query = query.trim();
+        if query.is_empty() {
+            focus("topic");
+            return;
+        }
+        let (package, search) = split_topic(query);
+        send(Action::Help {
+            topic: "",
+            package,
+            search: Some(search),
+            vignette: None,
+        });
+        return;
+    }
+    let (package, topic) = split_topic(trimmed);
+    send(Action::Help {
+        topic,
+        package,
+        search: None,
+        vignette: None,
+    });
 }
 
 fn show_grid() {
@@ -962,6 +1736,14 @@ fn show_grid() {
 }
 
 fn show_console() {
+    if !owns_pane("console") {
+        send(Action::Route {
+            target: "console",
+            button: None,
+            focus: true,
+        });
+        return;
+    }
     show("console");
     focus(if el("response").hidden() {
         "input"
@@ -999,6 +1781,9 @@ fn marked(text: &str, marks: &[Mark]) -> String {
 }
 
 fn append(class: &str, text: &str, marks: &[Mark]) {
+    if !owns_pane("console") {
+        return;
+    }
     let session = el("session");
     let follow = session.scroll_top() + session.client_height() >= session.scroll_height() - 8;
     let log = el("log");
@@ -1042,16 +1827,22 @@ struct Queue {
 
 mod assistance;
 mod build;
+mod connections;
 mod export;
-mod file;
 mod find;
 mod fold;
+mod history;
+mod import;
+mod jobs;
 mod options;
 mod output;
+mod packages;
 mod parameters;
+mod profile;
 mod report;
 mod viewer;
-use viewer::{column_tools, mode, step, viewer_events};
+mod visual;
+use viewer::viewer_events;
 
 enum Submission<'a> {
     Source(Range<usize>),
@@ -1062,18 +1853,20 @@ enum Submission<'a> {
 
 impl Ui {
     fn publish_place(&mut self) {
-        let at = self.source.byte(assistance::head());
+        let offset = assistance::head();
+        let at = self.source.byte(offset);
         let line = self.source.row(at) + 1;
         let part = self
             .source
             .part_at(at)
             .map(|(first, last)| (first + 1, last + 1));
-        let next = Some((self.version, line, part));
+        let next = Some((self.version, offset, part));
         if self.caret_lines != next {
             self.caret_lines = next;
             let version = self.version;
             send(Action::Place {
                 version,
+                offset,
                 line,
                 part,
             });
@@ -1120,13 +1913,13 @@ impl Ui {
     }
 
     fn sync_edit(&mut self) {
-        if let Some(version) = self
-            .debug_scope
-            .as_ref()
-            .and_then(|scope| scope.source_version)
-            && (self.dirty.is_some() || version != self.version)
+        // The line R paused at is only true of the code R read. An edit further down leaves the mark
+        // until the host has compared the function.
+        if let (Some(edit), Some((_, last))) = (self.dirty, self.stopped)
+            && self.source.row(self.source.byte(edit.from as u32)) < last
         {
-            el("frame-status").set_inner_text("Source changed");
+            self.stopped = None;
+            self.draw_source();
         }
         if self.pending || !el("conflict").hidden() {
             return;
@@ -1153,10 +1946,14 @@ impl Ui {
                 send(action);
             }
             // The session of the click, so a later session refuses it.
-            if let Some((action, session)) = self.build.take() {
-                send(Action::Build {
-                    action,
-                    session: &session,
+            if let Some(action) = self.build.take() {
+                send(action);
+            }
+            if let Some((target, button, focus)) = self.route_after_edit.take() {
+                send(Action::Route {
+                    target,
+                    button: Some(button),
+                    focus,
                 });
             }
         }
@@ -1169,7 +1966,7 @@ impl Ui {
             return;
         }
         if source && !el("conflict").hidden() {
-            el("state").set_inner_text("Resolve the Source conflict first.");
+            set_source_status("Resolve the Source conflict first.");
             return;
         }
         let editor = area(if source { "script" } else { "input" });
@@ -1181,16 +1978,14 @@ impl Ui {
             let end = editor.selection_end().unwrap().unwrap();
             let (start, end) = if let RunTarget::Chunk(chosen) = target {
                 if self.pending {
-                    el("state").set_inner_text(
-                        "Waiting for edits. Run the chunk again when synchronized.",
-                    );
+                    set_source_status("Waiting for edits. Run the chunk again when synchronized.");
                     return;
                 }
                 let Some(body) = self
                     .source
                     .current_chunk(chosen.unwrap_or(start), chosen.unwrap_or(end))
                 else {
-                    el("state").set_inner_text("Place the cursor inside a complete R chunk");
+                    set_source_status("Place the cursor inside a complete R chunk");
                     return;
                 };
                 (
@@ -1204,9 +1999,10 @@ impl Ui {
                 .source
                 .code(self.source.byte(start), self.source.byte(end))
             else {
-                el("state").set_inner_text("Place the cursor inside one R chunk");
+                set_source_status("Place the cursor inside one R chunk");
                 return;
             };
+            set_source_status("");
             let offset = self.source.offset(range.start) as u32;
             let (code, next) = execution(
                 &self.source.text[range.clone()],
@@ -1249,26 +2045,26 @@ impl Ui {
     // chosen while R works come after those that wait already, like in RStudio.
     fn run_chunks(&mut self, bodies: impl IntoIterator<Item = usize>) -> bool {
         if !self.queues {
-            el("state").set_inner_text("R cannot take chunks now");
+            set_source_status("R cannot take chunks now");
             return false;
         }
         if !el("conflict").hidden() {
-            el("state").set_inner_text("Resolve the Source conflict first.");
+            set_source_status("Resolve the Source conflict first.");
             return false;
         }
         let bodies: Vec<_> = bodies.into_iter().collect();
         if bodies.is_empty() {
-            el("state").set_inner_text("No R chunks to run here");
+            set_source_status("No R chunks to run here");
             return false;
         }
         if self.queue.is_none() {
             self.skipped = 0;
         }
-        let running = self.history.last().filter(|c| c.status == "running");
+        let running = self.running_command;
         let queue = self.queue.get_or_insert_with(|| Queue {
             session: self.session.clone(),
             left: Default::default(),
-            command: running.map(|command| command.id),
+            command: running,
             done: running.is_none() && self.submitted.is_none(),
         });
         for chunk in bodies
@@ -1310,7 +2106,7 @@ impl Ui {
             }
         }
         if self.queue.is_none() && self.skipped > 0 {
-            el("state").set_inner_text(&self.skipped_text());
+            set_source_status(&self.skipped_text());
         }
         self.show_queue();
     }
@@ -1343,7 +2139,7 @@ impl Ui {
         if let Some(queue) = self.queue.take() {
             self.skipped += queue.left.len();
             if self.ready && self.skipped > 0 {
-                el("state").set_inner_text(&self.skipped_text());
+                set_source_status(&self.skipped_text());
             }
             self.show_queue();
         }
@@ -1431,13 +2227,96 @@ impl Ui {
     }
 
     fn view(&mut self, index: usize) {
+        let bindings = self.visible_bindings();
         if self.ready
             && self.submitted.is_none()
-            && let Some(item) = self.objects.get(index)
+            && let Some(item) = bindings.get(index)
         {
-            let code = view_call(&item.name);
+            let code = format!("View({})", item.code.as_ref().unwrap_or(&item.name));
             self.submit(Submission::Command(&code));
         }
+    }
+
+    fn visible_bindings(&self) -> &[Binding] {
+        if let Some(scope) = &self.debug_scope {
+            return &scope.objects;
+        }
+        if !self.active_env.is_empty()
+            && self.active_env != ".GlobalEnv"
+            && let Some((name, rows, _)) = &self.env_objects
+            && name == &self.active_env
+        {
+            return rows;
+        }
+        &self.objects
+    }
+
+    fn render_env_menu(&self) {
+        let current = if self.active_env.is_empty() {
+            ".GlobalEnv"
+        } else {
+            self.active_env.as_str()
+        };
+        let mut html = String::new();
+        let list: Vec<&str> = if self.search_path.is_empty() {
+            vec![".GlobalEnv"]
+        } else {
+            self.search_path.iter().map(String::as_str).collect()
+        };
+        for name in list {
+            let label = if name == ".GlobalEnv" {
+                "Global Environment"
+            } else {
+                name
+            };
+            let checked = name == current;
+            write!(
+                html,
+                "<button role='menuitemradio' aria-checked='{checked}' data-env='{}'>{}</button>",
+                escape(name),
+                escape(label)
+            )
+            .unwrap();
+        }
+        html.push_str(
+            "<hr class='menu-sep'/>\
+             <button role='menuitem' id='env-import-item'>Import Dataset…</button>\
+             <button role='menuitem' id='env-load-ws'>Load Workspace…</button>\
+             <button role='menuitem' id='env-save-ws'>Save Workspace…</button>\
+             <button role='menuitem' id='env-gc'>Free Unused Memory (gc)</button>",
+        );
+        el("env-menu").set_inner_html(&html);
+    }
+
+    fn update_env_header(&self) {
+        let current = if self.active_env.is_empty() {
+            ".GlobalEnv"
+        } else {
+            self.active_env.as_str()
+        };
+        let label = if current == ".GlobalEnv" {
+            "Global Environment"
+        } else {
+            current
+        };
+        el("global-label").set_inner_text(label);
+        let count_text = if current == ".GlobalEnv" {
+            if self.object_count > self.objects.len() {
+                format!("{} / {}", self.objects.len(), self.object_count)
+            } else {
+                self.object_count.to_string()
+            }
+        } else if let Some((name, _, count)) = &self.env_objects
+            && name == current
+        {
+            count.to_string()
+        } else {
+            "…".to_owned()
+        };
+        el("count").set_inner_text(&count_text);
+        // The section headers count what is shown. This says only that R has more.
+        let more = current == ".GlobalEnv" && self.object_count > self.objects.len();
+        el("count").set_hidden(!more);
     }
 
     fn viewport(&mut self) -> (Range<usize>, Range<usize>) {
@@ -1445,9 +2324,6 @@ impl Ui {
             return (0..0, 0..0);
         };
         let grid = el("grid");
-        if grid.hidden() {
-            return (self.card_row..self.card_row + step(), table.loaded_cols());
-        }
         let height = (grid.client_height() as usize).saturating_sub(HEADER_HEIGHT);
         let width = (grid.client_width() as usize).saturating_sub(table.name_width());
         let top = grid.scroll_top().max(0) as usize;
@@ -1503,7 +2379,7 @@ impl Ui {
             return;
         };
         let row = next_window(rows, table.loaded_rows(), WINDOW_ROWS, table.rows);
-        let col = if el("grid").hidden() || table.cols <= WINDOW_COLS {
+        let col = if table.cols <= WINDOW_COLS {
             None
         } else {
             next_window(cols, table.loaded_cols(), WINDOW_COLS, table.cols)
@@ -1522,11 +2398,7 @@ impl Ui {
         disabled("export-data", true);
         send(Action::Table {
             filters: &self.filters,
-            facet: if el("distribution").hidden() {
-                None
-            } else {
-                column_index()
-            },
+            facet: self.filter_col,
             row,
             col,
             sort: self.sort.map(|(column, _)| column),
@@ -1537,8 +2409,8 @@ impl Ui {
 
     fn reload_table_from_top(&mut self) {
         self.painted_rows = 0..0;
-        disabled("reset-data", false);
-        self.card_row = 0;
+        self.clear_cell_selection();
+        el("reset-data").set_hidden(false);
         self.vertical = Default::default();
         el("grid").set_scroll_top(0);
         self.stale = true;
@@ -1555,7 +2427,7 @@ impl Ui {
         self.reload_table_from_top();
     }
 
-    fn receive_table(&mut self, table: Table, generation: Option<u32>, failed: bool) {
+    fn receive_table(&mut self, mut table: Table, generation: Option<u32>, failed: bool) {
         self.loading = false;
         // A delayed scroll reply can belong to a position we have already left.
         // A changed result size must be applied first so the browser can clamp it.
@@ -1582,7 +2454,7 @@ impl Ui {
                     || (covers(&current) && !covers(&incoming))
             };
             self.stale = missed(rows, old.loaded_rows(), table.loaded_rows())
-                || (!el("grid").hidden() && missed(cols, old.loaded_cols(), table.loaded_cols()));
+                || missed(cols, old.loaded_cols(), table.loaded_cols());
         }
         if self.stale && !table.open {
             self.load_table();
@@ -1597,7 +2469,6 @@ impl Ui {
         {
             self.vertical = Default::default();
             self.horizontal = Default::default();
-            self.card_row = 0;
             el("grid").set_scroll_top(0);
             el("grid").set_scroll_left(0);
             self.request_table(0, 0);
@@ -1605,22 +2476,28 @@ impl Ui {
         }
         el("grid").remove_attribute("aria-busy").unwrap();
         el("data-error").set_hidden(true);
-        disabled("export-data", false);
-        viewer::label("data-title", &table.title);
         if table.open {
+            self.exporting_data = false;
             self.stale = false;
             self.sort = None;
             self.filters.clear();
-            self.card_row = 0;
+            self.selected_cell = None;
             self.vertical = Default::default();
             self.horizontal = Default::default();
-            column_tools(false, false);
-            mode(false);
+            self.drop_filter();
+            self.headers.clear();
+            self.headers_changed();
             field("data-filter").set_value("");
             show_grid();
             el("grid").set_scroll_top(0);
             el("grid").set_scroll_left(0);
+        } else if let Some((row, col)) = self.selected_cell
+            && (row >= table.rows || col.is_some_and(|c| c >= table.cols))
+        {
+            self.selected_cell = None;
         }
+        disabled("export-data", self.exporting_data);
+        viewer::label("data-title", &table.title);
         let changed = table.open
             || self.table.as_ref().is_none_or(|old| {
                 old.col != table.col
@@ -1630,17 +2507,13 @@ impl Ui {
                         .map(|c| (&c.name, &c.shape))
                         .eq(table.columns.iter().map(|c| (&c.name, &c.shape)))
             });
-        self.card_row = self.card_row.min(table.rows.saturating_sub(1));
-        let mut size = format!(
-            "{} row{} × {} column{}",
-            table.total,
-            if table.total == 1 { "" } else { "s" },
-            table.cols,
-            if table.cols == 1 { "" } else { "s" }
-        );
-        if table.rows != table.total {
-            write!(size, " · {} matching", table.rows).unwrap();
+        // The same columns keep the user's choice of which to show, and their bars until R counts again.
+        if let Some(old) = self.table.as_mut().filter(|_| !changed) {
+            table.hidden = std::mem::take(&mut old.hidden);
+        } else if table.cols <= WINDOW_COLS {
+            self.headers.clear();
         }
+        let size = table.size();
         viewer::label("data-size", &size);
         el("data-size").set_title(&size);
         el("data-title").set_title(&table.title);
@@ -1689,7 +2562,6 @@ impl Ui {
         let reuse = !table.open
             && generation.is_some()
             && (table.cols > WINDOW_COLS || !changed)
-            && !el("grid").hidden()
             && self.table.as_ref().is_some_and(|old| {
                 (old.row != table.row || old.col != table.col)
                     && table.same_cells(old, &self.painted_rows, &self.painted_cols)
@@ -1709,6 +2581,7 @@ impl Ui {
             self.table_error("The last refresh failed. Showing previous results.");
         } else if self.ready && !el("data").hidden() {
             self.fetch_window(rows, cols);
+            self.request_headers();
         }
     }
 
@@ -1732,35 +2605,7 @@ impl Ui {
         self.draw_table(rows.clone(), cols.clone());
         if self.ready && !self.loading {
             self.fetch_window(rows, cols);
-        }
-    }
-
-    fn write_headers(&self, html: &mut String, table: &Table, cols: Range<usize>) {
-        for index in cols {
-            let column = &table.columns[index - table.col];
-            let (order, arrow) = match self.sort {
-                Some((current, down)) if current == index => {
-                    if down {
-                        ("descending", "↓")
-                    } else {
-                        ("ascending", "↑")
-                    }
-                }
-                _ => ("none", "<svg><use href='#i-sort'/></svg>"),
-            };
-            let name = escape(&column.name);
-            let filter = self.filters.iter().find(|f| f.col == index);
-            let criterion = filter.map_or_else(|| "Filter".to_owned(), Filter::criterion);
-            write!(
-                html,
-                "<th scope='col' aria-sort='{order}'><button data-index='{index}' aria-label='Sort by {name}' title='Sort by {name}'>\
-                 <span>{name}<small>{}</small></span>{arrow}</button>\
-                 <button data-filter-col='{index}' aria-label='Filter {name}' title='{name} · {criterion}' aria-pressed='{}'>\
-                 <svg><use href='#i-filter'/></svg><span>{criterion}</span></button></th>",
-                escape(&column.kind),
-                filter.is_some()
-            )
-            .unwrap();
+            self.request_headers();
         }
     }
 
@@ -1815,11 +2660,7 @@ impl Ui {
 
     fn draw_table(&mut self, rows: Range<usize>, cols: Range<usize>) {
         let Some(table) = &self.table else { return };
-        self.pager();
-        if el("grid").hidden() {
-            self.cards();
-            return;
-        }
+        self.footer();
         let covered = |painted: &Range<usize>, view: &Range<usize>, total: usize| {
             painted.start <= view.start && painted.end >= view.end.min(total)
         };
@@ -1898,13 +2739,14 @@ impl Ui {
                     body.insert_adjacent_html(edge, &html).unwrap();
                 }
             }
+            self.apply_cell_selection();
             return;
         }
-        let row_label = if table.automatic { "#" } else { "Row name" };
+        let row_label = if table.automatic { "#" } else { "row name" };
         let mut html = String::new();
         if table.cols <= WINDOW_COLS {
             write!(html, "<colgroup><col width='{}'>", table.name_width()).unwrap();
-            for index in cols.clone() {
+            for index in cols.clone().filter(|col| !table.hidden.contains(col)) {
                 write!(html, "<col width='{}'>", table.column_width(index)).unwrap();
             }
             html.push_str("</colgroup>");
@@ -1952,6 +2794,7 @@ impl Ui {
                 focus("grid");
             }
         }
+        self.apply_cell_selection();
     }
 
     fn load_packages(&mut self) {
@@ -1984,92 +2827,86 @@ impl Ui {
         let Some(Package { name, .. }) = self.packages.get(index) else {
             return;
         };
-        let code = if self.source.attached.contains(name) {
-            format!("detach(\"package:{name}\", unload = TRUE)")
+        let action = if self.source.attached.contains(name) {
+            "detach"
         } else {
-            format!("library({name})")
+            "attach"
         };
-        self.submit(Submission::Command(&code));
+        let names = [name.clone()];
+        send(Action::PackageOp {
+            action,
+            session: &self.session,
+            packages: Some(&names),
+            archive: None,
+            dependencies: None,
+            lib_path: None,
+        });
     }
 
     fn library(&self) {
-        let query = field("package-filter").value().to_lowercase();
-        let mut rows = String::new();
-        let mut count = 0;
-        for (i, package) in self.packages.iter().enumerate() {
-            let title = package.title.as_deref().unwrap_or_default();
-            if !package.name.to_lowercase().contains(&query)
-                && !title.to_lowercase().contains(&query)
-            {
-                continue;
-            }
-            count += 1;
-            let fixed = if package.name == "base" {
-                " disabled"
-            } else {
-                ""
-            };
-            let (name, title) = (escape(&package.name), escape(title));
-            write!(
-                rows,
-                "<div class='package'>\
-                 <button role='checkbox' aria-label='Attach {name}' data-package='{i}'{fixed}></button>\
-                 <button data-index='{i}'>{name}</button><small>{title}</small><small>{}</small></div>",
-                escape(&package.version)
-            )
-            .unwrap();
-        }
-        if rows.is_empty() && !self.packages.is_empty() {
-            rows = empty("search", "No matches", "Try another name.");
-        }
-        el("package-count").set_inner_text(&if self.packages.is_empty() {
-            String::new()
-        } else {
-            count.to_string()
-        });
-        el("library").set_inner_html(&rows);
-        self.check_attached();
+        packages::render(self);
     }
 
     // Updates the boxes in place so a toggled package keeps keyboard focus.
     fn check_attached(&self) {
-        let boxes = el("library").query_selector_all("[data-package]").unwrap();
-        for i in 0..boxes.length() {
-            let item: HtmlElement = boxes.item(i).unwrap().unchecked_into();
-            let index: usize = item.get_attribute("data-package").unwrap().parse().unwrap();
-            let on = self.source.attached.contains(&self.packages[index].name);
-            item.set_attribute("aria-checked", if on { "true" } else { "false" })
-                .unwrap();
-        }
+        packages::check_attached(self);
     }
 
     fn visit(
         &mut self,
-        topic: String,
-        package: Option<String>,
+        page: HelpVisit,
         html: Option<&str>,
         error: Option<&str>,
+        has_examples: bool,
     ) {
-        let label = match &package {
-            Some(package) if topic.is_empty() => package.clone(),
-            Some(package) => format!("{package}::{topic}"),
-            None => topic.clone(),
+        let label = if let Some(query) = &page.search {
+            match &page.package {
+                Some(pkg) => format!("??{pkg}::{query}"),
+                None => format!("??{query}"),
+            }
+        } else if let Some(item) = &page.vignette {
+            match &page.package {
+                Some(pkg) => format!("{pkg} (vignette: {item})"),
+                None => format!("vignette: {item}"),
+            }
+        } else {
+            match &page.package {
+                Some(package) if page.topic.is_empty() => package.clone(),
+                Some(package) => format!("{package}::{}", page.topic),
+                None => page.topic.clone(),
+            }
         };
         field("topic").set_value(&label);
         let article = el("article");
         if let Some(html) = html {
-            help::render(&article, package.as_deref().unwrap_or_default(), html);
+            help::render(
+                &article,
+                page.package.as_deref().unwrap_or_default(),
+                html,
+                has_examples,
+            );
         } else {
             let (title, hint) = match error {
                 Some(error) => ("Help is unavailable", escape(error)),
                 None => (
                     "Nothing found",
-                    format!("No installed package documents {}.", escape(&topic)),
+                    format!("No installed package documents {}.", escape(&page.topic)),
                 ),
             };
-            article.set_inner_html(&empty("help", title, &hint));
+            let base = empty("help", title, &hint);
+            if error.is_none() && !page.topic.is_empty() && page.search.is_none() {
+                let button = format!(
+                    "<button type='button' class='help-search' data-search='{}'>Search all Help for {}</button></div>",
+                    escape(&page.topic),
+                    escape(&page.topic)
+                );
+                article.set_inner_html(&base.replacen("</div>", &button, 1));
+            } else {
+                article.set_inner_html(&base);
+            }
         }
-        let page = (topic, package);
+        self.help_has_page = html.is_some();
+        self.help_has_examples = html.is_some() && has_examples;
         if self.visited.get(self.place) != Some(&page) {
             self.visited.truncate(self.place + 1);
             self.visited.push(page);
@@ -2081,110 +2918,74 @@ impl Ui {
     fn navigation(&self) {
         disabled("back", self.place == 0);
         disabled("forward", self.place + 1 >= self.visited.len());
+        disabled("help-examples", !self.ready || !self.help_has_examples);
+        disabled("help-popout", !self.help_has_page);
     }
 
     fn revisit(&mut self, place: usize) {
-        if let Some((topic, package)) = self.visited.get(place)
+        if let Some(page) = self.visited.get(place)
             && self.ready
         {
             send(Action::Help {
-                topic,
-                package: package.as_deref(),
+                topic: &page.topic,
+                package: page.package.as_deref(),
+                search: page.search.as_deref(),
+                vignette: page.vignette.as_deref(),
             });
             self.place = place;
         }
     }
 
     fn history(&self) {
-        let mut rows = String::new();
-        for (i, command) in self.history.iter().enumerate().rev() {
-            let agent = command.origin == "agent";
-            // Only a single line is visible. Keep full commands for recall outside the DOM.
-            let preview = match command.text.char_indices().nth(160) {
-                Some((end, _)) => escape(&command.text[..end]) + "…",
-                None => escape(&command.text),
-            };
-            write!(
-                rows,
-                "<button data-index='{i}' title='Copy to Console'><span><b>{}{}</b> {} UTC \
-                 <span id='outcome-{}'>{}</span></span><code>{}</code></button>",
-                if agent { "Agent" } else { "You" },
-                if command.from_source {
-                    " · Source"
-                } else {
-                    ""
-                },
-                escape(command.started.get(11..19).unwrap_or_default()),
-                command.id,
-                escape(&command.outcome()),
-                preview
-            )
-            .unwrap();
-        }
-        if rows.is_empty() {
-            rows = empty(
-                "clock",
-                "No commands yet",
-                "Commands from this session appear here.",
-            );
-        }
-        el("commands").set_inner_html(&rows);
+        history::render(&self.history, &self.label);
     }
 
     fn show_scope(&mut self, scope: Option<DebugScope>) {
         if scope.is_none() && self.debug_scope.is_none() {
             return;
         }
-        let picker = select_box("debug-frame");
         let status = el("frame-status");
-        let mut options = String::new();
-        el("global-label").set_hidden(scope.is_some());
-        el("count").set_hidden(scope.is_some());
+        if scope.is_some() {
+            el("count").set_hidden(true);
+        }
         status.set_hidden(scope.is_none());
+        disabled("global-label", scope.is_some());
         if let Some(scope) = &scope {
-            for (index, frame) in scope.frames.iter().enumerate() {
-                let id = index + 1;
-                let name = escape(&frame.name);
-                let line = frame
-                    .line
-                    .map(|line| match scope.source_version {
-                        Some(version) => format!(" · call line {line} (v{version})"),
-                        None => format!(" · call line {line}"),
-                    })
-                    .unwrap_or_default();
-                write!(options, "<option value='{id}'>#{id}  {name}{line}</option>").unwrap();
-            }
+            let name = scope
+                .frames
+                .get((scope.frame as usize).saturating_sub(1))
+                .map_or("", |frame| &frame.name);
+            el("global-label").set_inner_text(&frame_label(name));
             status.set_inner_text(if scope.frames.is_empty() {
                 "Frame unavailable"
-            } else if scope
-                .source_version
-                .is_some_and(|v| v != self.version || self.pending)
-            {
+            } else if scope.source_changed {
                 "Source changed"
             } else if scope.frame > 1 {
                 "Caller"
             } else {
-                "Call stack"
+                "Paused"
             });
-        }
-        picker.set_hidden(options.is_empty());
-        picker.set_inner_html(&options);
-        picker.set_disabled(false);
-        if let Some(scope) = &scope {
-            picker.set_value(&scope.frame.to_string());
+        } else {
+            self.update_env_header();
         }
         self.debug_scope = scope;
         self.environment();
     }
 
     fn environment(&self) {
-        let bindings = self
-            .debug_scope
-            .as_ref()
-            .map_or(&self.objects, |scope| &scope.objects);
+        if !owns_pane("environment") {
+            return;
+        }
+        let bindings = self.visible_bindings();
         let query = field("filter").value().to_lowercase();
-        let mut groups = [String::new(), String::new(), String::new(), String::new()];
-        let mut counts = [0; 4];
+        let mut groups = [
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ];
+        let mut counts = [0; 5];
         for (i, item) in bindings.iter().enumerate() {
             if !query.is_empty()
                 && !item.name.to_lowercase().contains(&query)
@@ -2197,19 +2998,27 @@ impl Ui {
                 continue;
             }
             let table = item.kind == "data.frame";
-            let (index, kind) = match item.kind.as_str() {
-                "data.frame" => (
-                    0,
-                    format!(
-                        "{} obs. of {} variables",
-                        item.rows.unwrap_or_default(),
-                        item.cols.unwrap_or_default()
+            let is_pinned = self.debug_scope.is_none() && self.pinned.contains(&item.name);
+            let (base_index, kind) = if item.s4 {
+                let slots = item.length.unwrap_or_default();
+                let noun = if slots == 1 { "slot" } else { "slots" };
+                (4, format!("S4 {} ({slots} {noun})", escape(&item.kind)))
+            } else {
+                match item.kind.as_str() {
+                    "data.frame" => (
+                        1,
+                        format!(
+                            "{} obs. of {} variables",
+                            item.rows.unwrap_or_default(),
+                            item.cols.unwrap_or_default()
+                        ),
                     ),
-                ),
-                "lm" | "glm" | "summary.lm" => (1, escape(&item.kind)),
-                "closure" => (2, "function".to_owned()),
-                _ => (3, escape(&r_type(&item.kind, item.length))),
+                    _ if item.model => (2, escape(&item.kind)),
+                    "closure" => (3, "function".to_owned()),
+                    _ => (4, escape(&r_type(&item.kind, item.length))),
+                }
             };
+            let index = if is_pinned { 0 } else { base_index };
             counts[index] += 1;
             let name = escape(&item.name);
             // A list reads `List of 3` like RStudio. Its names still match a search.
@@ -2220,21 +3029,42 @@ impl Ui {
                 .map(|v| escape(v))
                 .unwrap_or_default();
             // Like RStudio, only recursive objects expand; an atomic vector shows its values inline.
-            let expandable =
-                self.debug_scope.is_none() && (table || index == 1 || item.kind == "list");
+            let expandable = self.debug_scope.is_none()
+                && (table
+                    || item.model
+                    || item.kind == "list"
+                    || item.kind == "environment"
+                    || item.s4);
             let open = self
                 .expanded
                 .as_ref()
                 .filter(|(name, _)| expandable && name == &item.name);
             let row = &mut groups[index];
             // A value follows its type directly, like RStudio. Other descriptions get a separator.
-            let class = if item.sample.is_some() {
-                " class='values'"
+            let about = if item.sample.is_some() {
+                format!("<span class='values'>{preview}</span>")
+            } else if preview.is_empty() {
+                String::new()
             } else {
-                ""
+                format!(" · {preview}")
             };
-            let line =
-                format!("<code>{name}</code><small>{kind}</small><span{class}>{preview}</span>");
+            let size = if self.debug_scope.is_none() {
+                item.bytes
+                    .map(|b| format!("<small class='obj-size'>{}</small>", format_bytes(b)))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let pin_btn = if self.debug_scope.is_none() {
+                format!(
+                    "<button class='pin-btn' data-pin='{name}' aria-pressed='{is_pinned}' title='{} {name}' aria-label='{} {name}'>★</button>",
+                    if is_pinned { "Unpin" } else { "Pin" },
+                    if is_pinned { "Unpin" } else { "Pin" }
+                )
+            } else {
+                String::new()
+            };
+            let line = format!("<code>{name}</code><span class='about'>{kind}{about}</span>{size}");
             if expandable {
                 let arrow = "<svg aria-hidden='true'><use href='#i-arrow'/></svg>";
                 let toggle = format!(
@@ -2244,17 +3074,18 @@ impl Ui {
                 if table {
                     write!(row, "<div class='binding'><button class='disclose' title='Inspect {name}' {toggle}>{arrow}</button>\
                         <button class='row' data-index='{i}' title='View {name} · {kind}  {preview}'>\
-                        {line}<svg aria-hidden='true'><use href='#i-table'/></svg></button></div>").unwrap();
+                        {line}<svg aria-hidden='true'><use href='#i-table'/></svg></button>{pin_btn}</div>").unwrap();
                 } else {
                     write!(
                         row,
-                        "<button class='binding' {toggle} title='{name} · {kind}  {preview}'>\
-                        {arrow}<span class='row'>{line}</span></button>"
+                        "<div class='binding'><button class='disclose' {toggle}>{arrow}</button>\
+                        <button class='row' data-detail='{i}' title='{name} · {kind}  {preview}'>\
+                        {line}</button>{pin_btn}</div>"
                     )
                     .unwrap();
                 }
             } else {
-                write!(row, "<div class='binding'><span></span><span class='row' title='{name}  {preview}'>{line}</span></div>").unwrap();
+                write!(row, "<div class='binding'><span></span><span class='row' title='{name}  {preview}'>{line}</span>{pin_btn}</div>").unwrap();
             }
             if let Some((_, html)) = open {
                 write!(
@@ -2265,7 +3096,7 @@ impl Ui {
             }
         }
         let mut html = String::new();
-        for ((name, rows), count) in ["Data", "Models", "Functions", "Values"]
+        for ((name, rows), count) in ["Pinned", "Data", "Models", "Functions", "Values"]
             .iter()
             .zip(groups)
             .zip(counts)
@@ -2274,7 +3105,8 @@ impl Ui {
                 write!(html, "<h3>{name} <span>{count}</span></h3>{rows}").unwrap()
             }
         }
-        if html.is_empty() {
+        let locals = html.is_empty();
+        if locals {
             let (title, hint) = if self
                 .debug_scope
                 .as_ref()
@@ -2293,6 +3125,37 @@ impl Ui {
             };
             html = empty("box", title, hint)
         }
+        if let Some(scope) = self.debug_scope.as_ref().filter(|s| !s.frames.is_empty()) {
+            write!(
+                html,
+                "<h3>Call stack <span>{}</span></h3>",
+                scope.frames.len()
+            )
+            .unwrap();
+            for (i, frame) in scope.frames.iter().enumerate() {
+                let id = i + 1;
+                let current = if id == scope.frame as usize {
+                    " aria-current='true'"
+                } else {
+                    ""
+                };
+                let path = frame.path.as_deref().unwrap_or_default();
+                let file = path.rsplit('/').next().unwrap_or_default();
+                let place = match frame.line {
+                    Some(line) if file.is_empty() => format!("line {line}"),
+                    Some(line) => format!("{file}:{line}"),
+                    None => String::new(),
+                };
+                write!(
+                    html,
+                    "<button class='frame' data-frame='{id}'{current} title='{}'><svg aria-hidden='true'><use href='#i-stopped'/></svg><code>{}</code><span>{}</span></button>",
+                    escape(path),
+                    escape(&frame_label(&frame.name)),
+                    escape(&place)
+                )
+                .unwrap();
+            }
+        }
         let objects = el("objects");
         let doc = objects.owner_document().unwrap();
         let focus = doc
@@ -2301,7 +3164,7 @@ impl Ui {
         objects.set_inner_html(&html);
         self.clear_prompt();
         if let Some(name) = focus
-            && let Some(i) = self.objects.iter().position(|o| o.name == name)
+            && let Some(i) = bindings.iter().position(|o| o.name == name)
             && let Some(button) = doc.get_element_by_id(&format!("binding-{i}"))
         {
             let _ = button.unchecked_into::<HtmlElement>().focus();
@@ -2341,7 +3204,8 @@ impl Ui {
     fn clear_prompt(&self) {
         let hidden = self.objects.len() - self.clear_count(false);
         let count = self.clear_count(field("clear-hidden").checked());
-        let blocked = !self.ready || self.debug_scope.is_some();
+        let is_global = self.active_env.is_empty() || self.active_env == ".GlobalEnv";
+        let blocked = !self.ready || self.debug_scope.is_some() || !is_global;
         // A cleared Environment disables the button, so keyboard focus moves to the list.
         let button = el("clear-env");
         let had_focus =
@@ -2350,11 +3214,14 @@ impl Ui {
             "clear-env",
             blocked || self.partial || self.objects.is_empty(),
         );
-        if had_focus && self.objects.is_empty() {
+        disabled("import-data", !self.ready || self.debug_scope.is_some());
+        if had_focus && (self.objects.is_empty() || !is_global) {
             focus("objects");
         }
         disabled("clear-remove", blocked || count == 0);
-        el("clear-env").set_title(if self.debug_scope.is_some() {
+        el("clear-env").set_title(if !is_global {
+            "Clear Environment applies only to Global Environment"
+        } else if self.debug_scope.is_some() {
             "Clear Environment is unavailable while R is paused"
         } else if self.partial {
             "Clear Environment · R has not listed its current objects"
@@ -2428,6 +3295,13 @@ impl Ui {
         for button in ["zoom", "export", "copy-plot", "clear-plot"] {
             disabled(button, total == 0);
         }
+        el("plot-locate").set_hidden(total == 0);
+        if total == 0 {
+            el("plot-locate")
+                .set_attribute("aria-pressed", "false")
+                .unwrap();
+            el("plot-canvas").class_list().remove_1("locating").unwrap();
+        }
         el("plot-status").set_inner_text(if png.is_none() && total != 0 {
             "Drawing plot…"
         } else {
@@ -2447,12 +3321,30 @@ impl Ui {
 }
 
 // Each menu and the button it belongs to.
-const MENUS: [(&str, &str); 5] = [
+// The buttons VS Code shows in the tab line of Console and Jobs. Each one presses the pane's own.
+const TAB_LINE: [&str; 10] = [
+    "debug-continue",
+    "debug-next",
+    "debug-in",
+    "debug-finish",
+    "interrupt",
+    "cancel-input",
+    "wd",
+    "r-version",
+    "job-start",
+    "job-clear",
+];
+const MENUS: [(&str, &str); 10] = [
     ("wd-menu", "wd"),
     ("r-menu", "r-version"),
     ("render-menu", "render-more"),
     ("chunk-menu", "chunk-more"),
     ("section-menu", "caret-section"),
+    ("build-install-menu", "build-install-more"),
+    ("build-more-menu", "build-more"),
+    ("export-data-menu", "export-data"),
+    ("columns-menu", "columns"),
+    ("env-menu", "global-label"),
 ];
 
 fn close_menu(menu: &str, restore: bool) {
@@ -2462,6 +3354,20 @@ fn close_menu(menu: &str, restore: bool) {
     if restore {
         focus(anchor);
     }
+}
+
+// Places a popover under its button, inside the pane that holds both.
+fn under(popover: &str, anchor: &str) {
+    let popover = el(popover);
+    let pane = popover.offset_parent().unwrap().get_bounding_client_rect();
+    let rect = el(anchor).get_bounding_client_rect();
+    let room = pane.width() - f64::from(popover.offset_width()) - 4.0;
+    let style = popover.style();
+    let _ = style.set_property("top", &format!("{}px", rect.bottom() - pane.top() + 2.0));
+    let _ = style.set_property(
+        "left",
+        &format!("{}px", (rect.left() - pane.left()).min(room).max(4.0)),
+    );
 }
 
 // Opens a Source menu under its button, or closes it.
@@ -2598,6 +3504,7 @@ pub fn plot_resized(view: &str) {
     // The canvas gives the size, the second element the colors.
     let (canvas, painted) = match view {
         "zoom" => ("zoom-view", "image"),
+        "output" if view_mode() == ViewMode::Source => ("chunk-outputs", "desk"),
         "output" => ("chunk-outputs", "chunk-outputs"),
         _ => ("plot-canvas", "image"),
     };
@@ -2675,7 +3582,266 @@ pub fn grid_resized() {
 #[wasm_bindgen]
 pub fn receive(value: JsValue) -> Result<(), JsValue> {
     let message: Message = serde_wasm_bindgen::from_value(value)?;
-    UI.with_borrow_mut(|ui| match message {
+    // Handle cross-view routing before borrowing UI so show(), click() and jump() never re-enter RefCell.
+    match message {
+        Message::Route {
+            pane,
+            button,
+            focus: want_focus,
+        } => {
+            if let Some(pane) = pane.as_deref() {
+                // This page has every tab, but shows only its own.
+                if view_mode() != ViewMode::Workbench && !owns_pane(pane) {
+                    return Ok(());
+                }
+                if pane == "console" && button.is_none() && want_focus {
+                    show_console();
+                } else if want_focus && button.is_none() && pane != "terminal" {
+                    show_and_focus(pane);
+                } else {
+                    show(pane);
+                }
+            }
+            if let Some(button) = button.as_deref() {
+                let allowed = crate::commands::COMMANDS.iter().any(|(_, op)| {
+                    matches!(op, Operation::Button(p, b) if *b == button && pane.as_deref().is_none_or(|want| want == *p))
+                });
+                if button == "topic" {
+                    focus("topic");
+                } else if button == "profile-run"
+                    && matches!(view_mode(), ViewMode::Source | ViewMode::Workbench)
+                {
+                    dispatch(Operation::Profile("run"), "script");
+                } else if (allowed || TAB_LINE.contains(&button))
+                    && let Some(target) = web_sys::window()
+                        .and_then(|w| w.document())
+                        .and_then(|d| d.get_element_by_id(button))
+                        .and_then(|e| e.dyn_into::<HtmlElement>().ok())
+                    && target.tag_name() == "BUTTON"
+                    && !target.has_attribute("disabled")
+                    && !target.hidden()
+                {
+                    target.click();
+                }
+            } else if pane.is_none() && want_focus {
+                focus(if el("data").hidden() {
+                    "script"
+                } else {
+                    "grid"
+                });
+            }
+            return Ok(());
+        }
+        Message::ExportOpen {
+            settings,
+            width,
+            height,
+        } => {
+            export::open_alone(settings, width, height);
+            return Ok(());
+        }
+        Message::Recall { id, text, focus } => {
+            UI.with_borrow_mut(|ui| {
+                if ui.cursor == ui.history.len() {
+                    ui.draft = area("input").value();
+                }
+                ui.cursor = id
+                    .and_then(|wanted| ui.history.iter().position(|c| c.id == wanted))
+                    .unwrap_or(ui.history.len());
+                set_input(&text);
+            });
+            if focus.unwrap_or(true) {
+                show_console();
+            }
+            return Ok(());
+        }
+        Message::GotoLine { line, column, end } => {
+            if !UI.with_borrow(|ui| ui.pending) {
+                assistance::jump(line, column);
+                if let Some((row, col)) = end
+                    && let Some(to) =
+                        UI.with_borrow(|ui| ui.source.line_offset(row)?.checked_add(col))
+                {
+                    assistance::select_from(assistance::head(), to);
+                }
+            }
+            return Ok(());
+        }
+        Message::Breakpoints { lines, installed } => {
+            if installed.len() < lines.len() {
+                set_source_status(
+                    "Pending breakpoints. Source the script and select executable lines in functions.",
+                );
+            } else {
+                set_source_status("");
+            }
+            UI.with_borrow_mut(|ui| {
+                ui.breakpoints = lines.into_iter().collect();
+                ui.draw_source();
+            });
+            return Ok(());
+        }
+        Message::SourceCommand {
+            action,
+            request_id,
+            title,
+            new_name,
+            width,
+            line,
+            snippet,
+            echo,
+        } => {
+            if let Some(request_id) = request_id {
+                plan_source_command(SourceCommandArgs {
+                    request_id,
+                    action: &action,
+                    title: title.as_deref(),
+                    new_name: new_name.as_deref(),
+                    width,
+                    line,
+                    snippet: snippet.as_deref(),
+                    echo,
+                });
+            } else if owns_pane("source") {
+                match action.as_str() {
+                    "insertSection" => run_insert_section(title.as_deref()),
+                    "insertRoxygen" => run_insert_roxygen(),
+                    "reflowComment" => run_reflow_comment(width.unwrap_or(80)),
+                    "runSection" => run_section_kind("runSection"),
+                    "runToLine" => run_section_kind("runToLine"),
+                    "runFromLine" => run_section_kind("runFromLine"),
+                    "runFunction" => run_section_kind("runFunction"),
+                    "goToDefinition" => assistance::go_to_definition(),
+                    "goToFileFunction" => send(Action::ProjectNav {
+                        action: "goToFileFunction",
+                        symbol: None,
+                    }),
+                    "findUsages" => run_find_usages(title.as_deref()),
+                    "sourceDocument" => run_source_document(echo.unwrap_or(false), false),
+                    "sourceFile" => run_source_document(false, true),
+                    "renameInScope" => assistance::open_rename(),
+                    "extractFunction" => match new_name.as_deref() {
+                        Some(name) => run_extract_direct(true, name),
+                        None => assistance::open_extract(true),
+                    },
+                    "extractVariable" => match new_name.as_deref() {
+                        Some(name) => run_extract_direct(false, name),
+                        None => assistance::open_extract(false),
+                    },
+                    "reformatCode" => request_format(false),
+                    "reindent" => request_format(true),
+                    "moveLinesUp" => run_move_lines(false),
+                    "moveLinesDown" => run_move_lines(true),
+                    "copyLinesDown" => run_copy_lines_down(),
+                    "removeLine" => run_remove_lines(),
+                    "joinLines" => run_join_lines(),
+                    "jumpToMatching" => assistance::jump_to_matching(),
+                    "expandSelection" => assistance::expand_selection_cmd(),
+                    "shrinkSelection" => assistance::shrink_selection_cmd(),
+                    "insertSnippet" => run_insert_snippet(snippet.as_deref().or(title.as_deref())),
+                    "toggleBreakpoint" => {
+                        let target = line.unwrap_or_else(current_source_line);
+                        toggle_breakpoint_line(target);
+                    }
+                    "clearBreakpoints" => clear_breakpoints(),
+                    _ => {}
+                }
+            }
+            return Ok(());
+        }
+        Message::Formatted {
+            version,
+            from,
+            to,
+            text,
+            error,
+        } => {
+            if let Some(error) = error {
+                set_source_status(&error);
+                return Ok(());
+            }
+            let Some(text) = text else {
+                return Ok(());
+            };
+            let plan = UI.with_borrow(|ui| {
+                if ui.version != version || ui.pending || !el("conflict").hidden() {
+                    set_source_status("Source changed while formatting. Try again.");
+                    return None;
+                }
+                let from_byte = ui.source.byte(from);
+                let to_byte = ui.source.byte(to);
+                if ui.source.text.get(from_byte..to_byte) == Some(text.as_str()) {
+                    set_source_status("");
+                    return None;
+                }
+                Some(crate::source::TextPlan {
+                    from: from_byte,
+                    to: to_byte,
+                    replacement: text,
+                    select: None,
+                    summary: "Format R code".into(),
+                })
+            });
+            if let Some(plan) = plan {
+                apply_text_plan(plan, "format this code");
+                UI.with_borrow_mut(|ui| ui.hints.dismiss());
+            }
+            return Ok(());
+        }
+        Message::Insert { text } => {
+            if owns_pane("source") && el("conflict").hidden() {
+                let editor = area("script");
+                let _ = editor.focus();
+                type_text(&editor, &format!("{text}\n"), "insert from History");
+            }
+            return Ok(());
+        }
+        Message::Jobs(state) => {
+            jobs::update(state);
+            return Ok(());
+        }
+        Message::JobOutput {
+            id,
+            text,
+            output_bytes,
+        } => {
+            jobs::append(&id, &text, output_bytes);
+            return Ok(());
+        }
+        Message::JobLog {
+            id,
+            text,
+            output_bytes,
+        } => {
+            jobs::set_log(&id, text, output_bytes);
+            return Ok(());
+        }
+        Message::JobSelected { id } => {
+            jobs::select(&id);
+            return Ok(());
+        }
+        Message::JobBrowse { field, value } => {
+            jobs::browse_result(&field, &value);
+            return Ok(());
+        }
+        Message::Outdated {
+            session,
+            packages,
+            error,
+        } => {
+            packages::show_outdated(&session, packages, error.as_deref());
+            return Ok(());
+        }
+        Message::PackageBrowse { path } => {
+            packages::picked_archive(&path);
+            return Ok(());
+        }
+        Message::JobError { text } => {
+            jobs::show_error(&text);
+            return Ok(());
+        }
+        other => {
+            UI.with_borrow_mut(|ui| match other {
         Message::Refresh => {
             show_grid();
             ui.load_table();
@@ -2731,10 +3897,13 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             Err(error) => send(Action::Shortcuts { error }),
         },
         Message::Preferences {
+            tab_line,
             keys,
             sharing,
             native_pipe,
         } => {
+            let body = el("desk").owner_document().unwrap().body().unwrap();
+            body.class_list().toggle_with_force("tab-line", tab_line).unwrap();
             ui.keys = keys;
             ui.native_pipe = native_pipe;
             ui.sharing = sharing;
@@ -2747,11 +3916,19 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             }
         }
         Message::Preview(preview) => {
-            if std::mem::replace(&mut ui.quarto, preview.quarto()) != ui.quarto {
+            if preview.is_active() && std::mem::replace(&mut ui.quarto, preview.quarto()) != ui.quarto {
                 ui.draw_source();
             }
+            ui.preview_markdown = preview.is_markdown(ui.source.kind);
             preview.show(ui.pending, ui.source.kind)
-        },
+        }
+        Message::LatexSections { version, sections } => {
+            if version == ui.version && !ui.pending {
+                ui.source.set_latex_sections(sections);
+                ui.draw_outline();
+                ui.publish_place();
+            }
+        }
         Message::Document {
             text,
             version,
@@ -2770,6 +3947,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             if ui.pending && text != ui.source.text {
                 el("conflict").set_hidden(false);
                 ui.drop_queue();
+                ui.route_after_edit = None;
                 if ui.build.take().is_some() {
                     el("build-status").set_inner_text("Resolve the Source conflict first.");
                 }
@@ -2795,6 +3973,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             ui.source_viewport();
             ui.draw_outline();
             ui.sync_edit();
+            visual::sync_availability(ui);
             ui.feedback(true, cursor);
             ui.next_chunk();
         }
@@ -2820,11 +3999,24 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             mut request,
             preserve_draft,
             keep_console,
+            stopped,
         } => {
+            let lines = stopped.map(|(first, last, ..)| (first, last));
+            if ui.stopped != lines {
+                ui.stopped = lines;
+                ui.draw_source();
+            }
+            // Only a new stop moves the page. The same one can come back after an edit.
+            if let Some((first, _, execution, prompt)) = stopped
+                && (ui.session != session || ui.shown_stop != Some((execution, prompt)))
+            {
+                ui.shown_stop = Some((execution, prompt));
+                ui.show_row(first - 1);
+                ui.bring_into_view(first - 1);
+            }
             if phase == "switching" {
                 el("frame-status").set_inner_text("Loading…");
                 el("state").set_inner_text("Loading frame…");
-                disabled("debug-frame", true);
                 disabled("answer", true);
                 disabled("send-answer", true);
                 disabled("interrupt", true);
@@ -2832,11 +4024,9 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 ui.execution = None;
                 return;
             }
-            let focused = el("console")
-                .owner_document()
-                .unwrap()
-                .active_element()
-                .map(|e| e.id());
+            let active = el("console").owner_document().unwrap().active_element();
+            let focused = active.as_ref().map(|e| e.id());
+            let on_body = active.as_ref().is_none_or(|e| e.tag_name() == "BODY");
             let prompt = request.as_ref().map(|r| r.prompt);
             let debugging = request.as_ref().is_some_and(|r| r.kind == "debug");
             let scope = request.as_mut().and_then(|r| r.scope.take());
@@ -2862,9 +4052,13 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             }
             ui.show_scope(debugging.then(|| scope.unwrap_or_default()));
             if std::mem::take(&mut ui.restore_frame)
-                && debugging && focused.as_deref() == Some("") && !el("environment").hidden()
+                && debugging
+                && !el("environment").hidden()
+                // Drawing the frames again drops the focus the chosen one had.
+                && el("objects").owner_document().unwrap().active_element().is_none_or(|e| e.tag_name() == "BODY")
+                && let Some(current) = el("objects").query_selector("[data-frame][aria-current]").unwrap()
             {
-                focus("debug-frame");
+                let _ = current.unchecked_into::<HtmlElement>().focus();
             }
             el("debug-actions").set_hidden(!debugging || caller);
             answer.set_type(if debugging { "text" } else { "password" });
@@ -2877,6 +4071,11 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             el("interrupt").set_hidden(execution.is_none());
             disabled("interrupt", false);
             el("response").set_hidden(request.is_none());
+            el("response").class_list().toggle_with_force("debug", debugging).unwrap();
+            el("warning")
+                .class_list()
+                .toggle_with_force("announce", debugging && !caller)
+                .unwrap();
             el("question").set_text_content(None);
             if let Some(request) = request {
                 let question = if request.question.trim().is_empty() {
@@ -2886,7 +4085,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 };
                 el("question").set_text_content(Some(question));
                 el("warning").set_inner_text(if caller {
-                    "Inspecting a caller. Select frame #1 in Environment to evaluate or step."
+                    "Inspecting a caller. Select the first frame under Call stack to evaluate or step."
                 } else if debugging {
                     "R evaluates in browser(). A lazy argument can use a different environment from call #1."
                 } else if request.kind == "code" {
@@ -2930,10 +4129,18 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             // A build still waiting for Source belongs to the session it was started in.
             if ui.session != session {
                 ui.build = None;
+                ui.route_after_edit = None;
+                build::close_confirm(false);
+                history::close_clear(false);
+                jobs::close_form(false);
+                jobs::close_import(false);
+                packages::close_all();
+                ui.last_command = None;
                 // Another session can run another R, so its list is found again.
                 ui.installs.clear();
             }
             ui.session = session;
+            packages::sync_state(ui);
             if ui.ready {
                 ui.refresh_card();
             }
@@ -2946,6 +4153,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             if ui.ready {
                 ui.load_table();
             }
+            connections::render_with(ui.ready && ui.debug_scope.is_none());
             el("desk").set_attribute("data-phase", &phase).unwrap();
             ui.label = label.replace("  ·  ", " · ");
             ui.clear_prompt();
@@ -2976,6 +4184,10 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 "ready" => "",
                 _ => "",
             });
+            // Source in its own view has no Console bar to say it.
+            if ui.ready && ui.skipped > 0 && !owns_pane("console") {
+                set_source_status(&skipped);
+            }
             el("offline").set_hidden(!off);
             el("prompt").set_hidden(
                 off || matches!(phase.as_str(), "starting" | "restarting") || prompt.is_some(),
@@ -3001,7 +4213,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             }
             if ui.restore_console && !matches!(phase.as_str(), "responding" | "interrupting") {
                 ui.restore_console = false;
-                if !off && focused.as_deref() == Some("") && !el("console").hidden() {
+                if !off && on_body && !el("console").hidden() {
                     focus(if prompt.is_some() { "answer" } else { "input" });
                 }
             }
@@ -3020,7 +4232,21 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                     ui.cursor = 0;
                 }
                 ui.expanded = None;
+                ui.exporting_data = false;
+                ui.selected_cell = None;
                 ui.objects.clear();
+                ui.search_path.clear();
+                ui.active_env.clear();
+                ui.env_objects = None;
+                ui.pinned.clear();
+                close_menu("env-menu", false);
+                import::reset();
+                connections::reset(ui.ready && ui.debug_scope.is_none());
+                if view_mode() == ViewMode::Profile {
+                    profile::reset();
+                }
+                el("global-label").set_inner_text("Global Environment");
+                el("import-data").set_hidden(true);
                 ui.object_count = 0;
                 ui.source.live.clear();
                 ui.hints.dismiss();
@@ -3035,8 +4261,11 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                     ui.load_packages();
                 }
                 ui.source.attached.clear();
+                ui.layers.clear();
                 ui.visited.clear();
                 ui.place = 0;
+                ui.help_has_page = false;
+                ui.help_has_examples = false;
                 ui.library();
                 ui.navigation();
                 field("topic").set_value("");
@@ -3057,11 +4286,13 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 ui.environment();
             }
             if off || phase == "restarting" {
+                ui.running_command = None;
                 ui.drop_queue();
                 ui.chunks_offline();
             }
             ui.next_chunk();
             ui.draw_next_plot();
+            ui.navigation();
         }
         Message::ChunkRun {
             id,
@@ -3077,14 +4308,16 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
         Message::ChunkPlot(reply) => ui.chunk_plot(reply),
         Message::Parameters(form) => parameters::open(ui, form),
         Message::Picked(file) => parameters::picked(ui, file),
-        Message::History { mut commands } => {
-            // After Clear Console the host can restore more than one local window.
-            commands.drain(..commands.len().saturating_sub(HISTORY_LIMIT));
+        Message::History { commands } => {
+            ui.last_command = commands.last().map(|c| c.id);
             ui.history = commands;
             ui.cursor = ui.history.len();
             if !el("history").hidden() {
                 ui.history();
             }
+        }
+        Message::CommandId { command } => {
+            ui.last_command = command;
         }
         Message::Finished {
             id,
@@ -3093,6 +4326,9 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             cpu_ms,
             plot_pages,
         } => {
+            if ui.running_command == Some(id) {
+                ui.running_command = None;
+            }
             let completed = status == "completed";
             // Only these two report results.
             if !completed && status != "error" {
@@ -3104,7 +4340,14 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 command.cpu_ms = cpu_ms;
                 command.plot_pages = plot_pages;
                 if !el("history").hidden() {
-                    el(&format!("outcome-{id}")).set_inner_text(&command.outcome());
+                    if history::is_filtered() {
+                        ui.history();
+                    } else if let Some(node) = web_sys::window()
+                        .and_then(|w| w.document())
+                        .and_then(|d| d.get_element_by_id(&format!("outcome-{id}")))
+                    {
+                        node.set_text_content(Some(&command.outcome()));
+                    }
                 }
             }
             if let Some(queue) = ui.queue.as_mut().filter(|q| q.command == Some(id)) {
@@ -3123,9 +4366,14 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             }
         }
         Message::Command(command) => {
+            ui.last_command = Some(command.id);
+            if command.status == "running" {
+                ui.running_command = Some(command.id);
+            }
             // The host discards any outstanding window when execution starts.
             ui.loading = false;
             ui.stale = true;
+            ui.headers_changed();
             if ui.table.is_some() {
                 el("data-size").set_inner_text("Previous results · waiting for R…");
                 disabled("export-data", true);
@@ -3152,13 +4400,12 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 &command.text,
                 &[],
             );
-            ui.cursor = history_cursor(ui.cursor, ui.history.len(), submitted_prompt);
-            if ui.history.len() == HISTORY_LIMIT {
-                ui.history.remove(0);
-            }
-            ui.history.push(command);
-            if !el("history").hidden() {
-                ui.history();
+            if owns_pane("console") || owns_pane("history") {
+                ui.cursor = history_cursor(ui.cursor, ui.history.len(), submitted_prompt);
+                ui.history.push(command);
+                if !el("history").hidden() {
+                    ui.history();
+                }
             }
         }
         Message::Packages {
@@ -3166,7 +4413,9 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             packages,
             error,
         } => {
-            if session != ui.session || ui.package_load != PackageLoad::Reading {
+            if session != ui.session
+                || (packages.is_none() && ui.package_load != PackageLoad::Reading)
+            {
                 return;
             }
             ui.package_load = PackageLoad::Idle;
@@ -3176,6 +4425,7 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 ui.packages = packages;
                 status.set_hidden(!ui.packages.is_empty());
                 status.set_inner_text("No installed packages found.");
+                el("retry-packages").set_hidden(true);
                 ui.library();
             } else {
                 let reason = error.as_deref().unwrap_or("No package list returned.");
@@ -3202,10 +4452,10 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                     show_grid();
                 }
                 ui.filters = filters.unwrap_or_default();
-                ui.card_row = 0;
+                ui.drop_filter();
+                ui.headers_changed();
                 ui.vertical = Default::default();
                 ui.horizontal = Default::default();
-                column_tools(table.facet.is_some(), table.facet.is_some());
                 field("data-filter").set_value(search);
                 ui.sort = sort.map(|col| (col, down.unwrap_or_default()));
                 ui.stale = false;
@@ -3213,21 +4463,41 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
                 el("grid").set_scroll_left(0);
             }
             ui.receive_table(table, generation, failed);
-            if search.is_some() {
-                ui.filter_fields();
+            // A summary an agent asked for opens where the user would have asked for it.
+            if search.is_some()
+                && let Some(col) = ui.table.as_ref().and_then(|t| t.facet.as_ref()).map(|f| f.col)
+                && let Some(button) = el("cells")
+                    .query_selector(&format!("[data-filter-col='{col}']"))
+                    .unwrap()
+            {
+                ui.show_filter(Some(col), &button.unchecked_into());
             }
         }
+        Message::Summaries { request, summaries } => ui.receive_headers(request, summaries),
         Message::Table { error, .. } => {
             ui.table_error(error.as_deref().unwrap_or("No table result."));
         }
         Message::Help {
             topic,
             package,
+            search,
+            vignette,
             html,
             error,
+            has_examples,
         } => {
             select("help");
-            ui.visit(topic, package, html.as_deref(), error.as_deref());
+            ui.visit(
+                HelpVisit {
+                    topic,
+                    package,
+                    search,
+                    vignette,
+                },
+                html.as_deref(),
+                error.as_deref(),
+                has_examples,
+            );
         }
         Message::Output { text, marks } => append("output", &text, &marks),
         Message::Error { text } => append("error", &text, &[]),
@@ -3266,7 +4536,9 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
         } => {
             ui.plot(id, png, page, total, shared);
             // A Markdown page in Viewer stays. A compiled file has only its status there.
-            if ui.source.kind != crate::source::Kind::Markdown || el("viewer").hidden() {
+            if (ui.source.kind != crate::source::Kind::Markdown && !ui.preview_markdown)
+                || el("viewer").hidden()
+            {
                 show("plots");
             }
         }
@@ -3275,25 +4547,41 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             field("export-folder").set_value(&label);
             el("export-folder").set_title(&label);
         }
-        Message::File(shown) => file::show(shown),
         Message::Exported { error, cancelled } => export::saved(error, cancelled),
+        Message::DataExported {
+            busy,
+            message,
+            error,
+        } => ui.data_exported(busy, message.as_deref(), error.as_deref()),
         Message::Copied { error } => export::copied(error),
         Message::Detail {
             name,
+            env,
             detail,
             error,
         } => {
-            ui.expanded = name.map(|name| {
-                let html = match (detail, error) {
-                    (Some(detail), _) => detail.html(),
-                    (_, Some(message)) => {
-                        format!("<span class='error'>{}</span>", escape(&message))
-                    }
-                    _ => "Loading preview…".to_owned(),
-                };
-                (name, html)
-            });
-            ui.environment();
+            let target_env = env
+                .as_deref()
+                .filter(|e| !e.is_empty())
+                .unwrap_or(".GlobalEnv");
+            let active_env = if ui.active_env.is_empty() {
+                ".GlobalEnv"
+            } else {
+                ui.active_env.as_str()
+            };
+            if name.is_none() || target_env == active_env {
+                ui.expanded = name.map(|name| {
+                    let html = match (detail, error) {
+                        (Some(detail), _) => detail.html(),
+                        (_, Some(message)) => {
+                            format!("<span class='error'>{}</span>", escape(&message))
+                        }
+                        _ => "Loading preview…".to_owned(),
+                    };
+                    (name, html)
+                });
+                ui.environment();
+            }
         }
         Message::Reference {
             session,
@@ -3317,13 +4605,39 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             objects,
             count,
             attached,
+            search_path,
+            layers,
+            command,
         } => {
+            if command.is_some() {
+                ui.last_command = command;
+            }
+            if let Some(layers) = layers {
+                ui.layers = layers;
+            }
             if ui.snapshot != snapshot {
                 ui.reset_reference(snapshot);
             }
             if let Some(names) = attached {
                 ui.source.attached = names;
-                ui.check_attached();
+                if owns_pane("packages") {
+                    ui.check_attached();
+                }
+            }
+            if let Some(sp) = search_path {
+                ui.search_path = sp;
+                if owns_pane("environment") {
+                    el("import-data").set_hidden(false);
+                    if !ui.active_env.is_empty()
+                        && ui.active_env != ".GlobalEnv"
+                        && !ui.search_path.iter().any(|s| s == &ui.active_env)
+                    {
+                        ui.active_env.clear();
+                        ui.env_objects = None;
+                        ui.expanded = None;
+                    }
+                    ui.update_env_header();
+                }
             }
             let listed = objects.is_some();
             if let Some(mut rows) = objects {
@@ -3334,18 +4648,83 @@ pub fn receive(value: JsValue) -> Result<(), JsValue> {
             // objects are gone. Either way the list is not R's Environment.
             ui.object_count = count;
             let partial = count != ui.objects.len();
-            el("count").set_inner_text(&if count > ui.objects.len() {
-                format!("{} / {count}", ui.objects.len())
-            } else {
-                count.to_string()
-            });
+            ui.update_env_header();
             if listed || partial != ui.partial {
                 ui.partial = partial;
-                ui.live_functions();
+                if owns_pane("source") {
+                    ui.live_functions();
+                }
+                ui.environment();
+            }
+            if owns_pane("connections") && !el("connections").hidden() {
+                connections::refresh_with(ui);
+            }
+        }
+        Message::Env {
+            session,
+            name,
+            objects,
+            count,
+            error,
+        } => {
+            if session != ui.session || !owns_pane("environment") {
+                return;
+            }
+            if let Some(err) = error {
+                ui.active_env.clear();
+                ui.env_objects = None;
+                ui.update_env_header();
+                ui.environment();
+                el("objects").set_inner_html(&empty("box", "Environment unavailable", &err));
+                return;
+            }
+            if let Some(mut rows) = objects {
+                rows.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+                let total = count.unwrap_or(rows.len());
+                ui.active_env = name.clone();
+                ui.env_objects = Some((name, rows, total));
+                ui.expanded = None;
+                ui.update_env_header();
                 ui.environment();
             }
         }
+        Message::ImportBrowse { path } => import::browsed(ui, &path),
+        Message::ImportPreview {
+            session,
+            request,
+            imported,
+            preview,
+            error,
+        } => import::receive_preview(ui, &session, request, imported, preview, error.as_deref()),
+        Message::Connections {
+            session,
+            data,
+            error,
+        } => connections::receive(ui, &session, data, error.as_deref()),
+        Message::ConnectionCode {session,code,error} =>
+            connections::preview(ui,&session,code.as_deref(),error.as_deref()),
+        Message::ConnectionBrowse { path } => connections::browsed(ui,&path),
+        Message::SetEditorMode { mode } => visual::set_mode_with(ui, mode == "visual"),
+        Message::Profile(data) => profile::receive(*data),
+        Message::Route { .. }
+        | Message::ExportOpen { .. }
+        | Message::Recall { .. }
+        | Message::GotoLine { .. }
+        | Message::SourceCommand { .. }
+        | Message::Breakpoints { .. }
+        | Message::Formatted { .. }
+        | Message::Insert { .. }
+        | Message::Jobs(_)
+        | Message::JobOutput { .. }
+        | Message::JobLog { .. }
+        | Message::JobSelected { .. }
+        | Message::JobBrowse { .. }
+        | Message::Outdated { .. }
+        | Message::PackageBrowse { .. }
+        | Message::JobError { .. } => {}
     });
+        }
+    }
     Ok(())
 }
 
@@ -3393,7 +4772,8 @@ fn insert_lines(
     editor: &HtmlTextAreaElement,
     text: &str,
 ) -> bool {
-    let (start, end) = assistance::selection();
+    let start = editor.selection_start().ok().flatten().unwrap_or_default();
+    let end = editor.selection_end().ok().flatten().unwrap_or_default();
     let added = text.encode_utf16().count() as u32;
     let length = editor.text_length() - (end - start) + added;
     let html = escape(text);
@@ -3458,6 +4838,624 @@ fn toggle_comment_lines() {
         .unwrap();
 }
 
+fn apply_text_plan(plan: crate::source::TextPlan, label: &str) {
+    if !el("conflict").hidden() {
+        set_source_status("Resolve the Source conflict first.");
+        return;
+    }
+    let editor = area("script");
+    let (range, replacement, select_offsets) = UI.with_borrow(|ui| {
+        let source = &ui.source;
+        let old = &source.text[plan.from..plan.to];
+        let (prefix, suffix) = super::source::unchanged(old, &plan.replacement);
+        let range =
+            source.offset(plan.from + prefix) as u32..source.offset(plan.to - suffix) as u32;
+        let text = &plan.replacement[prefix..plan.replacement.len() - suffix];
+        let select_offsets = plan.select.as_ref().map(|sel| {
+            let base = source.offset(plan.from) as u32;
+            let s = base + plan.replacement[..sel.start].encode_utf16().count() as u32;
+            let e = s + plan.replacement[sel.clone()].encode_utf16().count() as u32;
+            (s, e)
+        });
+        (range, text, select_offsets)
+    });
+    if range.is_empty() && replacement.is_empty() {
+        return;
+    }
+    focus("script");
+    editor.set_selection_range(range.start, range.end).unwrap();
+    if type_text(&editor, replacement, label) {
+        set_source_status("");
+        if let Some((s, e)) = select_offsets {
+            editor.set_selection_range(s, e).unwrap();
+        }
+    }
+}
+
+fn run_insert_section(title: Option<&str>) {
+    let (start, end) = assistance::selection();
+    let plan = UI.with_borrow(|ui| {
+        ui.source
+            .plan_insert_section(ui.source.byte(start), ui.source.byte(end), title)
+    });
+    match plan {
+        Ok(plan) => apply_text_plan(plan, "insert a section"),
+        Err(error) => set_source_status(error),
+    }
+}
+
+fn run_insert_roxygen() {
+    let caret = assistance::head();
+    let plan = UI.with_borrow(|ui| ui.source.plan_roxygen_skeleton(ui.source.byte(caret)));
+    match plan {
+        Ok(plan) => apply_text_plan(plan, "insert a roxygen skeleton"),
+        Err(error) => set_source_status(error),
+    }
+}
+
+fn run_reflow_comment(width: usize) {
+    let (start, end) = assistance::selection();
+    let plan = UI.with_borrow(|ui| {
+        ui.source
+            .plan_reflow_comment(ui.source.byte(start), ui.source.byte(end), width)
+    });
+    match plan {
+        Ok(Some(plan)) => apply_text_plan(plan, "reflow this comment"),
+        Ok(None) => set_source_status(""),
+        Err(error) => set_source_status(error),
+    }
+}
+
+fn run_section_kind(kind: &str) {
+    let caret = assistance::head();
+    show("console");
+    UI.with_borrow_mut(|ui| {
+        if ui.submitted.is_some() || !ui.ready {
+            set_source_status("R is busy. Wait until R is ready.");
+            return;
+        }
+        if !el("conflict").hidden() {
+            set_source_status("Resolve the Source conflict first.");
+            return;
+        }
+        let byte = ui.source.byte(caret);
+        let plan = match kind {
+            "runToLine" => ui.source.plan_execute_to_line(byte),
+            "runFromLine" => ui.source.plan_execute_from_line(byte),
+            "runFunction" => ui.source.plan_execute_function(byte),
+            _ => ui.source.plan_execute_section(byte),
+        };
+        match plan {
+            Ok(crate::source::SectionRun::Script { range, .. }) => {
+                set_source_status("");
+                ui.submit(Submission::Source(range));
+            }
+            Ok(crate::source::SectionRun::Chunks { bodies, .. }) => {
+                set_source_status("");
+                ui.run_chunks(bodies);
+            }
+            Err(error) => set_source_status(error),
+        }
+    });
+}
+
+fn run_extract_direct(is_function: bool, name: &str) {
+    let (start, end) = assistance::selection();
+    let plan = UI.with_borrow(|ui| {
+        let (from, to) = (ui.source.byte(start), ui.source.byte(end));
+        if is_function {
+            ui.source.plan_extract_function(from, to, name)
+        } else {
+            ui.source.plan_extract_variable(from, to, name)
+        }
+    });
+    match plan {
+        Ok(plan) => {
+            apply_text_plan(
+                plan,
+                if is_function {
+                    "extract this function"
+                } else {
+                    "extract this variable"
+                },
+            );
+            UI.with_borrow_mut(|ui| ui.hints.dismiss());
+        }
+        Err(error) => set_source_status(error),
+    }
+}
+
+fn request_format(reindent: bool) {
+    let (start, end) = assistance::selection();
+    UI.with_borrow(|ui| {
+        if ui.pending || !el("conflict").hidden() {
+            set_source_status("Wait for Source to synchronize before formatting.");
+            return;
+        }
+        if !ui.ready {
+            set_source_status("Start R (or wait until R is ready) to format R code.");
+            return;
+        }
+        let target =
+            match ui
+                .source
+                .plan_format_target(ui.source.byte(start), ui.source.byte(end), reindent)
+            {
+                Ok(target) => target,
+                Err(error) => {
+                    set_source_status(error);
+                    return;
+                }
+            };
+        set_source_status(if reindent {
+            "Reindenting with R styler…"
+        } else {
+            "Formatting with R styler…"
+        });
+        send(Action::FormatCode {
+            session: &ui.session,
+            version: ui.version,
+            mode: if reindent { "reindent" } else { "reformat" },
+            from: ui.source.offset(target.from) as u32,
+            to: ui.source.offset(target.to) as u32,
+            code: &target.code,
+            base_indent: &target.base_indent,
+            first_line: target.first_line,
+            last_line: target.last_line,
+        });
+    });
+}
+
+fn run_find_usages(explicit: Option<&str>) {
+    let symbol = explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            UI.with_borrow(|ui| ui.source.symbol_name_at(ui.source.byte(assistance::head())))
+        });
+    if let Some(symbol) = symbol {
+        set_source_status("");
+        send(Action::ProjectNav {
+            action: "findUsages",
+            symbol: Some(&symbol),
+        });
+    } else {
+        set_source_status("Place the cursor on a symbol name to find usages.");
+    }
+}
+
+fn run_source_document(echo: bool, pick_file: bool) {
+    UI.with_borrow(|ui| {
+        if !pick_file && ui.source.literate() {
+            set_source_status("Source Active Document is available for R scripts.");
+            return;
+        }
+        send(Action::SourceExec {
+            echo,
+            pick_file,
+            session: &ui.session,
+        });
+    });
+}
+
+fn edit_lines(
+    label: &str,
+    plan: impl FnOnce(&crate::source::Source, usize, usize) -> Option<crate::source::TextPlan>,
+) {
+    if !el("conflict").hidden() {
+        set_source_status("Resolve the Source conflict first.");
+        return;
+    }
+    let (start, end) = assistance::selection();
+    let edit = UI.with_borrow(|ui| {
+        let source = &ui.source;
+        plan(source, source.byte(start), source.byte(end))
+    });
+    match edit {
+        Some(plan) => apply_text_plan(plan, label),
+        None => set_source_status(""),
+    }
+}
+
+fn run_move_lines(down: bool) {
+    let label = if down {
+        "move lines down"
+    } else {
+        "move lines up"
+    };
+    edit_lines(label, |source, start, end| {
+        source.plan_move_lines(start, end, down)
+    });
+}
+
+fn run_copy_lines_down() {
+    edit_lines("copy lines down", |source, start, end| {
+        Some(source.plan_copy_lines_down(start, end))
+    });
+}
+
+fn run_remove_lines() {
+    edit_lines("remove lines", |source, start, end| {
+        Some(source.plan_remove_lines(start, end))
+    });
+}
+
+fn run_join_lines() {
+    edit_lines("join lines", crate::source::Source::plan_join_lines);
+}
+
+fn run_insert_snippet(trigger: Option<&str>) {
+    let caret = assistance::head();
+    let plan = UI.with_borrow(|ui| {
+        if !el("conflict").hidden() {
+            return Err("Resolve the Source conflict first.");
+        }
+        ui.source.plan_snippet(ui.source.byte(caret), trigger)
+    });
+    match plan {
+        Ok(plan) => {
+            set_source_status("");
+            apply_text_plan(plan, "insert snippet");
+        }
+        Err(msg) => set_source_status(msg),
+    }
+}
+
+fn current_source_line() -> usize {
+    UI.with_borrow(|ui| ui.source.row(ui.source.byte(assistance::head())) + 1)
+}
+
+fn toggle_breakpoint_line(line: usize) {
+    UI.with_borrow_mut(|ui| {
+        if ui.source.literate() {
+            set_source_status("Breakpoints are available in R scripts.");
+            return;
+        }
+        if line == 0 || line > ui.source.rows() {
+            return;
+        }
+        if !ui.breakpoints.remove(&line) {
+            ui.breakpoints.insert(line);
+        }
+        ui.draw_source();
+        send(Action::Breakpoint {
+            action: "toggle",
+            line: Some(line),
+            session: &ui.session,
+        });
+    });
+}
+
+fn clear_breakpoints() {
+    UI.with_borrow_mut(|ui| {
+        ui.breakpoints.clear();
+        ui.draw_source();
+        send(Action::Breakpoint {
+            action: "clear",
+            line: None,
+            session: &ui.session,
+        });
+    });
+}
+
+struct SourceCommandArgs<'a> {
+    request_id: u32,
+    action: &'a str,
+    title: Option<&'a str>,
+    new_name: Option<&'a str>,
+    width: Option<usize>,
+    line: Option<usize>,
+    snippet: Option<&'a str>,
+    echo: Option<bool>,
+}
+
+fn plan_source_command(args: SourceCommandArgs<'_>) {
+    let SourceCommandArgs {
+        request_id,
+        action,
+        title,
+        new_name,
+        width,
+        line,
+        snippet,
+        echo,
+    } = args;
+    let (start, end) = assistance::selection();
+    let caret = assistance::head();
+    let reply = UI.with_borrow(|ui| {
+        let success = || SourceActionPlan {
+            request_id,
+            version: ui.version,
+            ok: true,
+            ..Default::default()
+        };
+        let err = |msg: String| SourceActionPlan {
+            ok: false,
+            error: Some(msg),
+            ..success()
+        };
+        if ui.pending || !el("conflict").hidden() {
+            return err("Wait for Source to synchronize before running this action.".into());
+        }
+        let from_byte = ui.source.byte(start);
+        let to_byte = ui.source.byte(end);
+        let caret_byte = ui.source.byte(caret);
+        let ok_edit =
+            |plan: crate::source::TextPlan, count: Option<usize>, name: Option<String>| {
+                SourceActionPlan {
+                    summary: Some(plan.summary),
+                    from: Some(ui.source.offset(plan.from) as u32),
+                    to: Some(ui.source.offset(plan.to) as u32),
+                    replacement: Some(plan.replacement),
+                    changed: Some(true),
+                    count,
+                    name,
+                    ..success()
+                }
+            };
+        let ok_run = |run: crate::source::SectionRun, label: &str| match run {
+            crate::source::SectionRun::Script {
+                range,
+                first_line,
+                last_line,
+            } => SourceActionPlan {
+                summary: Some(format!("{label} (lines {first_line}-{last_line})")),
+                changed: Some(false),
+                code: Some(ui.source.text[range].to_owned()),
+                first_line: Some(first_line),
+                last_line: Some(last_line),
+                ..success()
+            },
+            crate::source::SectionRun::Chunks {
+                bodies,
+                first_line,
+                last_line,
+            } => {
+                let items: Vec<(usize, String)> = bodies
+                    .into_iter()
+                    .filter_map(|body| {
+                        let r = ui.source.current_chunk(body as u32, body as u32)?;
+                        Some((body, ui.source.text[r].trim_end_matches('\n').to_owned()))
+                    })
+                    .collect();
+                if items.is_empty() {
+                    return err("No runnable R chunks found.".into());
+                }
+                let count = items.len();
+                SourceActionPlan {
+                    summary: Some(format!(
+                        "{label}: {count} R {} (lines {first_line}-{last_line})",
+                        if count == 1 { "chunk" } else { "chunks" }
+                    )),
+                    changed: Some(false),
+                    chunks: Some(items),
+                    first_line: Some(first_line),
+                    last_line: Some(last_line),
+                    count: Some(count),
+                    ..success()
+                }
+            }
+        };
+        match action {
+            "insertSection" => match ui.source.plan_insert_section(from_byte, to_byte, title) {
+                Ok(plan) => ok_edit(plan, None, None),
+                Err(msg) => err(msg.into()),
+            },
+            "insertRoxygen" => match ui.source.plan_roxygen_skeleton(caret_byte) {
+                Ok(plan) => ok_edit(plan, None, None),
+                Err(msg) => err(msg.into()),
+            },
+            "reflowComment" => {
+                match ui
+                    .source
+                    .plan_reflow_comment(from_byte, to_byte, width.unwrap_or(80))
+                {
+                    Ok(Some(plan)) => ok_edit(plan, None, None),
+                    Ok(None) => SourceActionPlan {
+                        summary: Some("Comment is already reflowed.".into()),
+                        changed: Some(false),
+                        ..success()
+                    },
+                    Err(msg) => err(msg.into()),
+                }
+            }
+            "extractFunction" => {
+                let Some(name) = new_name.map(str::trim).filter(|s| !s.is_empty()) else {
+                    return err("Provide newName for the extracted function.".into());
+                };
+                match ui.source.plan_extract_function(from_byte, to_byte, name) {
+                    Ok(plan) => ok_edit(plan, None, Some(name.to_owned())),
+                    Err(msg) => err(msg.into()),
+                }
+            }
+            "extractVariable" => {
+                let Some(name) = new_name.map(str::trim).filter(|s| !s.is_empty()) else {
+                    return err("Provide newName for the extracted variable.".into());
+                };
+                match ui.source.plan_extract_variable(from_byte, to_byte, name) {
+                    Ok(plan) => ok_edit(plan, None, Some(name.to_owned())),
+                    Err(msg) => err(msg.into()),
+                }
+            }
+            "reformatCode" | "reindent" => {
+                let reindent = action == "reindent";
+                match ui.source.plan_format_target(from_byte, to_byte, reindent) {
+                    Ok(target) => SourceActionPlan {
+                        summary: Some(target.summary),
+                        from: Some(ui.source.offset(target.from) as u32),
+                        to: Some(ui.source.offset(target.to) as u32),
+                        code: Some(target.code),
+                        base_indent: (!target.base_indent.is_empty()).then_some(target.base_indent),
+                        first_line: target.first_line,
+                        last_line: target.last_line,
+                        ..success()
+                    },
+                    Err(msg) => err(msg.into()),
+                }
+            }
+            "renameInScope" => {
+                let Some(new_name) = new_name.map(str::trim).filter(|s| !s.is_empty()) else {
+                    return err("Provide newName to rename the symbol in scope.".into());
+                };
+                match ui.source.plan_rename_in_scope(caret_byte, Some(new_name)) {
+                    Ok(plan) => {
+                        let count = plan.sites.len();
+                        let old_name = plan.name;
+                        let Some((from, to, replacement)) =
+                            ui.source.apply_rename(&plan.sites, new_name)
+                        else {
+                            return err("Could not build rename replacement.".into());
+                        };
+                        ok_edit(
+                            crate::source::TextPlan {
+                                from,
+                                to,
+                                replacement,
+                                select: None,
+                                summary: format!(
+                                    "Rename '{old_name}' to '{new_name}' ({count} {} in scope)",
+                                    if count == 1 {
+                                        "occurrence"
+                                    } else {
+                                        "occurrences"
+                                    }
+                                ),
+                            },
+                            Some(count),
+                            Some(old_name),
+                        )
+                    }
+                    Err(msg) => err(msg.into()),
+                }
+            }
+            "goToDefinition" => match ui.source.plan_go_to_definition(caret_byte) {
+                Ok(crate::source::DefinitionTarget::Local { name, row, column }) => {
+                    SourceActionPlan {
+                        summary: Some(format!(
+                            "Jump to local definition of '{name}' on line {}",
+                            row + 1
+                        )),
+                        changed: Some(false),
+                        name: Some(name),
+                        origin: Some("Source".into()),
+                        target_line: Some(row),
+                        target_column: Some(column),
+                        ..success()
+                    }
+                }
+                Ok(crate::source::DefinitionTarget::External {
+                    name,
+                    origin,
+                    topic,
+                }) => SourceActionPlan {
+                    summary: Some(format!("'{name}' is defined in {origin}")),
+                    changed: Some(false),
+                    name: Some(name),
+                    origin: Some(origin),
+                    topic,
+                    ..success()
+                },
+                Err(msg) => {
+                    if let Some(symbol) = ui.source.symbol_name_at(caret_byte) {
+                        SourceActionPlan {
+                            summary: Some(format!("Search workspace for definition of '{symbol}'")),
+                            changed: Some(false),
+                            name: Some(symbol),
+                            origin: Some("Workspace".into()),
+                            ..success()
+                        }
+                    } else {
+                        err(msg)
+                    }
+                }
+            },
+            "findUsages" => {
+                let symbol = title
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| ui.source.symbol_name_at(caret_byte));
+                let Some(symbol) = symbol else {
+                    return err("Place the cursor on a symbol or pass title to find usages.".into());
+                };
+                SourceActionPlan {
+                    summary: Some(format!("Find usages of '{symbol}'")),
+                    changed: Some(false),
+                    name: Some(symbol),
+                    origin: Some("Workspace".into()),
+                    ..success()
+                }
+            }
+            "insertSnippet" => {
+                let trigger = snippet.or(title);
+                match ui.source.plan_snippet(caret_byte, trigger) {
+                    Ok(plan) => ok_edit(plan, None, trigger.map(str::to_owned)),
+                    Err(msg) => err(msg.into()),
+                }
+            }
+            "toggleBreakpoint" => {
+                if ui.source.literate() {
+                    return err("Breakpoints are available in R scripts.".into());
+                }
+                let target = line.unwrap_or_else(|| ui.source.row(caret_byte) + 1);
+                if target == 0 || target > ui.source.rows() {
+                    return err("Line number is out of range.".into());
+                }
+                let active = ui.breakpoints.contains(&target);
+                SourceActionPlan {
+                    summary: Some(format!(
+                        "{} breakpoint on line {target}",
+                        if active { "Remove" } else { "Set" }
+                    )),
+                    changed: Some(true),
+                    target_line: Some(target),
+                    ..success()
+                }
+            }
+            "clearBreakpoints" => SourceActionPlan {
+                summary: Some(format!("Clear {} breakpoint(s)", ui.breakpoints.len())),
+                changed: Some(!ui.breakpoints.is_empty()),
+                count: Some(ui.breakpoints.len()),
+                ..success()
+            },
+            "sourceDocument" => {
+                if ui.source.literate() {
+                    return err("Source Active Document is available for R scripts.".into());
+                }
+                let with_echo = echo.unwrap_or(false);
+                SourceActionPlan {
+                    summary: Some(if with_echo {
+                        "Source active document with echo".into()
+                    } else {
+                        "Source active document".into()
+                    }),
+                    changed: Some(false),
+                    ..success()
+                }
+            }
+            "runSection" => match ui.source.plan_execute_section(caret_byte) {
+                Ok(run) => ok_run(run, "Run section"),
+                Err(msg) => err(msg.into()),
+            },
+            "runToLine" => match ui.source.plan_execute_to_line(caret_byte) {
+                Ok(run) => ok_run(run, "Run to current line"),
+                Err(msg) => err(msg.into()),
+            },
+            "runFromLine" => match ui.source.plan_execute_from_line(caret_byte) {
+                Ok(run) => ok_run(run, "Run from current line"),
+                Err(msg) => err(msg.into()),
+            },
+            "runFunction" => match ui.source.plan_execute_function(caret_byte) {
+                Ok(run) => ok_run(run, "Run current function"),
+                Err(msg) => err(msg.into()),
+            },
+            _ => err("Unknown Source action.".into()),
+        }
+    });
+    send(Action::SourceActionReply(reply));
+}
+
 fn insert_operator(id: &str, pipe: bool) {
     let editor = area(id);
     let start = editor.selection_start().ok().flatten().unwrap_or_default();
@@ -3483,7 +5481,7 @@ fn insert_operator(id: &str, pipe: bool) {
             } else {
                 &text[..from]
             };
-            pipe_operator(prefix, ui.native_pipe)
+            pipe_operator(prefix, ui.native_pipe, &ui.layers)
         } else {
             "<-"
         };
@@ -3496,10 +5494,43 @@ fn insert_operator(id: &str, pipe: bool) {
 }
 
 fn dispatch(operation: Operation, id: &str) {
-    if let Operation::Button(_, button) = operation
-        && el(button).has_attribute("disabled")
-    {
-        return;
+    if let Operation::Button(pane, button) = operation {
+        let needs_focus = matches!(
+            button,
+            "restart"
+                | "build-install"
+                | "build-install-incremental"
+                | "build-clean-install"
+                | "history-clear"
+                | "pkg-install"
+                | "pkg-update"
+                | "import-data"
+        );
+        if !owns_pane(pane) {
+            if pane == "build"
+                && !matches!(button, "build-stop" | "build-clear")
+                && owns_pane("source")
+            {
+                if !el("conflict").hidden() {
+                    set_source_status("Resolve the Source conflict first.");
+                    return;
+                }
+                UI.with_borrow_mut(|ui| {
+                    ui.route_after_edit = Some((pane_owner(pane), button, needs_focus));
+                    ui.sync_edit();
+                });
+                return;
+            }
+            send(Action::Route {
+                target: pane_owner(pane),
+                button: Some(button),
+                focus: needs_focus,
+            });
+            return;
+        }
+        if el(button).has_attribute("disabled") {
+            return;
+        }
     }
     if matches!(
         operation,
@@ -3508,7 +5539,6 @@ fn dispatch(operation: Operation, id: &str) {
             | Operation::Explorer
             | Operation::SwitchEditor
             | Operation::HelpSearch
-            | Operation::RefreshPackages
             | Operation::Button(..)
     ) {
         expand_data(false);
@@ -3535,6 +5565,7 @@ fn dispatch(operation: Operation, id: &str) {
         Operation::RunChunksBelow => report::run_below(),
         Operation::RunAllChunks => report::run_all(),
         Operation::InsertChunk => report::insert_chunk("r"),
+        Operation::Knit => report::refresh(),
         Operation::Travel { back } => assistance::travel(back),
         Operation::Section { down } => report::section(down),
         Operation::Outline => report::toggle_outline(),
@@ -3542,30 +5573,135 @@ fn dispatch(operation: Operation, id: &str) {
         Operation::InsertAssignment => insert_operator(id, false),
         Operation::InsertPipe => insert_operator(id, true),
         Operation::CommentLines => toggle_comment_lines(),
+        Operation::InsertSection => run_insert_section(None),
+        Operation::InsertRoxygen => run_insert_roxygen(),
+        Operation::ReflowComment => run_reflow_comment(80),
+        Operation::ExecuteSection => run_section_kind("runSection"),
+        Operation::ExecuteToLine => run_section_kind("runToLine"),
+        Operation::ExecuteFromLine => run_section_kind("runFromLine"),
+        Operation::ExecuteFunction => run_section_kind("runFunction"),
+        Operation::GoToDefinition => assistance::go_to_definition(),
+        Operation::GoToFileFunction => send(Action::ProjectNav {
+            action: "goToFileFunction",
+            symbol: None,
+        }),
+        Operation::FindUsages => run_find_usages(None),
+        Operation::SourceDocument { echo } => run_source_document(echo, false),
+        Operation::SourceFile => run_source_document(false, true),
+        Operation::RenameInScope => assistance::open_rename(),
+        Operation::ExtractFunction => assistance::open_extract(true),
+        Operation::ExtractVariable => assistance::open_extract(false),
+        Operation::ReformatCode => request_format(false),
+        Operation::Reindent => request_format(true),
+        Operation::MoveLines { down } => run_move_lines(down),
+        Operation::CopyLinesDown => run_copy_lines_down(),
+        Operation::RemoveLine => run_remove_lines(),
+        Operation::JoinLines => run_join_lines(),
+        Operation::JumpToMatching => assistance::jump_to_matching(),
+        Operation::ExpandSelection => assistance::expand_selection_cmd(),
+        Operation::ShrinkSelection => assistance::shrink_selection_cmd(),
+        Operation::InsertSnippet => run_insert_snippet(None),
+        Operation::ToggleBreakpoint => toggle_breakpoint_line(current_source_line()),
+        Operation::ClearBreakpoints => clear_breakpoints(),
         Operation::BlockExternalTerminal => {}
         Operation::Help => {
-            let editor = area(id);
-            let position = editor.selection_start().unwrap().unwrap();
-            ask_help(topic_at(&editor.value(), position));
+            let topic = if id == "script" {
+                let pos = assistance::selection().0;
+                UI.with_borrow(|ui| topic_at(&ui.source.text, pos).to_owned())
+            } else {
+                let editor = area(id);
+                let position = editor.selection_start().ok().flatten().unwrap_or_default();
+                topic_at(&editor.value(), position).to_owned()
+            };
+            ask_help(&topic);
         }
         Operation::ClearConsole => clear_console(),
-        Operation::Tab("terminal") => show("terminal"),
-        Operation::SwitchEditor if id == "script" => show_console(),
-        Operation::FocusSource | Operation::SwitchEditor => focus(if el("data").hidden() {
-            "script"
-        } else {
-            "grid"
-        }),
+        Operation::Profile(action) => {
+            if action == "run" && !matches!(view_mode(), ViewMode::Source | ViewMode::Workbench) {
+                send(Action::Route {
+                    target: "source",
+                    button: Some("profile-run"),
+                    focus: true,
+                });
+                return;
+            }
+            UI.with_borrow(|ui| {
+                if !ui.ready {
+                    return;
+                }
+                let code = if action == "run" {
+                    let (start, end) = assistance::selection();
+                    let range = if ui.source.literate() {
+                        let s = ui.source.byte(start);
+                        let e = ui.source.byte(end);
+                        if s < e {
+                            ui.source.code(s, e)
+                        } else {
+                            ui.source.current_chunk(start, end)
+                        }
+                    } else {
+                        let (r, _) = execution(&ui.source.text, start, end, false);
+                        (!r.is_empty()).then_some(r)
+                    };
+                    range.map(|r| ui.source.text[r].to_owned())
+                } else {
+                    None
+                };
+                send(Action::Profile {
+                    action,
+                    session: &ui.session,
+                    code: code.as_deref(),
+                });
+            });
+        }
+        Operation::Tab("terminal") => {
+            if !owns_pane("terminal") {
+                send(Action::Route {
+                    target: "terminal",
+                    button: None,
+                    focus: true,
+                });
+            } else {
+                show("terminal");
+            }
+        }
+        Operation::SwitchEditor if id == "script" || view_mode() == ViewMode::Data => {
+            show_console()
+        }
+        Operation::FocusSource | Operation::SwitchEditor => {
+            if matches!(view_mode(), ViewMode::Pane(_)) {
+                send(Action::Route {
+                    target: "source",
+                    button: None,
+                    focus: true,
+                });
+            } else {
+                focus(if el("data").hidden() {
+                    "script"
+                } else {
+                    "grid"
+                });
+            }
+        }
         Operation::Tab("console") => show_console(),
         Operation::Explorer => send(Action::Explorer),
         Operation::FindInFiles => {
-            let editor = matches!(id, "script" | "input").then(|| area(id));
-            let selected = editor.map(|editor| {
-                let at = |at: Result<Option<u32>, _>| at.ok().flatten().unwrap_or_default();
-                let text = editor.value();
-                let (start, end) = (at(editor.selection_start()), at(editor.selection_end()));
-                text[byte_at_utf16(&text, start)..byte_at_utf16(&text, end)].to_owned()
-            });
+            let selected = match id {
+                "script" => {
+                    let (start, end) = assistance::selection();
+                    Some(UI.with_borrow(|ui| {
+                        ui.source.text[ui.source.byte(start)..ui.source.byte(end)].to_owned()
+                    }))
+                }
+                "input" => {
+                    let editor = area("input");
+                    let at = |at: Result<Option<u32>, _>| at.ok().flatten().unwrap_or_default();
+                    let text = editor.value();
+                    let (start, end) = (at(editor.selection_start()), at(editor.selection_end()));
+                    Some(text[byte_at_utf16(&text, start)..byte_at_utf16(&text, end)].to_owned())
+                }
+                _ => None,
+            };
             let query = selected
                 .filter(|text| !text.contains('\n'))
                 .unwrap_or_default();
@@ -3577,7 +5713,6 @@ fn dispatch(operation: Operation, id: &str) {
         Operation::ReplaceAndFind => find::replace(),
         Operation::Tab(pane) => show_and_focus(pane),
         Operation::HelpSearch => ask_help(""),
-        Operation::RefreshPackages => show("packages"),
         Operation::Button(pane, button) => {
             show(pane);
             el(button).click();
@@ -3618,13 +5753,40 @@ fn keyboard(event: KeyboardEvent) {
         | (u8::from(event.alt_key()) * ALT)
         | (u8::from(event.shift_key()) * SHIFT)
         | (u8::from(event.meta_key()) * META);
+    // The table is the only thing to search in here. Its search box is what Find opens.
+    if ctrl
+        && key.eq_ignore_ascii_case("f")
+        && !event.alt_key()
+        && !event.shift_key()
+        && surface == Surface::Other
+        && !el("data").hidden()
+    {
+        focus("data-filter");
+        event.prevent_default();
+        event.stop_propagation();
+        return;
+    }
+    let code = event.code();
     let command = UI.with_borrow(|ui| {
         if !profile || event.get_modifier_state("AltGraph") {
             return None;
         }
-        ui.shortcuts.as_ref()?.lookup(surface, &key, modifiers)
+        ui.shortcuts
+            .as_ref()?
+            .lookup(surface, &key, &code, modifiers)
     });
     if let Some(command) = command {
+        if command == Operation::RunChunk
+            && key == "Enter"
+            && !UI.with_borrow(|ui| ui.source.literate())
+        {
+            if !event.repeat() {
+                dispatch(Operation::SourceDocument { echo: true }, &id);
+            }
+            event.prevent_default();
+            event.stop_propagation();
+            return;
+        }
         if command.report() {
             let moves = matches!(command, Operation::Section { .. });
             // Scripts have an outline and folds too. Their Ctrl+PageDown scrolls, as in RStudio.
@@ -3637,6 +5799,31 @@ fn keyboard(event: KeyboardEvent) {
         event.prevent_default();
         event.stop_propagation();
         return;
+    }
+    // RStudio Shift+Tab expands a built-in snippet trigger at the caret in R code.
+    if id == "script"
+        && key == "Tab"
+        && event.shift_key()
+        && !ctrl
+        && !event.alt_key()
+        && !event.get_modifier_state("AltGraph")
+    {
+        let plan = UI.with_borrow(|ui| {
+            if !el("conflict").hidden() {
+                return None;
+            }
+            let (start, end) = assistance::selection();
+            if start != end {
+                return None;
+            }
+            ui.source.plan_snippet(ui.source.byte(start), None).ok()
+        });
+        if let Some(plan) = plan {
+            apply_text_plan(plan, "insert snippet");
+            event.prevent_default();
+            event.stop_propagation();
+            return;
+        }
     }
     // Every other key belongs to the shell.
     if terminal {
@@ -3663,6 +5850,24 @@ fn keyboard(event: KeyboardEvent) {
         return;
     }
     match (id.as_str(), key.as_str()) {
+        (_, "Escape") if !el("filter-form").hidden() => {
+            UI.with_borrow_mut(|ui| ui.close_filter(true))
+        }
+        ("minimum" | "maximum" | "contains", "Enter") => {
+            UI.with_borrow_mut(|ui| ui.apply_filter(false))
+        }
+        ("filter-column", "Enter") => {
+            if let Some(first) = el("filter-columns")
+                .query_selector("[data-choose]")
+                .unwrap()
+            {
+                first.unchecked_into::<HtmlElement>().click();
+            }
+        }
+        ("data-filter", "Escape") => {
+            field("data-filter").set_value("");
+            UI.with_borrow_mut(Ui::filters_changed);
+        }
         (_, "Escape")
             if el("expand-data").get_attribute("aria-pressed").as_deref() == Some("true") =>
         {
@@ -3677,12 +5882,70 @@ fn keyboard(event: KeyboardEvent) {
             }
         }
         (_, "Escape") if !el("clear-confirm").hidden() => close_clear(true),
+        (_, "Escape") if !el("history-clear-confirm").hidden() => history::close_clear(true),
+        (_, "Escape") if !el("build-install-confirm").hidden() => build::close_confirm(true),
+        (_, "Escape") if !el("job-form").hidden() => jobs::close_form(true),
+        (_, "Escape") if !el("job-import-confirm").hidden() => jobs::close_import(true),
+        (_, "Escape") if !el("pkg-install-form").hidden() => packages::close_install(true),
+        (_, "Escape") if !el("pkg-update-form").hidden() => packages::close_update(true),
+        (_, "Escape") if !el("pkg-remove-confirm").hidden() => packages::close_remove(true),
+        (_, "Escape") if !el("import-form").hidden() => import::close(true),
+        (_, "Escape") if !el("conn-form").hidden() => connections::close_form(true),
+        (_, "F4")
+            if event.shift_key() && (event.ctrl_key() || event.meta_key()) && !event.alt_key() =>
+        {
+            visual::toggle();
+        }
+        ("import-path" | "import-name", "Enter") => import::request_preview(),
+        ("pkg-install-names" | "pkg-install-archive", "Enter") => packages::submit_install(),
+        ("job-script" | "job-dir" | "job-name" | "job-results-name", "Enter") => {
+            jobs::submit_form();
+        }
         (_, "Escape") if menu.is_some() => close_menu(menu.unwrap_or_default(), true),
         (_, "Escape") if !el("restart-confirm").hidden() => close_restart(true),
+        ("new-name", "Enter") => assistance::rename_calls(),
+        ("extract-name", "Enter") => assistance::apply_extract(),
+        ("new-name" | "extract-name", "Escape") => {
+            UI.with_borrow_mut(|ui| ui.hints.dismiss());
+            focus("script");
+        }
         ("filter", "Escape") => {
             field("filter").set_value("");
             UI.with_borrow(Ui::environment);
             focus("filter");
+        }
+        ("history-filter", "Escape") => {
+            field("history-filter").set_value("");
+            UI.with_borrow(Ui::history);
+            focus("history-filter");
+        }
+        ("package-filter", "Escape") => {
+            field("package-filter").set_value("");
+            UI.with_borrow(Ui::library);
+            focus("package-filter");
+        }
+        ("grid", "Escape") if UI.with_borrow(|ui| ui.selected_cell.is_some()) => {
+            UI.with_borrow_mut(Ui::clear_cell_selection);
+        }
+        ("grid", "c" | "C") if ctrl && !event.alt_key() => {
+            let has_text_selection = web_sys::window()
+                .and_then(|w| w.get_selection().ok().flatten())
+                .and_then(|s| s.to_string().as_string())
+                .is_some_and(|s| !s.is_empty());
+            if !has_text_selection && UI.with_borrow(|ui| ui.copy_selected(event.shift_key())) {
+                event.prevent_default();
+                return;
+            }
+            return;
+        }
+        ("grid", "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight")
+            if !ctrl && !event.alt_key() && !event.shift_key() =>
+        {
+            if UI.with_borrow_mut(|ui| ui.move_cell_selection(&key)) {
+                event.prevent_default();
+                return;
+            }
+            return;
         }
         (id, "ArrowLeft" | "ArrowRight") if id.starts_with("tab-") => {
             let tabs = target.parent_element().unwrap();
@@ -3701,19 +5964,13 @@ fn keyboard(event: KeyboardEvent) {
             }
         }
         ("topic", "Enter") => ask_help(field("topic").value().trim()),
-        ("script", "K" | "k")
-            if profile
-                && modifiers == (SHIFT | if mac_client() { META } else { CTRL })
-                && UI.with_borrow(|ui| ui.source.literate()) =>
-        {
-            report::refresh()
-        }
-        ("script", "s") if ctrl => UI.with_borrow_mut(|ui| {
-            if ui.save.is_none() {
-                ui.save = Some(Action::Save);
-            }
-            ui.sync_edit();
-        }),
+        ("script", "s" | "S") if ctrl && !event.alt_key() && !event.shift_key() => UI
+            .with_borrow_mut(|ui| {
+                if ui.save.is_none() {
+                    ui.save = Some(Action::Save);
+                }
+                ui.sync_edit();
+            }),
         ("answer", "Enter")
             if !event.repeat() && !ctrl && !event.alt_key() && !event.shift_key() =>
         {
@@ -3729,7 +5986,7 @@ fn keyboard(event: KeyboardEvent) {
         {
             UI.with_borrow_mut(|ui| ui.respond(true));
         }
-        ("input", "Enter") if !event.shift_key() => {
+        ("input", "Enter") if !ctrl && !event.alt_key() && !event.shift_key() => {
             if !event.repeat() {
                 UI.with_borrow_mut(|ui| ui.execute(RunTarget::Console))
             }
@@ -3783,13 +6040,18 @@ fn keyboard(event: KeyboardEvent) {
 }
 
 fn splitters() {
+    let mode = view_mode();
+    let handles: &[(&str, &str, i32)] = match mode {
+        ViewMode::Workbench => &[
+            ("split-x", "--width", 40),
+            ("split-y", "--left", 60),
+            ("split-z", "--right", 49),
+        ],
+        _ => return,
+    };
     let win = web_sys::window().unwrap();
     let desk = el("desk");
-    for (id, prop, initial) in [
-        ("split-x", "--width", 40),
-        ("split-y", "--left", 60),
-        ("split-z", "--right", 49),
-    ] {
+    for &(id, prop, initial) in handles {
         let handle = el(id);
         listen(&handle, "mousedown", move |e: MouseEvent| {
             e.prevent_default();
@@ -3870,15 +6132,42 @@ pub fn mount() {
         .body()
         .unwrap()
         .set_inner_html(include_str!("workbench.html"));
-    let tabs = document.query_selector_all("[role=tab]").unwrap();
+    let tabs = document
+        .query_selector_all(
+            "#inspect > .tabs [role=tab], #lower .tabs [role=tab], #output > .tabs [role=tab]",
+        )
+        .unwrap();
     for i in 0..tabs.length() {
         let tab = tabs.item(i).unwrap().unchecked_into::<HtmlElement>();
-        let pane = tab.get_attribute("aria-controls").unwrap();
-        click(&tab.id(), move || show(&pane));
+        if let Some(pane) = tab.get_attribute("aria-controls") {
+            click(&tab.id(), move || show(&pane));
+        }
+    }
+    let shown = match view_mode() {
+        ViewMode::Workbench => None,
+        ViewMode::Source | ViewMode::Data => Some("source"),
+        ViewMode::Profile => {
+            el("profile").set_hidden(false);
+            el("profile").set_tab_index(-1);
+            Some("profile")
+        }
+        ViewMode::Pane(pane) => {
+            select(pane);
+            el(pane).set_tab_index(-1);
+            Some(pane)
+        }
+    };
+    if let Some(shown) = shown {
+        // The page has every pane. This view shows one, which fills it.
+        desk_class("single", true);
+        let section = el(shown).closest("section").unwrap().unwrap();
+        section.class_list().add_1("shown").unwrap();
     }
     click("start", || {
         send(Action::Start);
-        focus("script")
+        if view_mode() == ViewMode::Workbench {
+            focus("script");
+        }
     });
     click("execute", || {
         focus("script");
@@ -3945,6 +6234,67 @@ pub fn mount() {
             })
         });
     }
+    click("plot-locate", || {
+        let btn = el("plot-locate");
+        let on = btn.get_attribute("aria-pressed").as_deref() != Some("true");
+        btn.set_attribute("aria-pressed", if on { "true" } else { "false" })
+            .unwrap();
+        el("plot-canvas")
+            .class_list()
+            .toggle_with_force("locating", on)
+            .unwrap();
+        el("plot-status").set_inner_text(if on {
+            "Click plot to pick coordinates…"
+        } else {
+            ""
+        });
+    });
+    listen(&el("image"), "click", |event: MouseEvent| {
+        if el("plot-locate").get_attribute("aria-pressed").as_deref() != Some("true") {
+            return;
+        }
+        let img = el("image");
+        let rect = img.get_bounding_client_rect();
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
+        }
+        // Account for object-fit: contain letterboxing when computing normalized plot coordinates.
+        let (plot_left, plot_top, plot_w, plot_h) =
+            web_sys::js_sys::Reflect::get(&img, &"naturalWidth".into())
+                .ok()
+                .and_then(|w| w.as_f64())
+                .zip(
+                    web_sys::js_sys::Reflect::get(&img, &"naturalHeight".into())
+                        .ok()
+                        .and_then(|h| h.as_f64()),
+                )
+                .and_then(|(nw, nh)| {
+                    if nw <= 0.0 || nh <= 0.0 {
+                        return None;
+                    }
+                    let scale = (rect.width() / nw).min(rect.height() / nh);
+                    let rw = nw * scale;
+                    let rh = nh * scale;
+                    Some((
+                        rect.left() + (rect.width() - rw) / 2.0,
+                        rect.top() + (rect.height() - rh) / 2.0,
+                        rw,
+                        rh,
+                    ))
+                })
+                .unwrap_or((rect.left(), rect.top(), rect.width(), rect.height()));
+        let rel_x = ((f64::from(event.client_x()) - plot_left) / plot_w).clamp(0.0, 1.0);
+        let rel_y = (1.0 - (f64::from(event.client_y()) - plot_top) / plot_h).clamp(0.0, 1.0);
+        let text = format!("({rel_x:.3}, {rel_y:.3})");
+        el("plot-status").set_inner_text(&format!("Plot coord: {text}"));
+        if let Some(win) = web_sys::window()
+            && let Ok(clip) = web_sys::js_sys::Reflect::get(&win.navigator(), &"clipboard".into())
+            && let Ok(write_fn) = web_sys::js_sys::Reflect::get(&clip, &"writeText".into())
+            && let Ok(func) = write_fn.dyn_into::<web_sys::js_sys::Function>()
+        {
+            let _ = func.call1(&clip, &text.into());
+        }
+    });
     click("clear-env", || {
         if !el("clear-confirm").hidden() {
             return close_clear(true);
@@ -4039,25 +6389,143 @@ pub fn mount() {
             el("state").set_inner_text("Waiting for R…");
             send(Action::ClearEnvironment {
                 session: &ui.session,
-                command: ui.history.last().map(|c| c.id),
+                command: ui.last_command,
                 count,
                 hidden,
             });
         });
         close_clear(true);
     });
+    click("global-label", || {
+        let menu = el("env-menu");
+        if !menu.hidden() {
+            return close_menu("env-menu", true);
+        }
+        UI.with_borrow(|ui| {
+            if !ui.ready || ui.debug_scope.is_some() {
+                return;
+            }
+            ui.render_env_menu();
+            menu.set_hidden(false);
+            let btn = el("global-label");
+            btn.set_attribute("aria-expanded", "true").unwrap();
+            let pane = el("environment").get_bounding_client_rect();
+            let rect = btn.get_bounding_client_rect();
+            let style = menu.style();
+            let _ = style.set_property(
+                "top",
+                &format!("{}px", (rect.bottom() - pane.top() + 2.0).max(0.0)),
+            );
+            let _ = style.set_property(
+                "left",
+                &format!("{}px", (rect.left() - pane.left()).max(4.0)),
+            );
+            if let Ok(Some(first)) = menu.query_selector("button") {
+                let _ = first.unchecked_into::<HtmlElement>().focus();
+            }
+        });
+    });
+    listen(&el("env-menu"), "click", |e: MouseEvent| {
+        let Some(target) = e
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        else {
+            return;
+        };
+        if target.closest("#env-import-item").ok().flatten().is_some() {
+            import::open();
+            return;
+        }
+        for (sel, action) in [
+            ("#env-load-ws", "load"),
+            ("#env-save-ws", "save"),
+            ("#env-gc", "gc"),
+        ] {
+            if target.closest(sel).ok().flatten().is_some() {
+                close_menu("env-menu", true);
+                UI.with_borrow(|ui| {
+                    if ui.ready && ui.debug_scope.is_none() {
+                        send(Action::Workspace {
+                            action,
+                            session: &ui.session,
+                        });
+                    }
+                });
+                return;
+            }
+        }
+        let Some(item) = target.closest("[data-env]").ok().flatten() else {
+            return;
+        };
+        let Some(name) = item.get_attribute("data-env") else {
+            return;
+        };
+        close_menu("env-menu", true);
+        UI.with_borrow_mut(|ui| {
+            if name == ".GlobalEnv" {
+                ui.active_env.clear();
+                ui.env_objects = None;
+                ui.expanded = None;
+                ui.update_env_header();
+                ui.environment();
+            } else if ui.ready {
+                ui.active_env = name.clone();
+                ui.env_objects = None;
+                ui.expanded = None;
+                ui.update_env_header();
+                el("objects").set_inner_html(&empty("box", "Loading environment…", &name));
+                send(Action::Env {
+                    session: &ui.session,
+                    name: &name,
+                });
+            }
+        });
+    });
     listen(&el("objects"), "click", |e: MouseEvent| {
-        if let Some(index) = row_index(&e, "data-index") {
+        if let Some(pin) = e
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            .and_then(|t| t.closest("[data-pin]").ok().flatten())
+            && let Some(name) = pin.get_attribute("data-pin")
+        {
+            UI.with_borrow_mut(|ui| {
+                if !ui.pinned.remove(&name) {
+                    ui.pinned.insert(name);
+                }
+                ui.environment();
+            });
+            return;
+        }
+        if let Some(frame) = row_index(&e, "data-frame") {
+            UI.with_borrow_mut(|ui| {
+                if let (Some(execution), Some(prompt)) = (ui.execution, ui.prompt) {
+                    ui.restore_frame = true;
+                    el("frame-status").set_inner_text("Loading…");
+                    send(Action::Respond {
+                        session: &ui.session,
+                        execution,
+                        prompt: Some(prompt),
+                        frame: u32::try_from(frame).ok(),
+                        answer: None,
+                        interrupt: false,
+                    });
+                }
+            });
+        } else if let Some(index) = row_index(&e, "data-index") {
             UI.with_borrow_mut(|ui| ui.view(index));
         } else if let Some(index) = row_index(&e, "data-detail") {
             UI.with_borrow(|ui| {
+                let bindings = ui.visible_bindings();
                 if ui.ready
-                    && let (Some(item), Some(command)) = (ui.objects.get(index), ui.history.last())
+                    && let Some(item) = bindings.get(index)
                 {
+                    let env = (!ui.active_env.is_empty() && ui.active_env != ".GlobalEnv")
+                        .then_some(ui.active_env.as_str());
                     send(Action::Detail {
                         session: &ui.session,
-                        command: command.id,
+                        command: ui.last_command,
                         name: &item.name,
+                        env,
                     });
                 }
             });
@@ -4068,22 +6536,41 @@ pub fn mount() {
             UI.with_borrow_mut(|ui| ui.sort_by(index));
         } else if let Some(index) = row_index(&e, "data-filter-col") {
             UI.with_borrow_mut(|ui| {
-                column_tools(true, true);
-                select_box("column").set_value(&index.to_string());
-                ui.filter_fields();
-                ui.stale = true;
-                ui.load_table();
-                focus(if field("contains").hidden() {
-                    "minimum"
-                } else {
-                    "contains"
-                });
+                if ui.filter_col == Some(index) {
+                    return ui.close_filter(true);
+                }
+                if let Some(button) = el("cells")
+                    .query_selector(&format!("[data-filter-col='{index}']"))
+                    .unwrap()
+                {
+                    ui.open_filter(Some(index), &button.unchecked_into());
+                }
             });
+        } else if let Some(td) = e
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            .and_then(|t| t.closest("td[data-col]").ok().flatten())
+        {
+            if let (Some(col), Some(row)) = (
+                td.get_attribute("data-col")
+                    .and_then(|s| s.parse::<usize>().ok()),
+                td.closest("tr[data-row]")
+                    .ok()
+                    .flatten()
+                    .and_then(|tr| tr.get_attribute("data-row"))
+                    .and_then(|s| s.parse::<usize>().ok()),
+            ) {
+                UI.with_borrow_mut(|ui| ui.select_cell(row, Some(col)));
+                focus("grid");
+            }
+        } else if let Some(row) = row_index(&e, "data-row-header") {
+            UI.with_borrow_mut(|ui| ui.select_cell(row, None));
+            focus("grid");
         }
     });
     listen(&el("grid"), "scroll", |_: web_sys::Event| grid_resized());
     listen(&el("data-filter"), "input", |_: web_sys::Event| {
-        UI.with_borrow_mut(Ui::reload_table_from_top)
+        UI.with_borrow_mut(Ui::filters_changed)
     });
     click("expand-data", || {
         let expanded = el("expand-data").get_attribute("aria-pressed");
@@ -4094,77 +6581,84 @@ pub fn mount() {
         UI.with_borrow_mut(|ui| {
             ui.filters.clear();
             ui.sort = None;
-            ui.filter_fields();
-            ui.reload_table_from_top();
+            ui.close_filter(false);
+            ui.filters_changed();
         });
         focus("data-filter");
     });
     viewer_events();
-    listen(&el("commands"), "click", |e: MouseEvent| {
-        if let Some(index) = row_index(&e, "data-index") {
-            UI.with_borrow_mut(|ui| {
-                if let Some(command) = ui.history.get(index) {
-                    if ui.cursor == ui.history.len() {
-                        ui.draft = area("input").value();
-                    }
-                    ui.cursor = index;
-                    set_input(&command.text);
-                }
-            });
-            show_console();
-        }
-    });
     click("back", || {
         UI.with_borrow_mut(|ui| ui.revisit(ui.place.saturating_sub(1)))
     });
     click("forward", || {
         UI.with_borrow_mut(|ui| ui.revisit(ui.place + 1))
     });
+    click("help-examples", || {
+        UI.with_borrow(|ui| {
+            if ui.ready && ui.help_has_examples {
+                send(Action::HelpCommand {
+                    action: "examples",
+                    session: &ui.session,
+                });
+            }
+        });
+    });
+    click("help-popout", || {
+        UI.with_borrow(|ui| {
+            if ui.help_has_page {
+                send(Action::HelpCommand {
+                    action: "popout",
+                    session: &ui.session,
+                });
+            }
+        });
+    });
     listen(&el("article"), "click", |e: MouseEvent| {
         let target = e.target().unwrap().unchecked_into::<HtmlElement>();
-        if let Some(link) = target.closest("[data-topic]").unwrap() {
+        if target.closest("[data-run-examples]").unwrap().is_some() {
+            e.prevent_default();
+            UI.with_borrow(|ui| {
+                if ui.ready && ui.help_has_examples {
+                    send(Action::HelpCommand {
+                        action: "examples",
+                        session: &ui.session,
+                    });
+                }
+            });
+        } else if let Some(link) = target.closest("[data-topic]").unwrap() {
             e.prevent_default();
             send(Action::Help {
                 topic: &link.get_attribute("data-topic").unwrap(),
                 package: link.get_attribute("data-package").as_deref(),
+                search: None,
+                vignette: None,
+            });
+        } else if let Some(link) = target.closest("[data-vignette]").unwrap() {
+            e.prevent_default();
+            send(Action::Help {
+                topic: "",
+                package: link.get_attribute("data-package").as_deref(),
+                search: None,
+                vignette: link.get_attribute("data-vignette").as_deref(),
+            });
+        } else if let Some(btn) = target.closest("[data-search]").unwrap() {
+            e.prevent_default();
+            send(Action::Help {
+                topic: "",
+                package: None,
+                search: btn.get_attribute("data-search").as_deref(),
+                vignette: None,
             });
         }
     });
     click("retry-packages", || UI.with_borrow_mut(Ui::load_packages));
-    listen(&el("library"), "click", |e: MouseEvent| {
-        if let Some(index) = row_index(&e, "data-package") {
-            UI.with_borrow_mut(|ui| ui.toggle_package(index));
-        } else if let Some(index) = row_index(&e, "data-index") {
-            UI.with_borrow(|ui| {
-                send(Action::Help {
-                    topic: "",
-                    package: ui.packages.get(index).map(|package| package.name.as_str()),
-                })
-            });
-        }
-    });
+    packages::mount();
+    import::mount();
+    connections::mount();
+    profile::mount();
+    visual::mount();
     listen(&el("package-filter"), "input", |_: web_sys::Event| {
         UI.with_borrow(Ui::library)
-    });
-    listen(&el("debug-frame"), "change", |_: web_sys::Event| {
-        UI.with_borrow_mut(|ui| {
-            let picker = select_box("debug-frame");
-            if let (Some(execution), Some(prompt), Ok(frame)) =
-                (ui.execution, ui.prompt, picker.value().parse())
-            {
-                ui.restore_frame = true;
-                picker.set_disabled(true);
-                el("frame-status").set_inner_text("Loading…");
-                send(Action::Respond {
-                    session: &ui.session,
-                    execution,
-                    prompt: Some(prompt),
-                    frame: Some(frame),
-                    answer: None,
-                    interrupt: false,
-                });
-            }
-        });
     });
     listen(&el("filter"), "input", |_: web_sys::Event| {
         UI.with_borrow(Ui::environment)
@@ -4177,6 +6671,8 @@ pub fn mount() {
     find::mount();
     report::mount();
     build::mount();
+    history::mount();
+    jobs::mount();
     export::mount();
     listen(&el("input"), "input", |_: web_sys::Event| {
         let session = el("session");
@@ -4185,13 +6681,7 @@ pub fn mount() {
     // Chromium spins a focused number field on wheel; values are typed, never scrolled (design.md).
     let fields = document.query_selector_all("input[type=number]").unwrap();
     for i in 0..fields.length() {
-        let field: HtmlElement = fields.get(i).unwrap().unchecked_into();
-        let document = document.clone();
-        listen(&field.clone(), "wheel", move |e: web_sys::Event| {
-            if document.active_element().as_ref() == Some(&*field) {
-                e.prevent_default();
-            }
-        });
+        prevent_number_wheel(&fields.get(i).unwrap());
     }
     // Capture, because the terminal handles keys at its own text area before they bubble,
     // and pane shortcuts must not reach the shell or VS Code from there.
@@ -4230,10 +6720,60 @@ pub fn mount() {
             if outside("chunk-options", "chunk-gears") {
                 options::close(true);
             }
+            if outside("filter-form", "add-filter")
+                && !node
+                    .as_ref()
+                    .and_then(|node| node.dyn_ref::<web_sys::Element>())
+                    .is_some_and(|e| e.closest("[data-filter-col]").unwrap().is_some())
+            {
+                // Moving focus can come from code that already holds the state.
+                UI.with(|ui| {
+                    if let Ok(mut ui) = ui.try_borrow_mut() {
+                        ui.close_filter(false);
+                    }
+                });
+            }
             if outside("restart-confirm", "restart") {
                 close_restart(false);
+            }
+            if outside("build-install-confirm", "build-install") {
+                build::close_confirm(false);
+            }
+            if outside("history-clear-confirm", "history-clear") {
+                history::close_clear(false);
+            }
+            if outside("job-form", "job-start") {
+                jobs::close_form(false);
+            }
+            if outside("job-import-confirm", "job-import") {
+                jobs::close_import(false);
+            }
+            if outside("pkg-install-form", "pkg-install") {
+                packages::close_install(false);
+            }
+            if outside("pkg-update-form", "pkg-update") {
+                packages::close_update(false);
+            }
+            if outside("import-form", "import-data") {
+                import::close(false);
+            }
+            if outside("conn-form", "conn-new") {
+                connections::close_form(false);
+            }
+            if !el("pkg-remove-confirm").hidden()
+                && !node.as_ref().is_some_and(|n| {
+                    el("pkg-remove-confirm").contains(Some(n))
+                        || n.dyn_ref::<web_sys::Element>()
+                            .and_then(|e| e.closest("[data-remove]").ok().flatten())
+                            .is_some()
+                })
+            {
+                packages::close_remove(false);
             }
         });
     }
     splitters();
+    if view_mode() == ViewMode::Data {
+        show_grid();
+    }
 }

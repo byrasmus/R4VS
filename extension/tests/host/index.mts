@@ -1,18 +1,35 @@
 import * as vscode from 'vscode';
+import {
+  activeTextFile,
+  apart,
+  isPane,
+  panesReady,
+  tabsOf,
+  sessionStatus as status,
+  until,
+  waitForStatus,
+  type Json
+} from './tools.mts';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import {tmpdir} from 'node:os';
 import {createRequire} from 'node:module';
 
-// Replies and messages are parsed JSON. The assertions check their shape.
-type Json = any;
 // The tests reach into private state of the same modules the extension runs, so they stay untyped.
 // VS Code loads this file with require, which rules out a top-level await.
 const require = createRequire(import.meta.url);
-const {Workbench}: Json = require('../../out/workbench.js');
-const {DocumentPreview}: Json = require('../../out/preview.js');
-const {reopenStartupFiles}: Json = require('../../out/extension.js');
+const {Workbench, importTarget, fileState}: Json = require('../../out/workbench.js');
+const {fileTab}: Json = require('../../out/panes.js');
+const {Build}: Json = require('../../out/build.js');
+const {BusyError}: Json = require('../../out/reply.js');
+const {DocumentPreview, frontMatter, parseParameterFields}: Json = require('../../out/preview.js');
+const {reopenStartupFiles, verifyPathInsideFolder}: Json = require('../../out/extension.js');
+const fs = require('node:fs');
 const invoke = async (...args: Parameters<typeof vscode.lm.invokeTool>): Promise<Json> => vscode.lm.invokeTool(...args);
+// The real panes belong to the workbench of the extension. One made here must not move them.
+const Trial: Json = class extends Workbench {
+  panes = {show: async () => {}, focusFiles: async () => {}, describeConsole: () => {}};
+};
 
 export async function run() {
   // R4VS hides the breadcrumbs bar by default, and a user's explicit choice still wins.
@@ -54,20 +71,26 @@ export async function run() {
       'r4vs_clear_plots',
       'r4vs_debug',
       'r4vs_execute',
+      'r4vs_export_data',
       'r4vs_export_plot',
+      'r4vs_import_data',
       'r4vs_inspect',
+      'r4vs_job',
+      'r4vs_packages',
+      'r4vs_profile',
       'r4vs_remove_plot',
       'r4vs_restart_session',
       'r4vs_session_status',
-      'r4vs_shiny'
+      'r4vs_shiny',
+      'r4vs_source_action'
     ],
     'Check test profile, R and jsonlite. Discovered tools: ' + JSON.stringify(names)
   );
-  const status = async () => {
-    const result = await invoke('r4vs_session_status', {input: {}, toolInvocationToken: undefined});
-    return JSON.parse(result.content[0].value);
-  };
-  const {session, busy, workingDirectory, directoryChoices} = await status();
+  // R can be ready before the script's page has told which file the user is in.
+  const {session, busy, workingDirectory, directoryChoices} = await waitForStatus(
+    ({directoryChoices}) => directoryChoices?.source,
+    'The script did not become the active Source'
+  );
   assert.match(session, /^[0-9a-f]{32}$/);
   // Copilot sees where R stands while the Console is shared. Without a workspace R starts in the
   // script's folder, spelled like R's own paths, and the bar offers that folder for both choices.
@@ -131,6 +154,15 @@ export async function run() {
   const userSettings = editor.document.uri;
   if (editor.document.isDirty) await editor.document.save();
   await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
+  const fixtureActive = () => {
+    const input = fileTab()?.input;
+    return (
+      input instanceof vscode.TabInputCustom &&
+      input.viewType === 'r4vs.workbench' &&
+      input.uri.toString() === vscode.Uri.file(fixture).toString()
+    );
+  };
+  await until(fixtureActive, 'closing shortcut settings returns to the original R script');
   const inspect = (input: Json) => invoke('r4vs_inspect', {input: {session, ...input}, toolInvocationToken: undefined});
   const control = (action: string, revision: Json) =>
     invoke('r4vs_shiny', {
@@ -145,19 +177,18 @@ export async function run() {
   assert.equal(build.package, undefined);
   const runBuild = (action: string, revision: Json) =>
     invoke('r4vs_build', {input: {session, action, revision}, toolInvocationToken: undefined});
-  await assert.rejects(runBuild('test', build.revision), /Refresh session status/);
+  for (const action of ['install', 'cleanInstall', 'sourcePackage', 'binaryPackage', 'test'])
+    await assert.rejects(runBuild(action, build.revision), /Refresh session status/);
   await assert.rejects(runBuild('log', build.revision + 1), /Refresh session status/);
   await assert.rejects(inspect({surface: 'source', source: 1, revision}), /changed Source selection/);
   await assert.rejects(inspect({surface: 'source', feedback: 99999, fixDelimiter: true, revision}), /feedback changed/);
   const report = vscode.Uri.file(path.join(path.dirname(fixture), 'report.qmd'));
   await vscode.commands.executeCommand('vscode.open', report, {preview: false});
   assert.equal((vscode.window.tabGroups.activeTabGroup.activeTab!.input as Json).viewType, 'r4vs.workbench');
-  const deadline = Date.now() + 15000;
-  let preview;
-  do {
-    preview = (await status()).preview;
-    assert.ok(Date.now() < deadline, 'Missing completed preview in native status');
-  } while (!preview?.job || preview.running);
+  const waitForPreview = async (check: (preview: Json) => boolean, message: string, timeoutMs = 15000) =>
+    (await waitForStatus(s => s.preview && check(s.preview), message, timeoutMs)).preview;
+  const completed = (p: Json) => p.job && !p.running;
+  const preview = await waitForPreview(completed, 'Missing completed preview in native status');
   assert.equal(preview.kind, 'draft');
   assert.equal(preview.artifact, preview.job);
   assert.equal(preview.artifactVersion, preview.version);
@@ -167,7 +198,7 @@ export async function run() {
   const reportText = reportDoc.getText().replaceAll('\r\n', '\n');
   const bodyStart = reportText.indexOf('\n', reportText.indexOf('```{r')) + 1;
   const bodyEnd = reportText.indexOf('```', bodyStart);
-  const chunks = new Workbench(vscode.Uri.file(path.resolve(import.meta.dirname, '../..')), () => true);
+  const chunks = new Trial(vscode.Uri.file(path.resolve(import.meta.dirname, '../..')), () => true);
   const caret: Json = {active: true, visible: true};
   const wholeChunk = {version: reportDoc.version, start: bodyStart, end: bodyEnd, chunk: true, whole: true};
   chunks.panels.set(caret, reportDoc);
@@ -273,7 +304,7 @@ export async function run() {
   assert.equal(chunks.currentChunk(), undefined, 'an edited report needs a fresh target');
   // The caret is lines only, and only for the document as it is now.
   assert.equal(chunks.caret, undefined);
-  chunks.setPlace(caret, {version: reportDoc.version, line: 2, part: [1, 3]});
+  chunks.setPlace(caret, {offset: 0, version: reportDoc.version, line: 2, part: [1, 3]});
   assert.deepEqual(chunks.caret, {
     // This report lies outside the project folder, so its path stays private.
     document: path.basename(report.fsPath),
@@ -282,10 +313,16 @@ export async function run() {
     line: 2,
     part: {firstLine: 1, lastLine: 3}
   });
-  assert.throws(() => chunks.setPlace(caret, {version: reportDoc.version, line: 9e6}), /Invalid Source position/);
-  assert.throws(() => chunks.setPlace(caret, {version: reportDoc.version, line: 5, part: [1, 3]}), /Invalid/);
+  assert.throws(
+    () => chunks.setPlace(caret, {offset: 0, version: reportDoc.version, line: 9e6}),
+    /Invalid Source position/
+  );
+  assert.throws(
+    () => chunks.setPlace(caret, {offset: 0, version: reportDoc.version, line: 5, part: [1, 3]}),
+    /Invalid/
+  );
   assert.equal(chunks.caret, undefined, 'a refused position leaves no older one');
-  chunks.setPlace(caret, {version: reportDoc.version, line: 2});
+  chunks.setPlace(caret, {offset: 0, version: reportDoc.version, line: 2});
   assert.equal(chunks.caret.line, 2);
   chunks.panels.set(caret, {uri: reportDoc.uri, version: reportDoc.version + 1, lineCount: 9});
   assert.equal(chunks.caret, undefined, 'an edit expires the position');
@@ -305,7 +342,11 @@ export async function run() {
     );
   } finally {
     await settings.update('rPath', undefined, vscode.ConfigurationTarget.Global);
-    await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
+    // Close precisely the invalidated report, even if a pane now has the focus.
+    const reports = tabsOf(report, vscode.TabInputCustom);
+    assert.equal(reports.length, 1);
+    assert.ok(await vscode.window.tabGroups.close(reports, true));
+    await until(() => !tabsOf(report, vscode.TabInputCustom).length, 'Report did not close');
   }
   const runSelection = (input: Json) =>
     invoke('r4vs_execute', {
@@ -327,9 +368,9 @@ export async function run() {
   }
   assert.equal((await status()).revision, revision, 'a stale chunk is never dispatched');
   // Exercise history and the native image part locally, without a model or a consent prompt.
-  const ui = new Workbench(vscode.Uri.file(path.resolve(import.meta.dirname, '../..')));
+  const ui = new Trial(vscode.Uri.file(path.resolve(import.meta.dirname, '../..')), () => true);
   let pending = Promise.withResolvers<Json>();
-  const viewer = new Workbench(
+  const viewer = new Trial(
     ui.root,
     () => true,
     undefined,
@@ -346,7 +387,7 @@ export async function run() {
     viewer.panels.set(panel, source);
     // Hold an interrupt acknowledgement until the next real prompt could have crossed it.
     const receipt = Promise.withResolvers<Json>();
-    const trial = new Workbench(
+    const trial = new Trial(
       ui.root,
       () => true,
       undefined,
@@ -397,9 +438,10 @@ export async function run() {
     assert.ok(trial.callback(owner, {id: 6, running: true}));
     const scope = {
       frames: [
-        {name: 'g', line: 1},
-        {name: 'f', line: null}
+        {name: 'g', path: source.uri.toString(), line: 1, end: 1},
+        {name: 'f', path: null, line: null, end: null}
       ],
+      here: {start: 1, text: source.lineAt(0).text},
       frame: 1,
       objects: []
     };
@@ -449,7 +491,42 @@ export async function run() {
     assert.equal(trial.debugStop.output, 'værdi');
     assert.throws(() => currentStop.send('n'), /moved/);
     trial.endCallback(6);
-    const sourceOwner = {...owner, sourceVersion: source.version};
+    // The paused function can live outside the submitting editor.
+    // Let the editor own the document. openTextDocument can retain it after tab close.
+    await vscode.commands.executeCommand('workbench.action.files.newUntitledFile');
+    await until(() => vscode.window.activeTextEditor?.document.isUntitled, 'a new editor opens');
+    const callee = vscode.window.activeTextEditor!.document;
+    const calleeTab = vscode.window.tabGroups.activeTabGroup.activeTab!;
+    assert.equal((calleeTab.input as vscode.TabInputText).uri.toString(), callee.uri.toString());
+    const otherScope = {
+      ...scope,
+      frames: [{...scope.frames[0], path: callee.uri.toString()}],
+      here: {start: 1, text: callee.getText()}
+    };
+    assert.ok(trial.callback(owner, {id: 8, running: true}));
+    assert.ok(
+      trial.callback(owner, {id: 8, prompt: 1, kind: 'debug', question: 'Browse[1]>', segment: '', scope: otherScope})
+    );
+    await focused(panel);
+    const initialStop = trial.debugStop;
+    assert.equal(initialStop.sourceChanged, false);
+    assert.ok(await vscode.window.tabGroups.close(calleeTab));
+    await until(() => callee.isClosed, 'the paused document closes');
+    const reopened = await vscode.workspace.openTextDocument(callee.uri);
+    assert.notEqual(reopened, callee);
+    assert.equal(reopened.version, callee.version);
+    await focused(panel);
+    assert.throws(() => initialStop.send('n'), /moved/);
+    const otherStop = trial.debugStop;
+    assert.equal(otherStop.sourceChanged, false);
+    const changeCallee = new vscode.WorkspaceEdit();
+    changeCallee.insert(reopened.uri, new vscode.Position(0, 0), '#');
+    assert.ok(await vscode.workspace.applyEdit(changeCallee));
+    await focused(panel);
+    assert.equal(trial.debugStop.sourceChanged, true);
+    assert.throws(() => otherStop.send('n'), /moved/);
+    trial.endCallback(8);
+    const sourceOwner = {...owner, fromSource: true};
     assert.ok(trial.callback(sourceOwner, {id: 7, running: true}));
     assert.ok(
       trial.callback(sourceOwner, {id: 7, prompt: 1, kind: 'debug', question: 'Browse[1]>', segment: '42', scope})
@@ -457,15 +534,17 @@ export async function run() {
     await focused(panel);
     const beforeEdit = trial.debugStop;
     assert.equal(beforeEdit.sourceChanged, false);
-    assert.equal(trial.panelState(panel).request.scope.sourceVersion, source.version);
-    const edit = trial.editSource(source, new vscode.Range(0, 0, 0, 1), '#', panel);
+    // The document that holds the paused code marks its line while the text is the same.
+    assert.deepEqual(trial.panelState(panel).stopped, [1, 1, 7, 1]);
+    const edit = trial.editSource(source, new vscode.Range(0, 2, 0, 3), 'F', panel);
     assert.equal(trial.debugStop, undefined);
     assert.throws(() => beforeEdit.send('n'), /moved/);
     assert.ok(await edit);
     await focused(panel);
     const selectedStop = trial.debugStop;
     assert.equal(selectedStop.sourceChanged, true);
-    assert.equal(selectedStop.sourceVersion, beforeEdit.sourceVersion);
+    assert.equal(trial.panelState(panel).stopped, undefined);
+    assert.equal(trial.panelState(panel).request.scope.sourceChanged, true);
     assert.notEqual(beforeEdit.stop, selectedStop.stop);
     assert.equal(selectedStop.output, '42');
     const surfaces = settings.inspect('sharedSurfaces')!.globalValue;
@@ -478,7 +557,7 @@ export async function run() {
       trial.endCallback(7);
     }
     // Clear Environment runs only on the exact, complete Environment the user confirmed.
-    const clear = new Workbench(ui.root, () => true);
+    const clear = new Trial(ui.root, () => true);
     clear.panels.set(panel, source);
     clear.status('ready', '', session);
     const listed = {type: 'command', id: 9, origin: 'user', text: 'a <- 1', started: '', status: 'running'};
@@ -503,7 +582,7 @@ export async function run() {
     clear.status('busy', 'R', session);
     assert.throws(() => clear.clearCode(confirmed, panel, source), /Nothing was removed/);
     // The Console bar sets the working directory with a visible setwd() for the selected session only.
-    const folders = new Workbench(ui.root, () => true);
+    const folders = new Trial(ui.root, () => true);
     folders.panels.set(panel, source);
     folders.status('ready', '', session);
     folders.setDirectory('C:/R', 'C:/Users/Ana');
@@ -538,37 +617,144 @@ export async function run() {
     } finally {
       await vscode.workspace.fs.delete(named);
     }
-    // A saved file opens as its own tab in the script's column, keeps one tab and lets go on close.
-    const shower = new Workbench(ui.root, () => true);
-    const script = vscode.window.createWebviewPanel('r4vs.data', 'script', vscode.ViewColumn.One);
-    shower.panels.set(script, source);
-    const saved = vscode.Uri.file(path.join(tmpdir(), `r4vs-host-${process.pid}.png`));
-    await vscode.workspace.fs.writeFile(saved, Buffer.from('89504e470d0a1a0a', 'hex'));
+    // A view gets what happened before it loaded, in order, and errors show even when the Console is hidden.
+    const views = new Trial(ui.root, () => true) as Json;
+    views.build = {message: () => ({type: 'build'})};
+    views.jobs = {message: () => ({type: 'jobs', revision: 1, available: true, items: []})};
+    const fakeView = (visible: boolean) => {
+      const sent: Json[] = [];
+      let receive: (message: Json) => Promise<void> = async () => {};
+      const nothing = {dispose() {}};
+      const webview = {
+        cspSource: 'test',
+        asWebviewUri: (uri: vscode.Uri) => uri,
+        postMessage: async (message: Json) => sent.push(message),
+        onDidReceiveMessage: (listener: typeof receive) => ((receive = listener), nothing)
+      };
+      return {
+        sent,
+        visible,
+        webview,
+        viewType: 'r4vs.pane',
+        onDidDispose: () => nothing,
+        onDidChangeViewState: () => nothing,
+        receive: (message: Json) => receive(message)
+      };
+    };
+    views.panes.show = async () => {};
+    const help = fakeView(true);
+    views.connectPane('help', help);
+    await views.routeTo('help');
+    await views.deliver('help', {type: 'help', topic: 'mean'});
+    assert.deepEqual(help.sent, [], 'nothing reaches a view that is still loading');
+    await help.receive({type: 'ready'});
+    const late: Json[] = (help.sent as Json[]).filter(({type}) => type === 'route' || type === 'help');
+    assert.equal(late[0]?.type, 'route');
+    assert.deepEqual(
+      late.filter(({type}) => type === 'help').map(({topic}) => topic),
+      ['mean']
+    );
+    assert.equal(late.at(-1)?.type, 'help', 'what happened comes after the pane it belongs to');
+    const viewerPane = fakeView(true);
+    views.connectPane('viewer', viewerPane);
+    await viewerPane.receive({type: 'ready'});
+    // Only another report sends its page again, not each change of a tab.
+    const published: boolean[] = [];
+    const page = {publishTo: (_web: Json, whole: boolean) => published.push(whole)};
+    let shown: Json = page;
+    Object.defineProperty(views, 'report', {get: () => shown});
+    for (const report of [page, page, undefined, page]) {
+      shown = report;
+      views.syncViewer();
+    }
+    assert.deepEqual(published, [true, false, true]);
+    const hiddenConsole = fakeView(false);
+    views.connectPane('console', hiddenConsole);
+    await hiddenConsole.receive({type: 'ready'});
+    const showError = vscode.window.showErrorMessage;
+    const shownErrors: string[] = [];
+    (vscode.window as Json).showErrorMessage = async (text: string) => void shownErrors.push(text);
     try {
-      const fileTabs = () =>
-        vscode.window.tabGroups.all
-          .flatMap(group => group.tabs)
-          .filter(tab => tab.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith('r4vs.file'));
-      // Tab groups update after the panel opens or closes.
-      const tabs = (count: number) =>
-        new Promise<vscode.Tab[]>(resolve => {
-          const check = () => fileTabs().length === count && (watch.dispose(), resolve(fileTabs()));
-          const watch = vscode.window.tabGroups.onDidChangeTabs(check);
-          check();
-        });
-      shower.showFile(saved, source);
-      assert.deepEqual(
-        (await tabs(1)).map((tab: Json) => [tab.label, tab.group.viewColumn]),
-        [[path.basename(saved.fsPath), script.viewColumn]]
-      );
-      shower.showFile(saved, source);
-      assert.equal(fileTabs().length, 1, 'opening the file again reuses its tab');
-      assert.throws(() => shower.showFile(vscode.Uri.file('notes.txt'), source), /PNG, JPEG, SVG, PDF and TIFF/);
-      [...shower.fileViews.keys()][0].dispose();
-      assert.equal(shower.fileViews.size, 0);
-      await tabs(0);
+      await hiddenConsole.receive({type: 'setDirectory', target: 'project', session: 'old'});
+      assert.equal(shownErrors.length, 1, 'a hidden Console leaves the error to VS Code');
+      hiddenConsole.visible = true;
+      await hiddenConsole.receive({type: 'setDirectory', target: 'project', session: 'old'});
+      assert.equal(shownErrors.length, 1);
+      assert.match(hiddenConsole.sent.at(-1).text, /session changed/);
     } finally {
-      script.dispose();
+      (vscode.window as Json).showErrorMessage = showError;
+    }
+    // A replacement can have the same size and timestamp as an approved file.
+    const files = fs.mkdtempSync(path.join(tmpdir(), 'r4vs-approval-'));
+    try {
+      const file = vscode.Uri.file(path.join(files, 'data.csv'));
+      assert.equal(await fileState(file), undefined);
+      fs.writeFileSync(file.fsPath, 'x\n1\n');
+      const original = fs.statSync(file.fsPath);
+      const state = await fileState(file);
+      const target = importTarget(file, {path: file.fsPath}, 'preview');
+      target.verify();
+      fs.renameSync(file.fsPath, path.join(files, 'old.csv'));
+      fs.writeFileSync(file.fsPath, 'x\n2\n');
+      fs.utimesSync(file.fsPath, original.atime, original.mtime);
+      assert.notDeepEqual(await fileState(file), state);
+      assert.throws(target.verify, /Dataset changed/);
+      assert.throws(() => importTarget(file, {path: file.fsPath, colTypes: {x: 'bad'}}), /Invalid column type/);
+      importTarget(file, {path: file.fsPath}).verify();
+
+      // A file can appear between choosing a new name and receiving the Console turn.
+      const workspace = vscode.Uri.file(path.join(files, 'objects.RData'));
+      const {showSaveDialog, showOpenDialog} = vscode.window;
+      const writer = new Trial(
+        ui.root,
+        () => true,
+        undefined,
+        async (...args: Json[]) => {
+          fs.writeFileSync(workspace.fsPath, 'new file', {flag: 'wx'});
+          args[5]();
+          assert.fail('A changed destination must never reach R');
+        }
+      );
+      writer.state = {session, phase: 'ready'};
+      try {
+        (vscode.window as Json).showSaveDialog = async () => workspace;
+        await assert.rejects(writer.workspaceFile('save', session), /file changed/);
+        assert.equal(fs.readFileSync(workspace.fsPath, 'utf8'), 'new file');
+        (vscode.window as Json).showOpenDialog = async () => {
+          writer.invalidateApprovals();
+          return [workspace];
+        };
+        writer.run = async (...args: Json[]) => args[5]();
+        await assert.rejects(writer.workspaceFile('load', session), /Environment changed/);
+      } finally {
+        Object.assign(vscode.window, {showSaveDialog, showOpenDialog});
+      }
+    } finally {
+      fs.rmSync(files, {recursive: true, force: true});
+    }
+    // Saved plot files open in VS Code. Other URIs are refused.
+    const shower = new Trial(ui.root, () => true);
+    const saved = vscode.Uri.file(path.join(tmpdir(), `r4vs-host-${process.pid}.png`));
+    await vscode.workspace.fs.writeFile(
+      saved,
+      Buffer.from(
+        '89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c4944415408d763f8ffff3f0005fe02fea7d6cc5b0000000049454e44ae426082',
+        'hex'
+      )
+    );
+    const savedTabs = () =>
+      vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => tab.label === path.basename(saved.fsPath));
+    try {
+      await shower.showFile(saved);
+      assert.equal(savedTabs().length, 1, 'VS Code natively opens the saved PNG image tab');
+      await shower.showFile(saved);
+      assert.equal(savedTabs().length, 1, 'opening the file again reuses VS Code tab');
+      const pdf = vscode.extensions.all.some(({id}) => id === 'vscode.pdf-preview');
+      assert.equal(shower.staysInCode(vscode.Uri.file('plot.pdf')), pdf, 'VS Code names its own PDF viewer');
+      assert.equal(shower.staysInCode(vscode.Uri.file('plot.tiff')), false);
+      await assert.rejects(() => shower.showFile(vscode.Uri.parse('https://example.com/plot.pdf')), /workspace host/);
+    } finally {
+      for (const tab of savedTabs()) await vscode.window.tabGroups.close(tab, true);
       await vscode.workspace.fs.delete(saved);
     }
     const range = {version: source.version, start: prefix.length, end: prefix.length + code.length};
@@ -656,7 +842,7 @@ export async function run() {
   ui.update(
     {
       objects: [
-        {name: 'model', kind: 'lm'},
+        {name: 'model', kind: 'lm', model: true},
         {name: 'x', kind: 'integer', length: 1, sample: '42'}
       ],
       count: 3
@@ -751,7 +937,7 @@ export async function run() {
     // An earlier page of a run has no image until it is drawn. Sharing draws it first.
     const renders: Json[] = [];
     let draw = Promise.withResolvers<Json>();
-    const pages = new Workbench(
+    const pages = new Trial(
       ui.root,
       () => true,
       undefined,
@@ -767,7 +953,7 @@ export async function run() {
     );
     await assert.rejects(pages.inspectPlot('previous', false, allowed), /Open Plots to draw this page/);
     assert.equal(pages.plotTarget().page, 2, 'a refused share keeps the selection');
-    const pagePanel = vscode.window.createWebviewPanel('r4vs.data', 'Plots: test', vscode.ViewColumn.Beside);
+    const pagePanel = vscode.window.createWebviewPanel('r4vs.data', 'Plots: test', vscode.ViewColumn.One);
     try {
       pages.panels.set(pagePanel, await vscode.workspace.openTextDocument({content: 'plot(1)'}));
       const shared = pages.inspectPlot('previous', false, allowed);
@@ -880,7 +1066,7 @@ export async function run() {
       const removing = pages.removePlots('selected', pages.plotId, 'user', () => failedRemoval.promise);
       draw = Promise.withResolvers<Json>();
       pages.resizePlot('zoom', size);
-      draw.reject(new Error('R is busy'));
+      draw.reject(new BusyError('R is busy'));
       await new Promise(resolve => setImmediate(resolve));
       draw = Promise.withResolvers<Json>();
       failedRemoval.reject(new Error('Removal refused'));
@@ -954,36 +1140,46 @@ export async function run() {
       draw.resolve({image: Buffer.from('retry'), render: size});
       await new Promise(resolve => setImmediate(resolve));
       assert.equal(displayed.at(-1), 'retry');
+      // An unusable zoom size does not block the requested export preview.
+      const badZoom = Promise.withResolvers<Json>();
+      draw = badZoom;
+      pages.resizePlot('zoom', {...size, width: 1});
+      draw = Promise.withResolvers<Json>();
+      pages.resizePlot('preview', size);
+      badZoom.reject(new Error('Figure margins too large'));
+      draw.resolve({image: Buffer.from('export preview'), render: size});
+      await until(() => !pages.rendering, 'the remaining view settles after a failed zoom');
+      assert.equal(pages.viewMessage('preview').png.toString(), 'export preview');
+      assert.equal(pages.viewMessage('zoom').stale, true);
     } finally {
       pagePanel.dispose();
       // Status requires the workbench. VS Code may have shown an edited draft in front of it.
       await vscode.commands.executeCommand('workbench.action.focusFirstEditorGroup');
       await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(fixture));
       // The active tab is reported after the panel closes.
-      const settled = Date.now() + 5000;
-      while ((vscode.window.tabGroups.activeTabGroup.activeTab?.input as Json)?.viewType !== 'r4vs.workbench') {
-        assert.ok(Date.now() < settled, 'The workbench tab did not become active');
-        await new Promise(resolve => setImmediate(resolve));
-      }
+      await until(
+        () => (vscode.window.tabGroups.activeTabGroup.activeTab?.input as Json)?.viewType === 'r4vs.workbench',
+        'The workbench tab did not become active',
+        5000
+      );
     }
     // Both origins remove a real recording. Close the submitting panel before R replies.
     const script = await vscode.workspace.openTextDocument(vscode.Uri.file(fixture));
     const created = await live.run('plot(1); plot(2)', script, session);
     const settledPlots = async () => {
-      const deadline = Date.now() + 10000;
-      while (live.rendering) {
-        assert.ok(Date.now() < deadline, 'Plot rendering did not settle');
-        await new Promise(resolve => setImmediate(resolve));
-      }
+      await until(() => !live.rendering, 'Plot rendering did not settle', 10000);
       return status();
     };
     const pair = await settledPlots();
     assert.equal(pair.total, 2);
     const sender = vscode.window.createWebviewPanel('r4vs.data', 'Removal test', {
-      viewColumn: vscode.ViewColumn.Beside,
+      viewColumn: vscode.ViewColumn.One,
       preserveFocus: true
     });
     live.panels.set(sender, script);
+    // A removal waits for a drawing, and a sender that closes during that wait is refused.
+    await new Promise(resolve => setImmediate(resolve));
+    await until(() => !live.rendering, 'the Plots pane is drawn');
     const removed = live.removePlots('selected', pair.plot, 'user', (query: Json) =>
       live.run(query, script, session, sender)
     );
@@ -992,20 +1188,13 @@ export async function run() {
     await removed;
     const remaining = await settledPlots();
     assert.equal(remaining.total, 1);
-    // Plots can start a redraw at any moment, and a busy R refuses without queueing anything.
-    const remove = async (plot: number) => {
-      const deadline = Date.now() + 10000;
-      for (;;) {
-        try {
-          return await invoke('r4vs_remove_plot', {input: {session, plot}, toolInvocationToken: undefined});
-        } catch (error) {
-          if (!/R is busy/.test(String(error)) || Date.now() > deadline) throw error;
-          await settledPlots();
-        }
-      }
-    };
+    // Removal waits behind an in-flight background read (such as a plot redraw) instead of failing busy.
+    const remove = (plot: number) =>
+      invoke('r4vs_remove_plot', {input: {session, plot}, toolInvocationToken: undefined});
     await assert.rejects(remove(pair.plot), /changed plot/);
-    await remove(remaining.plot);
+    const bgReads = Array.from({length: 4}, () => live.run({help: {topic: 'mean', package: 'base'}}, script, session));
+    const removedAgent = remove(remaining.plot);
+    await Promise.all([...bgReads, removedAgent]);
     const empty = await status();
     assert.equal(empty.session, session);
     assert.equal(empty.plot, undefined);
@@ -1073,19 +1262,134 @@ export async function run() {
     await settings.update('sharedSurfaces', undefined, vscode.ConfigurationTarget.Global);
   }
   await assert.rejects(Promise.resolve(vscode.commands.executeCommand('r4vs.start')), /already running/);
+  // DBI distinguishes identifiers that differ only by whitespace.
+  const dbCode = async (code: string) => {
+    const reply = await invoke('r4vs_execute', {
+      input: {session, revision: (await status()).revision, code},
+      toolInvocationToken: undefined
+    });
+    assert.ifError(JSON.parse(reply.content[0].value).error);
+  };
+  await dbCode('` db ` <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")');
+  try {
+    await dbCode(
+      'DBI::dbWriteTable(` db `, " t ", data.frame(exact = 1)); DBI::dbWriteTable(` db `, "t", data.frame(other = 2))'
+    );
+    const fields = await inspect({
+      surface: 'connections',
+      revision: (await status()).revision,
+      connection: {action: 'fields', name: ' db ', table: ' t '}
+    });
+    assert.deepEqual(JSON.parse(fields.content[0].value).fields, ['exact']);
+    const gate = fs.mkdtempSync(path.join(tmpdir(), 'r4vs-driver-'));
+    const started = path.join(gate, 'started');
+    const resume = path.join(gate, 'resume');
+    try {
+      await dbCode(`
+        methods::setClass("ReviewConnection", contains = "DBIConnection")
+        methods::setMethod(DBI::dbIsValid, "ReviewConnection", function(dbObj, ...) TRUE)
+        methods::setMethod(DBI::dbListTables, "ReviewConnection", function(conn, ...) {
+          file.create(${JSON.stringify(started)})
+          deadline <- Sys.time() + 30
+          while (!file.exists(${JSON.stringify(resume)}) && Sys.time() < deadline) Sys.sleep(0.01)
+          stop("PRIVATE_DRIVER_SENTINEL")
+        })
+        private_con <- methods::new("ReviewConnection")`);
+      const request = {
+        surface: 'connections',
+        revision: (await status()).revision,
+        connection: {action: 'tables', name: 'private_con'}
+      };
+      const withheld = (error: Error) => {
+        assert.doesNotMatch(error.message, /PRIVATE_DRIVER_SENTINEL/);
+        assert.match(error.message, /R could not complete this query/);
+        return true;
+      };
+      const pending = assert.rejects(inspect(request), withheld);
+      try {
+        await until(() => fs.existsSync(started), 'The driver did not start');
+        await settings.update('sharedSurfaces', [], vscode.ConfigurationTarget.Global);
+      } finally {
+        fs.writeFileSync(resume, '');
+      }
+      await pending;
+      await settings.update('sharedSurfaces', shared, vscode.ConfigurationTarget.Global);
+      request.revision = (await status()).revision;
+      await assert.rejects(inspect(request), withheld);
+    } finally {
+      await settings.update('sharedSurfaces', shared, vscode.ConfigurationTarget.Global);
+      fs.rmSync(gate, {recursive: true, force: true});
+    }
+    await dbCode('rm(private_con)');
+  } finally {
+    await dbCode('DBI::dbDisconnect(` db `); rm(` db `)');
+  }
+  // Two preparations cannot attach a replacement file to the first advertised revision.
+  const {IsolatedApp} = require('../../out/shiny.js');
+  const tempApp = fs.mkdtempSync(path.join(tmpdir(), 'r4vs-app-'));
+  const subscriptions: vscode.Disposable[] = [];
+  try {
+    const uri = vscode.Uri.file(path.join(tempApp, 'app.R'));
+    fs.writeFileSync(uri.fsPath, 'invisible(1)');
+    const selected = await vscode.workspace.openTextDocument(uri);
+    const isolated = new IsolatedApp(
+      {subscriptions},
+      () => uri,
+      'Shiny',
+      async () => {}
+    );
+    const advertised = isolated.status();
+    assert.equal(isolated.target('start', advertised.revision), selected);
+    fs.writeFileSync(uri.fsPath, 'invisible(123)');
+    assert.throws(() => isolated.target('start', advertised.revision), /refresh Shiny status/);
+    const refreshed = isolated.status();
+    assert.notEqual(refreshed.revision, advertised.revision);
+    assert.equal(isolated.target('start', refreshed.revision), selected);
+    assert.throws(() => isolated.target('start', advertised.revision), /refresh Shiny status/);
+    fs.unlinkSync(uri.fsPath);
+    fs.mkdirSync(uri.fsPath);
+    const unavailable = isolated.status();
+    assert.equal(unavailable.phase, 'unavailable');
+    assert.equal(unavailable.action, undefined);
+    assert.throws(() => isolated.target('start', refreshed.revision), /refresh Shiny status/);
+    fs.rmdirSync(uri.fsPath);
+    fs.writeFileSync(uri.fsPath, 'invisible(123)');
+    const recovered = isolated.status();
+    assert.notEqual(recovered.revision, refreshed.revision);
+    assert.equal(isolated.target('start', recovered.revision), selected);
+  } finally {
+    for (const subscription of subscriptions) subscription.dispose();
+    fs.rmSync(tempApp, {recursive: true, force: true});
+  }
   const app = vscode.Uri.file(path.join(path.dirname(fixture), 'app.R'));
   await vscode.commands.executeCommand('vscode.open', app, {preview: false});
   const idle = (await status()).shiny;
   assert.equal(idle.action, 'start');
   const source = vscode.window.tabGroups.activeTabGroup;
   await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(fixture), {viewColumn: vscode.ViewColumn.Beside});
+  // Open to the Side splits the files. VS Code itself would use the pane beside them.
+  await until(() => {
+    const {activeTabGroup} = vscode.window.tabGroups;
+    const file = (activeTabGroup.activeTab?.input as Json)?.uri?.fsPath;
+    return activeTabGroup !== source && file === fixture && apart();
+  }, 'the file opens beside the other file');
+  // VS Code focuses the moved file once more when the move ends.
+  await live.panes.work;
   const other = vscode.window.tabGroups.activeTabGroup;
-  assert.notEqual(source, other);
-  await vscode.commands.executeCommand('workbench.action.focusFirstEditorGroup');
+  const selectScript = async (group: vscode.TabGroup, uri: vscode.Uri) => {
+    await vscode.commands.executeCommand('vscode.open', uri, {viewColumn: group.viewColumn, preview: false});
+    await until(
+      () =>
+        vscode.window.tabGroups.activeTabGroup === group &&
+        (fileTab()?.input as Json)?.uri?.toString() === uri.toString(),
+      `Expected ${uri.path} in its original editor group`
+    );
+  };
+  await selectScript(source, app);
   const confirmed = (await status()).shiny;
   assert.notEqual(confirmed.revision, idle.revision);
-  await vscode.commands.executeCommand('workbench.action.focusSecondEditorGroup');
-  await vscode.commands.executeCommand('workbench.action.focusFirstEditorGroup');
+  await selectScript(other, vscode.Uri.file(fixture));
+  await selectScript(source, app);
   await assert.rejects(control('start', confirmed.revision), /refresh Shiny status/);
   const groups = new Set(vscode.window.tabGroups.all);
   const placement = () => vscode.workspace.getConfiguration('workbench.browser').get('newTabPlacement');
@@ -1117,11 +1421,9 @@ export async function run() {
   try {
     const browser = await launch();
     await expectWindowClosed(() => vscode.window.tabGroups.close(browser));
-    await vscode.commands.executeCommand('workbench.action.focusSecondEditorGroup');
-    assert.equal((vscode.window.tabGroups.activeTabGroup.activeTab?.input as Json)?.uri?.fsPath, fixture);
+    await selectScript(other, vscode.Uri.file(fixture));
     assert.equal((await status()).shiny.action, undefined, 'unrelated scripts cannot control a running app');
-    await vscode.commands.executeCommand('workbench.action.focusFirstEditorGroup');
-    assert.equal((vscode.window.tabGroups.activeTabGroup.activeTab?.input as Json)?.uri?.toString(), app.toString());
+    await selectScript(source, app);
     const live = await status();
     assert.equal(live.session, session);
     assert.equal(live.busy, false);
@@ -1143,20 +1445,16 @@ export async function run() {
     await vscode.commands.executeCommand('r4vs.stopApp');
   }
   // A preview runs in its own process, so Copilot can read it while the Console runs code.
-  await vscode.commands.executeCommand('vscode.open', report, {preview: false});
-  const reopened = Date.now() + 15000;
-  let viewed;
-  do {
-    viewed = (await status()).preview;
-    assert.ok(Date.now() < reopened, 'Missing reopened preview');
-  } while (!viewed?.job || viewed.running);
+  await vscode.commands.executeCommand('vscode.open', report, {preview: false, viewColumn: source.viewColumn});
+  await until(() => (fileTab()?.input as Json)?.uri?.toString() === report.toString(), 'Report did not regain focus');
+  await waitForPreview(completed, 'Missing reopened preview');
+  const waitForBusy = () => waitForStatus(s => s.busy, 'R never became busy', 5000);
   const sleeping = invoke('r4vs_execute', {
     input: {session, revision: (await status()).revision, code: 'Sys.sleep(3)'},
     toolInvocationToken: undefined
   });
   try {
-    const started = Date.now() + 5000;
-    while (!(await status()).busy) assert.ok(Date.now() < started, 'R never became busy');
+    await waitForBusy();
     const shared = await inspect({surface: 'source', preview: (await status()).preview.id, previewAction: 'inspect'});
     assert.match(shared.content[0].value, /"kind":"draft"/);
   } finally {
@@ -1177,8 +1475,7 @@ export async function run() {
     error => String(error)
   );
   try {
-    const started = Date.now() + 5000;
-    while (!(await status()).busy) assert.ok(Date.now() < started, 'R never became busy');
+    await waitForBusy();
     const cancelled = Date.now();
     stop.cancel();
     const answer = await interrupted;
@@ -1214,21 +1511,15 @@ export async function run() {
   await vscode.workspace.fs.writeFile(slow, Buffer.from('# Slow\n\n```{r}\nSys.sleep(60)\n```\n'));
   try {
     await vscode.commands.executeCommand('vscode.open', slow, {preview: false});
-    const waitFor = async (check: (preview: Json) => boolean, message: string) => {
-      const deadline = Date.now() + 15000;
-      for (;;) {
-        const current = (await status()).preview;
-        if (current && check(current)) return current;
-        assert.ok(Date.now() < deadline, message);
-      }
-    };
-    const draft = await waitFor(p => p.job && !p.running, 'Missing draft of the slow report');
+    const draft = await waitForPreview(completed, 'Missing draft of the slow report');
     await inspect({surface: 'source', preview: draft.id, previewAction: 'data'});
-    await waitFor(p => p.running, 'The data run did not start');
+    await waitForPreview(p => p.running, 'The data run did not start');
     const edit = new vscode.WorkspaceEdit();
     edit.insert(slow, new vscode.Position(0, 0), 'x');
     assert.ok(await vscode.workspace.applyEdit(edit));
-    const cancelled = await waitFor(p => !p.running && p.failed, 'The edit did not cancel the data run');
+    await waitForPreview(p => !p.running && p.failed, 'The edit did not cancel the data run');
+    assert.ok(await vscode.workspace.applyEdit(edit));
+    const cancelled = await waitForPreview(p => !p.running && p.failed, 'A second edit hid the cancellation');
     const shown = await inspect({surface: 'source', preview: cancelled.id, previewAction: 'inspect'});
     assert.match(shown.content[0].value, /Data run cancelled because the document changed/);
   } finally {
@@ -1247,22 +1538,29 @@ export async function run() {
   DocumentPreview.prototype.show = async () => {};
   try {
     await vscode.commands.executeCommand('vscode.open', given, {preview: false});
-    const settled = async (check: (preview: Json) => boolean) => {
-      const deadline = Date.now() + 30000;
-      for (;;) {
-        const current = (await status()).preview;
-        if (current?.job && !current.running && check(current)) return current;
-        assert.ok(Date.now() < deadline, 'The report did not settle: ' + JSON.stringify(current));
-      }
-    };
+    const settled = (check: (preview: Json) => boolean) =>
+      waitForPreview(p => completed(p) && check(p), 'The report did not settle', 30000);
     await settled(() => true);
     const shown = live.report;
     assert.equal(shown.doc.uri.path, given.path);
     await shown.act('parameters');
-    await settled(() => shown.secret.size > 0);
-    const {version} = shown.doc;
-    await assert.rejects(shown.knit('html', version - 1, []), /changed while the form was open/);
-    await assert.rejects(shown.knit('data', version, []), /Invalid parameters/);
+    await settled(() => shown.form);
+    const previous = shown.form.id;
+    await shown.act('parameters');
+    await settled(() => shown.form && shown.form.id !== previous);
+    const {id} = shown.form;
+    await assert.rejects(shown.knit('html', previous, []), /changed while the form was open/);
+    await assert.rejects(shown.browse(previous, 0), /changed while the form was open/);
+    await assert.rejects(shown.browse(id, 0), /Invalid file parameter/);
+    await assert.rejects(shown.knit('data', id, []), /Invalid parameters/);
+    await assert.rejects(shown.knit('html', id, [['unknown', 3]]), /Invalid parameters/);
+    await assert.rejects(
+      shown.knit('html', id, [
+        ['n', 1],
+        ['n', 2]
+      ]),
+      /Invalid parameters/
+    );
     const written = async (number: string) => {
       const {file} = await settled(p => p.file || p.failed);
       assert.ok(file, shown.error);
@@ -1274,7 +1572,8 @@ export async function run() {
       ['n', 7],
       ['kode', 'hemmelig']
     ];
-    await shown.knit('html', version, values);
+    await shown.knit('html', id, values);
+    await assert.rejects(shown.knit('html', id, values), /changed while the form was open/);
     assert.deepEqual(await written('42'), ['n', 'kode']);
     assert.deepEqual(shown.chosen, {n: 7});
     assert.doesNotMatch(JSON.stringify(await status()), /hemmelig/);
@@ -1295,9 +1594,7 @@ export async function run() {
       await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
     } finally {
       await vscode.workspace.fs.delete(given);
-      try {
-        await vscode.workspace.fs.delete(vscode.Uri.file(given.fsPath.replace(/Rmd$/, 'html')));
-      } catch {}
+      fs.rmSync(given.fsPath.replace(/Rmd$/, 'html'), {force: true});
     }
   }
   // Sweave and LaTeX compile only on request. Opening and saving run nothing, and a page is refused.
@@ -1316,16 +1613,13 @@ export async function run() {
     };
     try {
       await vscode.commands.executeCommand('vscode.open', file, {preview: false});
-      let opened;
-      const deadline = Date.now() + 15000;
-      while ((opened = (await status()).preview)?.documentKind !== kind)
-        assert.ok(Date.now() < deadline, 'Missing compile status');
+      await waitForPreview(p => p.documentKind === kind, 'Missing compile status');
       assert.equal(chunked, kind === 'sweave');
       const edit = new vscode.WorkspaceEdit();
       edit.insert(file, new vscode.Position(0, 0), '% x\n');
       assert.ok(await vscode.workspace.applyEdit(edit));
       assert.ok(await (await vscode.workspace.openTextDocument(file)).save());
-      opened = (await status()).preview;
+      const opened = (await status()).preview;
       assert.deepEqual([opened.job, opened.running, opened.failed, opened.saved], [undefined, false, false, true]);
       await assert.rejects(
         inspect({surface: 'source', preview: opened.id, previewAction: 'refresh'}),
@@ -1342,7 +1636,7 @@ export async function run() {
   }
   // The bar's restart runs only for the session, count and listed R the user confirmed. Choosing the
   // default R clears r4vs.rPath, so R4VS follows PATH and the registry again.
-  const restarts = new Workbench(ui.root, () => true);
+  const restarts = new Trial(ui.root, () => true);
   restarts.status('ready', '', session);
   restarts.count = 1;
   restarts.listed = [
@@ -1380,9 +1674,17 @@ export async function run() {
     () => 'returned',
     error => error.message
   );
-  const busyUntil = Date.now() + 5000;
-  while (!(await status()).busy) assert.ok(Date.now() < busyUntil, 'R never became busy');
-  const restartTool = (input: Json) => invoke('r4vs_restart_session', {input, toolInvocationToken: undefined});
+  await waitForBusy();
+  const restartTool = (input: Json, token?: vscode.CancellationToken) =>
+    invoke('r4vs_restart_session', {input, toolInvocationToken: undefined}, token);
+  const cancelledRestart = new vscode.CancellationTokenSource();
+  cancelledRestart.cancel();
+  try {
+    await assert.rejects(restartTool({session: running.session}, cancelledRestart.token), /Cancel+ed/);
+    assert.equal((await status()).session, running.session, 'a cancelled restart keeps the live session');
+  } finally {
+    cancelledRestart.dispose();
+  }
   await assert.rejects(restartTool({session: 'other'}), /session changed/);
   await assert.rejects(restartTool({session: running.session, path: fixture}), /no longer listed/);
   const restarted = JSON.parse((await restartTool({session: running.session})).content[0].value);
@@ -1429,7 +1731,7 @@ export async function run() {
   try {
     await settings.update('rPath', fixture + '.missing', vscode.ConfigurationTarget.Global);
     await assert.rejects(restartTool({session: fresh.session}), /did not restart/);
-    await assert.rejects(status(), /unavailable/);
+    await assert.rejects(status(), /Start R before using live R tools/);
   } finally {
     await settings.update('rPath', undefined, vscode.ConfigurationTarget.Global);
   }
@@ -1439,10 +1741,6 @@ export async function run() {
   // its type with another editor or pinned the tab.
   const analysis = vscode.Uri.file(path.join(path.dirname(fixture), 'analysis.R'));
   const shinyApp = vscode.Uri.file(path.join(path.dirname(fixture), 'app.R'));
-  const tabsOf = (uri: Json, kind: Json) =>
-    vscode.window.tabGroups.all
-      .flatMap(group => group.tabs)
-      .filter(tab => tab.input instanceof kind && (tab.input as Json).uri.toString() === uri.toString());
   const workbenchConfig = vscode.workspace.getConfiguration('workbench');
   const associations = workbenchConfig.inspect('editorAssociations')!.globalValue;
   try {
@@ -1490,6 +1788,231 @@ export async function run() {
   const foreign = vscode.Uri.file(path.resolve(import.meta.dirname, '../../../runtime/src/session.R'));
   await vscode.commands.executeCommand('vscode.open', foreign);
   await assert.rejects(invoke('r4vs_session_status', {input: {}, toolInvocationToken: undefined}), /original project/);
+  await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
+
+  // The panes stay whatever file is open. VS Code's own editors show the files that R4VS does not.
+  const {tabGroups} = vscode.window;
+  const sameProjectPy = vscode.Uri.file(path.join(path.dirname(fixture), `r4vs-host-${process.pid}.py`));
+  const sameProjectSql = vscode.Uri.file(path.join(path.dirname(fixture), `r4vs-host-${process.pid}.sql`));
+  await vscode.workspace.fs.writeFile(sameProjectPy, Buffer.from('print("hello")\n'));
+  await vscode.workspace.fs.writeFile(sameProjectSql, Buffer.from('SELECT 1;\n'));
+  try {
+    await vscode.commands.executeCommand('r4vs.focusConsole');
+    await vscode.commands.executeCommand('r4vs.focusPlots');
+    await vscode.commands.executeCommand('r4vs.focusEnvironment');
+    await until(panesReady, 'all pane rows open in order with each tab pinned');
+    await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(fixture), {preview: false});
+    await until(fixtureActive, 'the original R script is selected after layout changes');
+    const beforeNonR = await status();
+    for (const [uri, lang] of [
+      [sameProjectPy, 'python'],
+      [sameProjectSql, 'sql']
+    ] as const) {
+      // Opened while the Console has the focus, as from Quick Open.
+      await vscode.commands.executeCommand('r4vs.focusConsole');
+      await until(() => isPane(tabGroups.activeTabGroup.activeTab), 'the Console takes the focus');
+      await vscode.window.showTextDocument(uri, {preview: false});
+      await until(
+        () => activeTextFile()?.document.uri.toString() === uri.toString(),
+        `${uri.path} opens in the native files group`
+      );
+      assert.ok(panesReady(), 'the panes stay pinned and separate');
+      assert.equal(activeTextFile()?.document.languageId, lang, `${uri.path} must use native editor`);
+      const liveWhileNative = await status();
+      assert.equal(liveWhileNative.session, beforeNonR.session, 'live R session persists across native non-R tabs');
+      assert.equal(liveWhileNative.source, undefined, 'native non-R tab never exposes a fake R Source selection');
+      assert.equal(liveWhileNative.preview, undefined, 'native non-R tab never exposes a stale report preview');
+    }
+    // Save Plot as Image opens over the window with a preview R drew, and Cancel goes back to Plots.
+    const drawn = await vscode.workspace.openTextDocument(vscode.Uri.file(fixture));
+    // This window is small, so the plot has no margins.
+    await live.run('par(mar = c(0, 0, 0, 0)); plot(1)', drawn, live.state.session);
+    await vscode.commands.executeCommand('r4vs.focusPlots');
+    const groupsBefore = tabGroups.all.length;
+    await live.plotAction({action: 'openExport', id: live.plotMessage().id}, {});
+    const exportDialog = async () => {
+      await until(
+        () =>
+          live.views.get('export')?.ready &&
+          live.plotViews.get('preview')?.png.length &&
+          !live.rendering &&
+          (tabGroups.activeTabGroup.activeTab?.input as Json)?.viewType === 'r4vs.export',
+        'the active export page shows its preview'
+      );
+      return live.views.get('export');
+    };
+    const shown = await exportDialog();
+    assert.equal(tabGroups.all.length, groupsBefore + 1, 'the export page has a place of its own');
+    assert.deepEqual(
+      tabGroups.activeTabGroup.tabs.map(tab => (tab.input as Json).viewType),
+      ['r4vs.export']
+    );
+    const {groups: around}: Json = await vscode.commands.executeCommand('vscode.getEditorLayout');
+    assert.equal(around.length, 1, 'which is outside the panes and files');
+    assert.ok((await status()).session, 'and Copilot still reaches the session');
+    const settings = {
+      file: 'a.pdf',
+      format: 'pdf',
+      width: 600,
+      height: 400,
+      dpi: 96,
+      unit: 'px',
+      linked: true,
+      open: false
+    };
+    await live.handleMessage(shown.panel, 'export', shown.owner, {type: 'exportSettings', settings});
+    // A partial message must not replace the usable settings or break the next open.
+    await live.handleMessage(shown.panel, 'export', shown.owner, {type: 'exportSettings', settings: {file: 'bad.pdf'}});
+    await live.handleMessage(shown.panel, 'export', shown.owner, {type: 'exportClosed'});
+    await until(() => tabGroups.activeTabGroup.activeTab?.label === 'Plots', 'Plots has the focus again');
+    assert.ok(!live.views.has('export') && !live.plotSizes.has('preview'));
+    assert.deepEqual(live.exportSettings, settings);
+    // A dialog between the files and a pane does not change which of two files the user works in.
+    const [first, side] = tabGroups.all
+      .filter(group => !group.tabs.some(isPane))
+      .sort((a, b) => a.viewColumn - b.viewColumn);
+    assert.ok(first && side, 'the files are still split');
+    await vscode.window.showTextDocument(sameProjectSql, {viewColumn: side.viewColumn, preview: false});
+    const isSql = (tab?: vscode.Tab) => (tab?.input as Json)?.uri?.path === sameProjectSql.path;
+    await until(
+      () =>
+        activeTextFile()?.document.uri.toString() === sameProjectSql.toString() && tabGroups.activeTabGroup === side,
+      'the user works in the second group'
+    );
+    await live.panes.work;
+    await vscode.commands.executeCommand('r4vs.focusPlots');
+    await until(() => tabGroups.activeTabGroup.activeTab?.label === 'Plots', 'Plots takes the focus');
+    await live.plotAction({action: 'openExport', id: live.plotMessage().id}, {});
+    const {panel: page, owner} = await exportDialog();
+    assert.equal(tabGroups.activeTabGroup.tabs.length, 1, 'the export page opens');
+    assert.ok(isSql(fileTab()), 'nor does the dialog itself');
+    // The saved file opens where the user works, and the dialog leaves.
+    const saved = vscode.Uri.joinPath(live.plotFolder(), `r4vs-export-${process.pid}.png`);
+    assert.ok(!fs.existsSync(saved.fsPath));
+    try {
+      await live.handleMessage(page, 'export', owner, {
+        ...{type: 'plot', action: 'export', id: live.plotMessage().id, session: live.state.session, open: true},
+        ...{name: path.basename(saved.path), format: 'png', width: 600, height: 400, dpi: 96}
+      });
+      const isSaved = (tab?: vscode.Tab) => (tab?.input as Json)?.uri?.path === saved.path;
+      await until(() => isSaved(tabGroups.activeTabGroup.activeTab) && apart(), 'the saved plot opens');
+      assert.ok(tabGroups.activeTabGroup.tabs.some(isSql), 'beside the file the user works in');
+      assert.ok(!live.views.has('export'));
+      await tabGroups.close(tabGroups.activeTabGroup.activeTab!);
+    } finally {
+      // A failed export has no file. Keep its original assertion visible.
+      fs.rmSync(saved.fsPath, {force: true});
+    }
+    // The earlier native-editor check can leave Python open in either split.
+    // Exercise a new open, not activation of an existing tab.
+    await tabGroups.close(tabsOf(sameProjectPy, vscode.TabInputText), true);
+    await until(() => !tabsOf(sameProjectPy, vscode.TabInputText).length, 'the earlier Python tab closes');
+    await live.panes.work;
+    await vscode.commands.executeCommand('r4vs.focusConsole');
+    // VS Code can report the active tab before the webview receives focus.
+    // Only the active Console can send the keyboard-leave event below.
+    await until(() => live.views.get('console')?.panel.active, 'the Console webview takes the focus');
+    assert.ok(isSql(fileTab()));
+    // The keyboard goes from the Console to Explorer. A file that opens there without the keyboard goes
+    // straight to the files, so nothing has to move and take the keyboard.
+    const pane = live.views.get('console');
+    await live.handleMessage(pane.panel, 'console', pane.owner, {type: 'left'});
+    await until(
+      () => activeTextFile()?.document.uri.toString() === sameProjectSql.toString(),
+      'the file is active instead of the Console'
+    );
+    const landed: boolean[] = [];
+    const listener = tabGroups.onDidChangeTabs(({opened}) => {
+      for (const tab of opened)
+        if (tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === sameProjectPy.toString())
+          landed.push(tab.group.tabs.some(isPane));
+    });
+    try {
+      await vscode.commands.executeCommand('vscode.open', sameProjectPy, {preserveFocus: true, preview: true});
+      await until(() => landed.length, 'the file opens');
+      assert.deepEqual(landed, [false]);
+    } finally {
+      listener.dispose();
+    }
+    // Several files that open at once from a pane all move, and split nothing.
+    await tabGroups.close(
+      tabGroups.all.flatMap(group => group.tabs).filter(tab => tab.input instanceof vscode.TabInputText),
+      true
+    );
+    const count = tabGroups.all.length;
+    await vscode.commands.executeCommand('r4vs.focusConsole');
+    await until(() => isPane(tabGroups.activeTabGroup.activeTab), 'the Console takes the focus');
+    await Promise.all(
+      [sameProjectPy, sameProjectSql].map(uri => vscode.commands.executeCommand('vscode.open', uri, {preview: false}))
+    );
+    await until(
+      () => panesReady() && [sameProjectPy, sameProjectSql].every(uri => tabsOf(uri, vscode.TabInputText).length === 1),
+      'both files move to the files'
+    );
+    assert.equal(tabGroups.all.length, count);
+    // View(df) opened when NO R tab is open still connects and supports refreshTable/scroll/filter cleanly.
+    const rTabs = vscode.window.tabGroups.all
+      .flatMap(group => group.tabs)
+      .filter(tab => tab.input instanceof vscode.TabInputCustom && tab.input.viewType === 'r4vs.workbench');
+    if (rTabs.length) await vscode.window.tabGroups.close(rTabs, true);
+    await vscode.window.showTextDocument(sameProjectPy, {preview: false});
+    await until(
+      () => live.panels.size === 0 && activeTextFile()?.document.uri.toString() === sameProjectPy.toString(),
+      'Python is active after closing the last R tab'
+    );
+    const nativeSession = await status();
+    const before = live.generation;
+    const viewed = await invoke('r4vs_execute', {
+      input: {session: nativeSession.session, revision: nativeSession.revision, code: 'View(mtcars)'},
+      toolInvocationToken: undefined
+    });
+    assert.equal(JSON.parse(viewed.content[0].value).error, null);
+    // Opening counts once. Wait for the first rows before replacing the filter.
+    await until(
+      () => live.viewerConnected && live.generation >= before + 2 && !live.refresh,
+      'Data Viewer did not connect without an open R tab',
+      10000
+    );
+    assert.equal(live.connected(live.viewer, undefined), true, 'Data Viewer must stay connected without a doc');
+    await live.refreshTable(live.viewer, undefined, {row: 0, col: 0, search: '22.8', down: false, filters: []});
+    // The view moves the table from refresh to window as soon as it has drawn it.
+    const {rows} = live.refresh?.table ?? live.window;
+    assert.equal(rows, 2, 'Data Viewer filter refresh succeeded without an open R tab');
+    live.viewer?.dispose();
+    // Closing every file keeps the panes, and the place for files comes back.
+    await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+    await until(
+      () => tabGroups.all.some(group => !group.tabs.length) && tabGroups.all.length === 4,
+      'the group for files returns'
+    );
+    assert.ok(panesReady(), 'the panes stay pinned and separate');
+    await vscode.commands.executeCommand('vscode.open', sameProjectPy, {preview: false});
+    // A pane that the user closed all the same comes back when something needs it.
+    const find = (label: string) =>
+      tabGroups.all.flatMap(group => group.tabs).find(tab => isPane(tab) && tab.label === label);
+    await tabGroups.close(find('Help')!);
+    await until(
+      () => !find('Help') && activeTextFile()?.document.uri.toString() === sameProjectPy.toString(),
+      'Help closes and the Python file remains selected'
+    );
+    const asked = await status();
+    await invoke('r4vs_execute', {
+      input: {session: asked.session, revision: asked.revision, code: '?mean'},
+      toolInvocationToken: undefined
+    });
+    await until(() => live.ready('help')?.visible && find('Help')?.isPinned, '?mean shows Help');
+    // The only cross for a file closes the file.
+    await vscode.commands.executeCommand('r4vs.closeFile', sameProjectPy);
+    await until(() => find('Help')?.isActive, 'Help stays');
+    await vscode.commands.executeCommand('r4vs.focusConsole');
+    await vscode.commands.executeCommand('r4vs.clearConsole');
+  } finally {
+    for (const uri of [sameProjectPy, sameProjectSql]) {
+      const tabs = tabsOf(uri, vscode.TabInputText);
+      if (tabs.length) await vscode.window.tabGroups.close(tabs, true);
+      await vscode.workspace.fs.delete(uri);
+    }
+  }
   const broken = await vscode.workspace.openTextDocument({content: '# før 🌊\r\nsum(2]] + 1'});
   const offset = '# før 🌊\nsum(2'.length;
   const finding = {version: broken.version, fix: {offset, found: ']', replacement: ')'}};
@@ -1501,5 +2024,138 @@ export async function run() {
     fix: {offset: offset + 1, found: ']', replacement: ''}
   });
   assert.equal(broken.getText(), '# før 🌊\r\nsum(2) + 1');
+
+  // Empty front matter stops at its closing --- and never captures Markdown body up to a later ---.
+  const fakeDoc = (text: string) =>
+    ({uri: vscode.Uri.file(path.join(tmpdir(), 't.Rmd')), getText: () => text}) as vscode.TextDocument;
+  assert.equal(frontMatter(fakeDoc('---\n---\n\nparams: fake\n\n---\n')), undefined);
+  assert.equal(frontMatter(fakeDoc('  ---\nparams:\n  n: 1\n---\n')), undefined);
+  assert.equal(frontMatter(fakeDoc('\n---\nparams:\n  n: 1\n---\nbody')), '---\nparams:\n  n: 1\n---');
+
+  // Malformed parameter metadata frames must be rejected instead of throwing on null/missing fields.
+  assert.deepEqual(parseParameterFields('[{"name":"secret","input":"password"}]'), [
+    {name: 'secret', input: 'password'}
+  ]);
+  for (const bad of ['{', '{}', '[null]', '[{}]', '[{"name":123,"input":"password"}]', '[{"name":"x"}]']) {
+    assert.throws(() => parseParameterFields(bad));
+  }
+
+  // Plot export path verification blocks parent traversal and symlink/junction escapes, while allowing "..notes".
+  const exportRoot = fs.mkdtempSync(path.join(tmpdir(), 'r4vs-export-path-'));
+  const outsideRoot = fs.mkdtempSync(path.join(tmpdir(), 'r4vs-export-out-'));
+  try {
+    assert.equal(
+      verifyPathInsideFolder(exportRoot, path.join(exportRoot, '..notes', 'p.png')),
+      path.join('..notes', 'p.png')
+    );
+    assert.throws(
+      () => verifyPathInsideFolder(exportRoot, path.join(exportRoot, '..', 'escape.png')),
+      /project folder/
+    );
+    const linkDir = path.join(exportRoot, 'link');
+    fs.symlinkSync(outsideRoot, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.throws(() => verifyPathInsideFolder(exportRoot, path.join(linkDir, 'p.png')), /project folder/);
+    const danglingDir = path.join(exportRoot, 'dangling-dir');
+    fs.symlinkSync(
+      path.join(outsideRoot, 'missing-dir'),
+      danglingDir,
+      process.platform === 'win32' ? 'junction' : 'dir'
+    );
+    assert.throws(() => verifyPathInsideFolder(exportRoot, path.join(danglingDir, 'p.png')), /project folder/);
+    const outsideFile = path.join(outsideRoot, 'secret.png');
+    fs.writeFileSync(outsideFile, 'x');
+    const leafLink = path.join(exportRoot, 'leaf.png');
+    try {
+      fs.symlinkSync(outsideFile, leafLink, 'file');
+      assert.throws(() => verifyPathInsideFolder(exportRoot, leafLink), /project folder/);
+      const dangling = path.join(exportRoot, 'dangling.png');
+      fs.symlinkSync(path.join(outsideRoot, 'missing.png'), dangling, 'file');
+      assert.throws(() => verifyPathInsideFolder(exportRoot, dangling), /project folder/);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'EPERM') throw error;
+    }
+  } finally {
+    // Node in VS Code leaves a junction behind, and the folder with it, without an error.
+    for (const link of ['link', 'dangling-dir']) fs.unlinkSync(path.join(exportRoot, link));
+    fs.rmSync(exportRoot, {recursive: true, force: true});
+    fs.rmSync(outsideRoot, {recursive: true, force: true});
+  }
+
+  // Build preserves its completed log across an Install restart rebind and clears it on Clear.
+  const pkgRoot = fs.mkdtempSync(path.join(tmpdir(), 'r4vs-host-build-'));
+  try {
+    const pkgDir = path.join(pkgRoot, 'addr');
+    fs.mkdirSync(path.join(pkgDir, 'R'), {recursive: true});
+    fs.writeFileSync(
+      path.join(pkgDir, 'DESCRIPTION'),
+      'Package: addr\nTitle: Add\nVersion: 0.1.0\nDescription: Adds.\nLicense: MIT\nEncoding: UTF-8\n'
+    );
+    fs.writeFileSync(path.join(pkgDir, 'NAMESPACE'), 'export(add)\n');
+    const addFile = path.join(pkgDir, 'R', 'add.R');
+    fs.writeFileSync(addFile, 'add <- function(a, b) a + b\n');
+    const binary = path.resolve(
+      import.meta.dirname,
+      '../../out',
+      process.platform === 'win32' ? 'r4vs-runtime.exe' : 'r4vs-runtime'
+    );
+    const messages: Json[] = [];
+    const pkgBuild = new Build(
+      binary,
+      (msg: Json) => messages.push(msg),
+      async () => 'addr'
+    );
+    const pkgUri = vscode.Uri.file(pkgDir);
+    await pkgBuild.select(pkgUri);
+    assert.equal(pkgBuild.status().package, 'addr');
+    assert.equal(pkgBuild.status().installCommand, 'R CMD INSTALL --no-multiarch --with-keep.source addr');
+    assert.equal(
+      pkgBuild.status().cleanInstallCommand,
+      'R CMD INSTALL --preclean --no-multiarch --with-keep.source addr'
+    );
+    // Dirty package files are refused by Copilot's target() and saved by saveDirty() (shared by user builds & Load All).
+    const addDoc = await vscode.workspace.openTextDocument(vscode.Uri.file(addFile));
+    const dirtyEdit = new vscode.WorkspaceEdit();
+    dirtyEdit.insert(addDoc.uri, new vscode.Position(0, 0), '# updated\n');
+    await vscode.workspace.applyEdit(dirtyEdit);
+    await assert.rejects(pkgBuild.target('install', pkgBuild.status().revision), /Unsaved changes/);
+    await pkgBuild.saveDirty();
+    assert.equal(addDoc.isDirty, false);
+    assert.equal(await pkgBuild.target('install', pkgBuild.status().revision), 'install');
+    await assert.rejects(pkgBuild.target('unknown', pkgBuild.status().revision), /Use install, cleanInstall/);
+    const built = await pkgBuild.run('sourcePackage', 'user', pkgBuild.status().revision);
+    assert.equal(built.phase, 'passed', pkgBuild.log(built.revision).log);
+    assert.ok(fs.existsSync(path.join(pkgRoot, 'addr_0.1.0.tar.gz')));
+    const bin = await pkgBuild.run('binaryPackage', 'user', built.revision);
+    assert.equal(bin.phase, 'passed', pkgBuild.log(bin.revision).log);
+    assert.match(pkgBuild.log(bin.revision).log, /Binary package written to /);
+    // Rebinding the same project and R preserves the log and revision across an Install restart.
+    await pkgBuild.rebind(pkgUri);
+    assert.equal(pkgBuild.status().revision, bin.revision);
+    assert.match(pkgBuild.log(bin.revision).log, /Binary package written to /);
+    // A changed description invalidates the approval even if the package name stays the same.
+    fs.appendFileSync(path.join(pkgDir, 'DESCRIPTION'), 'Author: R4VS\n');
+    await assert.rejects(pkgBuild.target('install', bin.revision), /package or build changed/);
+    await assert.rejects(pkgBuild.run('install', 'user', bin.revision), /build changed/);
+    const changed = pkgBuild.status();
+    assert.equal(changed.package, 'addr');
+    assert.match(pkgBuild.log(changed.revision).log, /Binary package written to /);
+    assert.ok(!Object.hasOwn(messages.at(-1), 'log'), 'Metadata changes must not resend the whole log');
+    // Clear resets the log and advances the revision.
+    const cleared = pkgBuild.clear();
+    assert.equal(cleared.phase, 'idle');
+    assert.ok(cleared.revision > bin.revision);
+    assert.equal(pkgBuild.log(cleared.revision).log, '');
+    // Broadcast includes the build pane in snapshot updates so object_count never goes stale.
+    const buildViews = new Workbench(vscode.Uri.file(path.resolve(import.meta.dirname, '../..')), () => true) as Json;
+    const received: Json[] = [];
+    buildViews.views.set('build', {panel: {webview: {postMessage: (m: Json) => received.push(m)}}, ready: true});
+    buildViews.broadcast({type: 'snapshot', count: 5});
+    assert.deepEqual(received, [{type: 'snapshot', count: 5}]);
+  } finally {
+    fs.rmSync(pkgRoot, {recursive: true, force: true, maxRetries: 10});
+  }
+
+  // VS Code shows the unsaved draft again when no other file is open, and a draft has no project.
+  await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(fixture));
   console.log('R4VS host passed: workbench editor, failed start, live session, native tools, isolated Shiny');
 }

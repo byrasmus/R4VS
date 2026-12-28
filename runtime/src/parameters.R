@@ -1,9 +1,12 @@
 # Lists what the report declares under params for the form that asks for them. Default values
 # written as code are named and never run.
 local({
-  for (package in c("knitr", "jsonlite")) {
-    if (!requireNamespace(package, quietly = TRUE)) stop("Install ", package, " in the selected R library.", call. = FALSE)
-  }
+  bundled <- Sys.getenv("R4VS_LIBRARY")
+  Sys.unsetenv("R4VS_LIBRARY")
+  libraries <- c(.libPaths(), if (nzchar(bundled)) bundled)
+  if (!requireNamespace("knitr", quietly = TRUE)) stop("Install knitr in the selected R library.", call. = FALSE)
+  if (!requireNamespace("jsonlite", lib.loc = libraries, quietly = TRUE))
+    stop("Install jsonlite in the selected R library.", call. = FALSE)
   input <- file("stdin", "r")
   doc <- tryCatch(readLines(input, encoding = "UTF-8", warn = FALSE), finally = close(input))
   declared <- knitr::knit_params(doc, evaluate = FALSE)
@@ -46,7 +49,9 @@ local({
       label = if (is.character(param$label)) c(single(param$label), param$name)[[1]] else param$name,
       input = kind,
       value = unname(value),
-      code = if (is.list(code)) names(code)[[1]] else code,
+      code = if (is.list(code)) {
+        if (length(names(code))) names(code)[[1]]
+      } else code,
       multiple = isTRUE(param$multiple),
       choices = unname(Map(function(label, value) list(label = as.character(label), value = value), labels, choices)),
       min = low,

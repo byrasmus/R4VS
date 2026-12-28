@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <winsqlite/winsqlite3ext.h>
 #else
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sqlite3ext.h>
@@ -19,6 +20,12 @@
 #include <string.h>
 
 _Static_assert(sizeof(void *) == 8 && sizeof(int) == 4, "R4VS requires 64-bit R");
+
+// A materialized vector can be edited in place by native packages. Ask R
+// without forcing the deferred storage or retaining a pointer beyond the call.
+static SEXP deferred_strings(SEXP x) {
+    return Rf_ScalarLogical(TYPEOF(x) == STRSXP && ALTREP(x) && DATAPTR_OR_NULL(x) == NULL);
+}
 
 static SEXP parse_status(void *source) {
     ParseStatus status;
@@ -38,6 +45,8 @@ static SEXP incomplete(SEXP source) {
     return R_tryCatchError(parse_status, source, syntax_error, NULL);
 }
 
+typedef void (*ReadChars)(const void *, const int *, size_t, size_t, const char **);
+
 // The descriptor is private to this synchronous call. Match Input in src/lib.rs.
 typedef struct {
     uint32_t col;
@@ -46,18 +55,23 @@ typedef struct {
     const double *real;
     const int *integer;
     const double *clock;
-    const char **strings;
+    const void *strings;
+    ReadChars read_chars;
     size_t size;
 } Input;
 
 typedef struct { uint32_t position, count; } Choice;
 typedef struct { size_t count; double min, max; } Bin;
 typedef struct {
-    void *owner;
     const Choice *choices;
     size_t listed;
     const Bin *bins;
-    size_t spans, missing, distinct;
+    size_t spans, rows, missing, distinct;
+} Summary;
+typedef struct {
+    void *owner;
+    const Summary *items;
+    size_t count;
     char *error;
 } Report;
 
@@ -66,7 +80,7 @@ extern int r4vs_query(const char *, const char *, const Input *, size_t,
 extern void r4vs_release(Report *);
 
 typedef struct {
-    SEXP request, locale, columns, total, facet;
+    SEXP request, locale, columns, total, slots;
     Report report;
 } Query;
 
@@ -125,16 +139,57 @@ static void stabilize(SEXP roots, R_xlen_t slot) {
     UNPROTECT(1);
 }
 
-// Build a pointer index, leaving every string in its rooted R allocation.
-static const char **strings(SEXP labels, size_t n, const int *order) {
-    if (!n) return NULL;
-    const SEXP *items = STRING_PTR_RO(labels);
-    const char **index = (const char **)R_alloc(n, sizeof(char *));
-    for (size_t j = 0; j < n; ++j) {
-        SEXP value = items[order ? (size_t)(order[j] - 1) : j];
-        index[j] = value == NA_STRING ? NULL : CHAR(value);
+// Read rooted STRSXP entries into caller-owned stack storage in small batches,
+// avoiding an O(n) R_alloc pointer index for both queries and full table shares.
+static void read_chars(const void *items, const int *order, size_t start,
+                       size_t count, const char **out) {
+    const SEXP *values = (const SEXP *)items;
+    if (order) {
+        for (size_t j = 0; j < count; ++j) {
+            SEXP value = values[(size_t)(order[start + j] - 1)];
+            out[j] = value == NA_STRING ? NULL : CHAR(value);
+        }
+    } else {
+        for (size_t j = 0; j < count; ++j) {
+            SEXP value = values[start + j];
+            out[j] = value == NA_STRING ? NULL : CHAR(value);
+        }
     }
-    return index;
+}
+
+static SEXP summarize(const Summary *summary, SEXP labels, size_t size) {
+    SEXP result = PROTECT(Rf_allocVector(VECSXP, 5));
+    SET_VECTOR_ELT(result, 4, Rf_ScalarInteger((int)summary->rows));
+    SET_VECTOR_ELT(result, 0, Rf_ScalarInteger((int)summary->missing));
+    SET_VECTOR_ELT(result, 1, Rf_ScalarInteger((int)summary->distinct));
+    SEXP values = PROTECT(Rf_allocVector(VECSXP, summary->listed));
+    for (size_t i = 0; i < summary->listed; ++i) {
+        Choice choice = summary->choices[i];
+        if (choice.position >= size) Rf_error("Invalid label index");
+        SEXP pair = PROTECT(Rf_allocVector(VECSXP, 2));
+        SEXP label = STRING_ELT(labels, choice.position);
+        // Rust validated these bytes as UTF-8. jsonlite cannot consume CE_BYTES.
+        if (Rf_getCharCE(label) == CE_BYTES) label = Rf_mkCharCE(CHAR(label), CE_UTF8);
+        PROTECT(label);
+        SET_VECTOR_ELT(pair, 0, Rf_ScalarString(label));
+        SET_VECTOR_ELT(pair, 1, Rf_ScalarInteger((int)choice.count));
+        SET_VECTOR_ELT(values, i, pair);
+        UNPROTECT(2);
+    }
+    SET_VECTOR_ELT(result, 2, values);
+    SEXP bins = PROTECT(Rf_allocVector(VECSXP, summary->spans));
+    for (size_t i = 0; i < summary->spans; ++i) {
+        Bin bin = summary->bins[i];
+        SEXP span = PROTECT(Rf_allocVector(REALSXP, 3));
+        REAL(span)[0] = (double)bin.count;
+        REAL(span)[1] = bin.min;
+        REAL(span)[2] = bin.max;
+        SET_VECTOR_ELT(bins, i, span);
+        UNPROTECT(1);
+    }
+    SET_VECTOR_ELT(result, 3, bins);
+    UNPROTECT(3);
+    return result;
 }
 
 static SEXP run(void *data) {
@@ -174,14 +229,20 @@ static SEXP run(void *data) {
             UNPROTECT(1);
             return Rf_ScalarInteger(i + 1);
         }
-        if (p->kind == 4 || p->kind == 5) {
+        if (p->kind == 4 || p->kind == 5 || p->kind == 6) {
             SEXP labels = p->kind == 4 ? x : VECTOR_ELT(roots, base+2);
             if (TYPEOF(labels) != STRSXP || Rf_xlength(labels) > INT_MAX)
                 Rf_error("Invalid column labels");
             p->size = (size_t)Rf_xlength(labels);
-            p->strings = strings(labels, p->size, NULL);
+            if (p->size) {
+                p->strings = STRING_PTR_RO(labels);
+                p->read_chars = read_chars;
+            }
         }
-        if (p->kind != 4) {
+        if (p->kind == 6) {
+            if (TYPEOF(x) != LGLSXP || p->size != 2) Rf_error("Invalid logical column");
+            p->integer = LOGICAL_RO(x);
+        } else if (p->kind != 4) {
             if (TYPEOF(x) == INTSXP) p->integer = INTEGER_RO(x);
             else if (TYPEOF(x) == REALSXP && p->kind != 5) p->real = REAL_RO(x);
             else Rf_error("Invalid numeric storage");
@@ -193,12 +254,18 @@ static SEXP run(void *data) {
             p->clock = REAL_RO(clock);
         }
     }
-    int slot = number(q->facet); // One-based position in the selected columns, or zero.
-    if (slot > n) Rf_error("Invalid summary column");
+    // One-based positions in the selected columns, in the order Rust reports them.
+    SEXP slots = q->slots;
+    if (TYPEOF(slots) != INTSXP || ALTREP(slots)) Rf_error("Invalid summary columns");
+    R_xlen_t wanted = Rf_xlength(slots);
+    for (R_xlen_t i = 0; i < wanted; ++i)
+        if (INTEGER_ELT(slots, i) < 1 || INTEGER_ELT(slots, i) > n) Rf_error("Invalid summary column");
     SEXP order = PROTECT(Rf_allocVector(INTSXP, rows));
     int *out = INTEGER(order);
     if (rows) memset(out, 0, (size_t)rows * sizeof(int));
-    // No R API runs during the borrow. Errors are raised only after Rust returns.
+    // read_chars runs synchronously on the R main thread before Rayon work starts
+    // and calls only non-allocating CHAR() on stabilized, rooted STRSXP elements.
+    // Errors are raised only after Rust returns.
     Report *report = &q->report;
     int count = r4vs_query(line, language, inputs, n, out, rows, report);
     if (report->error) {
@@ -208,51 +275,26 @@ static SEXP run(void *data) {
         UNPROTECT(3);
         return message;
     }
-    if (count < 0 || count > rows || !!slot != !!report->owner)
+    if (count < 0 || count > rows || (size_t)wanted != report->count)
         Rf_error("Invalid viewer response");
-    SEXP result = PROTECT(Rf_allocVector(VECSXP, 6));
+    SEXP result = PROTECT(Rf_allocVector(VECSXP, 3));
     SET_VECTOR_ELT(result, 0, order);
     SET_VECTOR_ELT(result, 1, Rf_ScalarInteger(count));
-    if (slot) {
-        const Input *input = inputs + slot - 1;
-        R_xlen_t base = (R_xlen_t)(slot - 1) * 4;
-        SEXP labels = VECTOR_ELT(roots, base + (input->kind == 5 ? 2 : 1));
-        SET_VECTOR_ELT(result, 2, Rf_ScalarInteger((int)report->missing));
-        SET_VECTOR_ELT(result, 3, Rf_ScalarInteger((int)report->distinct));
-        SEXP values = PROTECT(Rf_allocVector(VECSXP, report->listed));
-        for (size_t i = 0; i < report->listed; ++i) {
-            Choice choice = report->choices[i];
-            if (choice.position >= input->size) Rf_error("Invalid label index");
-            SEXP pair = PROTECT(Rf_allocVector(VECSXP, 2));
-            SEXP label = STRING_ELT(labels, choice.position);
-            // Rust validated these bytes as UTF-8. jsonlite cannot consume CE_BYTES.
-            if (Rf_getCharCE(label) == CE_BYTES) label = Rf_mkCharCE(CHAR(label), CE_UTF8);
-            PROTECT(label);
-            SET_VECTOR_ELT(pair, 0, Rf_ScalarString(label));
-            SET_VECTOR_ELT(pair, 1, Rf_ScalarInteger((int)choice.count));
-            SET_VECTOR_ELT(values, i, pair);
-            UNPROTECT(2);
-        }
-        SET_VECTOR_ELT(result, 4, values);
-        SEXP bins = PROTECT(Rf_allocVector(VECSXP, report->spans));
-        for (size_t i = 0; i < report->spans; ++i) {
-            Bin bin = report->bins[i];
-            SEXP span = PROTECT(Rf_allocVector(REALSXP, 3));
-            REAL(span)[0] = (double)bin.count;
-            REAL(span)[1] = bin.min;
-            REAL(span)[2] = bin.max;
-            SET_VECTOR_ELT(bins, i, span);
-            UNPROTECT(1);
-        }
-        SET_VECTOR_ELT(result, 5, bins);
-        UNPROTECT(2);
+    SEXP summaries = PROTECT(Rf_allocVector(VECSXP, wanted));
+    for (R_xlen_t i = 0; i < wanted; ++i) {
+        int slot = INTEGER_ELT(slots, i) - 1;
+        const Input *input = inputs + slot;
+        SEXP labels = VECTOR_ELT(roots, (R_xlen_t)slot * 4 + (input->kind == 5 || input->kind == 6 ? 2 : 1));
+        SET_VECTOR_ELT(summaries, i, summarize(report->items + i, labels, input->size));
     }
+    SET_VECTOR_ELT(result, 2, summaries);
+    UNPROTECT(1);
     UNPROTECT(3);
     return result;
 }
 
-static SEXP query(SEXP request, SEXP locale, SEXP columns, SEXP total, SEXP facet) {
-    Query q = {request, locale, columns, total, facet, {0}};
+static SEXP query(SEXP request, SEXP locale, SEXP columns, SEXP total, SEXP slots) {
+    Query q = {request, locale, columns, total, slots, {0}};
     return R_ExecWithCleanup(run, &q, release, &q);
 }
 
@@ -261,7 +303,8 @@ _Static_assert(sizeof(Rcomplex) == 2 * sizeof(double) && offsetof(Rcomplex, r) =
                offsetof(Rcomplex, i) == sizeof(double), "Expected real and imaginary doubles");
 typedef struct {
     const char *name, *kind, *shape;
-    const char **text;
+    const void *text;
+    ReadChars read_chars;
     const int *integers, *logical, *order;
     const Rbyte *raw;
     const double *real;
@@ -270,66 +313,112 @@ typedef struct {
 } Display;
 
 extern int r4vs_share(const char *, int, const char *, size_t, const Display *, size_t);
+extern int r4vs_export_table(const char *, int, const char *, size_t, const Display *, size_t, uint64_t *, char **);
+extern void r4vs_free_error(char *);
 
-static SEXP share(SEXP marker, SEXP count, SEXP header, SEXP rows, SEXP names, SEXP columns) {
-    int length = number(rows), objects = number(count);
+// Shared rooting and descriptor validation for share() and export_table().
+// Caller must UNPROTECT(1) for the returned roots vector after Rust returns.
+static SEXP prepare_display(int length, SEXP names, SEXP name_order, SEXP columns, Display **display_out, R_xlen_t *n_out) {
     if (TYPEOF(columns) != VECSXP || ALTREP(columns)) Rf_error("Invalid display columns");
     R_xlen_t n = Rf_xlength(columns);
     // Resolve deferred vectors before acquiring pointers. Neither these roots nor
-    // the R_alloc index may escape this synchronous call into Rust.
-    SEXP roots = PROTECT(Rf_allocVector(VECSXP, 5*n + 1));
+    // the descriptor table may escape this synchronous call into Rust.
+    SEXP roots = PROTECT(Rf_allocVector(VECSXP, 5*n + 2));
     SET_VECTOR_ELT(roots, 0, names);
+    SET_VECTOR_ELT(roots, 1, name_order);
     for (R_xlen_t i = 0; i < n; ++i) {
         SEXP item = VECTOR_ELT(columns, i);
         if (TYPEOF(item) != VECSXP || ALTREP(item) ||
             (Rf_xlength(item) != 4 && Rf_xlength(item) != 5))
             Rf_error("Invalid display descriptor");
         for (int j = 0; j < Rf_xlength(item); ++j)
-            SET_VECTOR_ELT(roots, 5*i + j + 1, VECTOR_ELT(item, j));
+            SET_VECTOR_ELT(roots, 5*i + j + 2, VECTOR_ELT(item, j));
     }
     for (R_xlen_t i = 0; i < Rf_xlength(roots); ++i) stabilize(roots, i);
     Display *display = (Display *)R_alloc(n + 1, sizeof(Display));
     for (R_xlen_t i = 0; i <= n; ++i) {
         Display *d = display + i;
         *d = (Display){0};
-        R_xlen_t base = i ? 5*(i - 1) + 1 : 0;
+        R_xlen_t base = i ? 5*(i - 1) + 2 : 0;
         SEXP values = VECTOR_ELT(roots, i ? base + 3 : 0);
+        SEXP indices = VECTOR_ELT(roots, i ? base + 4 : 1);
         R_xlen_t size = Rf_xlength(values);
         const int *order = NULL;
         if (i) {
             d->name = column_name(VECTOR_ELT(roots, base));
             d->kind = text(VECTOR_ELT(roots, base + 1));
             d->shape = text(VECTOR_ELT(roots, base + 2));
-            SEXP indices = VECTOR_ELT(roots, base + 4);
-            if (TYPEOF(indices) != NILSXP) {
-                if (TYPEOF(indices) != INTSXP || Rf_xlength(indices) < length ||
-                    Rf_xlength(indices) != size) Rf_error("Incomplete display column");
-                order = INTEGER_RO(indices);
-                for (int j = 0; j < length; ++j)
-                    if (order[j] < 1 || order[j] > size) Rf_error("Invalid display order");
-            }
         }
-        if (!i && TYPEOF(values) == NILSXP) continue;
+        if (!i && TYPEOF(values) == NILSXP) {
+            if (TYPEOF(indices) != NILSXP) Rf_error("Invalid display order");
+            continue;
+        }
+        if (TYPEOF(indices) != NILSXP) {
+            if (TYPEOF(indices) != INTSXP || Rf_xlength(indices) < length ||
+                Rf_xlength(indices) != size) Rf_error("Incomplete display column");
+            order = INTEGER_RO(indices);
+            for (int j = 0; j < length; ++j)
+                if (order[j] < 1 || order[j] > size) Rf_error("Invalid display order");
+        }
         d->size = (size_t)size;
-        if (d->size < (size_t)length || (i && !order && d->size != (size_t)length))
+        if (d->size < (size_t)length || ((i || TYPEOF(values) == STRSXP) && !order && d->size != (size_t)length))
             Rf_error("Incomplete display column");
-        if (TYPEOF(values) == STRSXP) d->text = strings(values, length, order);
-        else {
-            d->order = order;
-            if (TYPEOF(values) == INTSXP) d->integers = INTEGER_RO(values);
-            else if (i && TYPEOF(values) == LGLSXP) d->logical = LOGICAL_RO(values);
-            else if (i && TYPEOF(values) == RAWSXP) d->raw = RAW_RO(values);
-            else if (i && TYPEOF(values) == REALSXP) d->real = REAL_RO(values);
-            else if (i && TYPEOF(values) == CPLXSXP) d->pairs = COMPLEX_RO(values);
-            else Rf_error("Invalid display values");
-        }
+        d->order = order;
+        if (TYPEOF(values) == STRSXP) {
+            if (length) {
+                d->text = STRING_PTR_RO(values);
+                d->read_chars = read_chars;
+            }
+        } else if (TYPEOF(values) == INTSXP) d->integers = INTEGER_RO(values);
+        else if (i && TYPEOF(values) == LGLSXP) d->logical = LOGICAL_RO(values);
+        else if (i && TYPEOF(values) == RAWSXP) d->raw = RAW_RO(values);
+        else if (i && TYPEOF(values) == REALSXP) d->real = REAL_RO(values);
+        else if (i && TYPEOF(values) == CPLXSXP) d->pairs = COMPLEX_RO(values);
+        else Rf_error("Invalid display values");
     }
+    *display_out = display;
+    *n_out = n;
+    return roots;
+}
+
+static SEXP share(SEXP marker, SEXP count, SEXP header, SEXP rows, SEXP names, SEXP name_order, SEXP columns) {
+    int length = number(rows), objects = number(count);
+    Display *display = NULL;
+    R_xlen_t n = 0;
+    prepare_display(length, names, name_order, columns, &display, &n);
     SEXP status = PROTECT(Rf_allocVector(INTSXP, 1));
     int *code = INTEGER(status);
     *code = r4vs_share(text(marker), objects, text(header), length, display, n + 1);
     if (!*code) Rf_error("Invalid data for the selected table");
     UNPROTECT(2);
     return status;
+}
+
+static SEXP export_table(SEXP path, SEXP format, SEXP title, SEXP rows, SEXP names, SEXP name_order, SEXP columns) {
+    int length = number(rows), fmt = number(format);
+    const char *path_str = text(path);
+    const char *title_str = text(title);
+    Display *display = NULL;
+    R_xlen_t n = 0;
+    prepare_display(length, names, name_order, columns, &display, &n);
+    uint64_t bytes = 0;
+    char *err = NULL;
+    int ok = r4vs_export_table(path_str, fmt, title_str, (size_t)length, display, (size_t)(n + 1), &bytes, &err);
+    if (!ok) {
+        size_t elen = err ? strlen(err) : 0;
+        char *copy = (char *)R_alloc(elen + 1, 1);
+        if (err) memcpy(copy, err, elen + 1);
+        else copy[0] = '\0';
+        r4vs_free_error(err);
+        SEXP msg = PROTECT(Rf_mkCharCE(elen ? copy : "Could not export table.", CE_UTF8));
+        SEXP res = Rf_ScalarString(msg);
+        UNPROTECT(2);
+        return res;
+    }
+    SEXP res = PROTECT(Rf_allocVector(REALSXP, 1));
+    REAL(res)[0] = (double)bytes;
+    UNPROTECT(2);
+    return res;
 }
 
 extern int r4vs_image(const char *, const char *, const unsigned char *, unsigned, unsigned, int, int);
@@ -339,7 +428,7 @@ extern int r4vs_image(const char *, const char *, const unsigned char *, unsigne
 // plot's own colours or the background and foreground as two 0xRRGGBB integers.
 static SEXP image(SEXP marker, SEXP header, SEXP raster, SEXP width, SEXP height, SEXP theme) {
     int w = number(width), h = number(height);
-    int themed = TYPEOF(theme) == INTSXP && Rf_xlength(theme) == 2;
+    int themed = TYPEOF(theme) == INTSXP && !ALTREP(theme) && Rf_xlength(theme) == 2;
     if (!themed && theme != R_NilValue) Rf_error("Invalid plot theme");
     // The size check comes first so w * h cannot overflow on 32-bit R.
     if (TYPEOF(raster) != INTSXP || ALTREP(raster) || w < 1 || h < 1 || h > R_XLEN_T_MAX / w ||
@@ -394,8 +483,9 @@ __declspec(dllexport)
 attribute_visible
 #endif
 int sqlite3_r4vs_init(sqlite3 *db, char **error, const sqlite3_api_routines *api) {
-    if (interrupt_problem || !api->progress_handler) {
-        *error = api->mprintf("%s", interrupt_problem ? interrupt_problem : "SQLite progress callbacks unavailable");
+    if (!db || !api || interrupt_problem || !api->progress_handler) {
+        if (error && api && api->mprintf)
+            *error = api->mprintf("%s", interrupt_problem ? interrupt_problem : "SQLite progress callbacks unavailable");
         return SQLITE_ERROR;
     }
     // Poll once per block of VM instructions, avoiding a lock on every row.
@@ -410,7 +500,11 @@ static int receive_interrupt(void *endpoint, unsigned char *frame) {
         if (!ReadFile((HANDLE)endpoint, frame + got, 8 - got, &n, NULL) || !n) return 0;
 #else
         ssize_t n = read((int)(intptr_t)endpoint, frame + got, 8 - got);
-        if (n <= 0) return 0;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        if (n == 0) return 0;
 #endif
         got += (uint32_t)n;
     }
@@ -419,7 +513,10 @@ static int receive_interrupt(void *endpoint, unsigned char *frame) {
 
 #ifdef _WIN32
 static DWORD WINAPI listen_interrupts(void *endpoint) {
-    if (!ConnectNamedPipe((HANDLE)endpoint, NULL) && GetLastError() != ERROR_PIPE_CONNECTED) return 0;
+    if (!ConnectNamedPipe((HANDLE)endpoint, NULL) && GetLastError() != ERROR_PIPE_CONNECTED) {
+        CloseHandle((HANDLE)endpoint);
+        return 0;
+    }
 #else
 static void *listen_interrupts(void *endpoint) {
 #endif
@@ -428,12 +525,18 @@ static void *listen_interrupts(void *endpoint) {
         uint32_t target = (uint32_t)f[0] | (uint32_t)f[1] << 8 | (uint32_t)f[2] << 16 | (uint32_t)f[3] << 24;
         if (f[4] | f[5] | f[6] | f[7]) break;
         LOCK_INTERRUPTS();
+        uint32_t next = generation == UINT32_MAX ? 1 : generation + 1;
         if (armed && target == armed) INTERRUPT_FLAG = 1;
         // The supervisor can finish writing before R returns from readLines.
         // Only one line can be outstanding. Never save a late interrupt.
-        else if (target && target == generation + 1) pending = target;
+        else if (target && target == next) pending = target;
         UNLOCK_INTERRUPTS();
     }
+#ifdef _WIN32
+    CloseHandle((HANDLE)endpoint);
+#else
+    close((int)(intptr_t)endpoint);
+#endif
     return 0;
 }
 
@@ -507,9 +610,11 @@ attribute_visible
 #endif
 void R_init_r4vsview(DllInfo *dll) {
     static const R_CallMethodDef methods[] = {
+        {"deferred_strings", (DL_FUNC)deferred_strings, 1},
         {"incomplete", (DL_FUNC)incomplete, 1},
         {"query", (DL_FUNC)query, 5},
-        {"share", (DL_FUNC)share, 6},
+        {"share", (DL_FUNC)share, 7},
+        {"export_table", (DL_FUNC)export_table, 7},
         {"image", (DL_FUNC)image, 6},
         {"interrupts", (DL_FUNC)interrupts, 1},
         {"arm", (DL_FUNC)arm, 0},

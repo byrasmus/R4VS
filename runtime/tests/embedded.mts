@@ -1,9 +1,10 @@
 import test from 'node:test';
+import {binary, fileMarker, out} from './processes.mts';
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
+import {execFileSync, spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {createInterface} from 'node:readline';
-import {mkdtempSync, readdirSync, rmSync, watch} from 'node:fs';
+import {mkdtempSync, readdirSync, realpathSync, rmSync, watch, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {createServer, type AddressInfo, type Socket} from 'node:net';
@@ -11,8 +12,9 @@ import {createServer, type AddressInfo, type Socket} from 'node:net';
 // Replies and messages are parsed JSON. The assertions check their shape.
 type Json = any;
 
-const runtime = process.env.R4VS_RUNTIME!;
-const probe = process.env.R4VS_PROBE!;
+const suffix = process.platform === 'win32' ? '.exe' : '';
+const runtime = process.env.R4VS_RUNTIME ?? binary;
+const probe = process.env.R4VS_PROBE ?? path.join(out, 'r4vs-embed' + suffix);
 const owner = 19;
 
 test('a late interrupt already in the pipe cannot stop the next execution', {timeout: 10000}, async t => {
@@ -29,8 +31,31 @@ test('a late interrupt already in the pipe cannot stop the next execution', {tim
     cat(readline("next"), "\\n", sep = "")
     .Call("r4vs_console", FALSE)
   })`;
+  // Use R's own host paths, including multi-architecture bin directories.
+  const installs: {path: string; default?: boolean}[] = JSON.parse(
+    execFileSync(runtime, ['--find-r'], {encoding: 'utf8'})
+  );
+  const selected = installs.find(item => item.default);
+  assert.ok(selected, 'Select an installed R for the callback test.');
+  const rscript = path.join(path.dirname(selected.path), 'Rscript' + suffix);
+  const [rHome, libDir] = execFileSync(
+    rscript,
+    ['--vanilla', '-e', "writeLines(c(R.home(), R.home(if (.Platform$OS.type == 'windows') 'bin' else 'lib')))"],
+    {encoding: 'utf8'}
+  )
+    .trim()
+    .split(/\r?\n/);
+  assert.ok(rHome && libDir, 'Rscript did not report its home and shared library directory.');
+  const libKey =
+    process.platform === 'win32' ? 'PATH' : process.platform === 'darwin' ? 'DYLD_LIBRARY_PATH' : 'LD_LIBRARY_PATH';
+  const env = {
+    ...process.env,
+    R_HOME: rHome,
+    [libKey]: libDir + (process.env[libKey] ? path.delimiter + process.env[libKey] : ''),
+    R4VS_CALLBACK: 'a'.repeat(32)
+  };
   const child = spawn(probe, ['--vanilla', '--slave', '-e', start], {
-    env: {...process.env, R4VS_CALLBACK: 'a'.repeat(32)},
+    env,
     windowsHide: true
   });
   const exited = once(child, 'close');
@@ -67,12 +92,12 @@ test('a late interrupt already in the pipe cannot stop the next execution', {tim
   }
 });
 
-test('absent and incompatible callback hosts fail before ready and remove the private session', async () => {
+test('absent and incompatible R hosts fail before ready and remove the private session', async () => {
   const tmp = mkdtempSync(path.join(tmpdir(), 'r4vs-missing-'));
   try {
     // Node starts but refuses R's --vanilla argument.
     for (const host of [path.join(tmp, 'absent'), process.execPath]) {
-      const child = spawn(runtime, ['--callback-test', host], {
+      const child = spawn(runtime, [host], {
         env: {...process.env, TMPDIR: tmp, TEMP: tmp, TMP: tmp},
         windowsHide: true
       });
@@ -89,7 +114,7 @@ test('absent and incompatible callback hosts fail before ready and remove the pr
 });
 
 test('real R callbacks bind answers and interrupts to one execution', {timeout: 20000}, async t => {
-  const child = spawn(runtime, ['--callback-test', probe], {
+  const child = spawn(runtime, [], {
     windowsHide: true,
     stdio: ['pipe', 'pipe', 'inherit']
   });
@@ -103,6 +128,7 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
   }
   try {
     const {session, ready, v} = await read();
+    assert.equal(ready.embedded, true);
     let id = 0;
     function send(command: unknown, origin = 'user', target = session) {
       child.stdin.write(JSON.stringify({v, id: ++id, session: target, command, origin}) + '\n');
@@ -127,6 +153,8 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     async function interrupted(execution: number) {
       assert.equal((await afterStop(execution)).result.error, 'Interrupted');
     }
+    // Name, first and last line of each frame, innermost first.
+    const places = (stop: Json) => stop.scope.frames.map(({name, line, end}: Json) => [name, line, end]);
     const execution = await run(
       'x <- 42; cat("Browse[1]> \\n"); ans <- readline("Ø\\nSpørgsmål? "); browser(); cat(ans)'
     );
@@ -180,7 +208,7 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     const binding = (name: string) => stop.scope.objects.find((item: Json) => item.name === name);
     assert.deepEqual(
       stop.scope.frames.map((f: Json) => f.name),
-      ['f']
+      ['f', '.GlobalEnv']
     );
     assert.equal(binding('værdi').sample, '41');
     assert.equal(binding('active').kind, 'active binding');
@@ -217,11 +245,11 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     assert.match(stop.segment, /g\(værdi\)/);
     assert.deepEqual(
       stop.scope.frames.map((f: Json) => f.name),
-      ['g', 'f']
+      ['g', 'f', '.GlobalEnv']
     );
     assert.equal(binding('z').kind, 'promise');
     const frameRequest = {owner, execution: paused, prompt: stop.prompt, frame: 2};
-    for (const change of [{frame: 0}, {frame: 3}, {answer: 'c'}, {owner: 20}]) {
+    for (const change of [{frame: 0}, {frame: 4}, {answer: 'c'}, {owner: 20}]) {
       send({...frameRequest, ...change});
       assert.ok((await read()).rejected);
     }
@@ -246,7 +274,7 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     await run('debugonce(f);\nf(9)', 17);
     stop = await read();
     assert.equal(stop.kind, 'debug');
-    assert.deepEqual(stop.scope.frames[0], {name: 'f', line: 18});
+    assert.deepEqual(places(stop).at(-1), ['.GlobalEnv', 18, 18]);
     send({owner: owner + 1, execution: stop.id, prompt: stop.prompt, answer: 'c'});
     assert.match((await read()).rejected, /owner|foreign|stale/i);
     send({owner, execution: stop.id, prompt: stop.prompt, interrupt: true});
@@ -262,7 +290,7 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     stop = await read();
     assert.deepEqual(
       stop.scope.frames.map((f: Json) => f.name),
-      ['force_arg', 'caller']
+      ['force_arg', 'caller', '.GlobalEnv']
     );
     assert.equal(binding('x').sample, '99');
     stop = await debugLine('print(x)');
@@ -337,22 +365,13 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
     send('cat(tempdir())');
     const dir: string = (await read()).output;
     async function stopAtMarker(name: string, code: string, signal: AbortSignal) {
-      const marker = Promise.withResolvers<void>();
-      const watcher = watch(dir, (_, file) => {
-        if (file === name) marker.resolve();
-      });
-      signal.addEventListener('abort', () => marker.resolve());
-      try {
-        const execution = await run(code);
-        await marker.promise;
-        signal.throwIfAborted();
-        const start = performance.now();
-        send({execution, owner, interrupt: true});
-        assert.ok((await read()).accepted);
-        return {execution, start};
-      } finally {
-        watcher.close();
-      }
+      const marker = fileMarker(dir, name, signal);
+      const execution = await run(code);
+      await marker;
+      const start = performance.now();
+      send({execution, owner, interrupt: true});
+      assert.ok((await read()).accepted);
+      return {execution, start};
     }
     await t.test('Stop releases a socket writer when the peer stops reading', async t => {
       await withSocket(t.signal, async () => {
@@ -454,45 +473,100 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
       30
     );
     stop = await read();
-    assert.deepEqual(stop.scope.frames, [
-      {name: 'inner', line: 34},
-      {name: 'outer', line: 36}
+    assert.deepEqual(places(stop), [
+      ['inner', 32, 32],
+      ['outer', 34, 34],
+      ['.GlobalEnv', 36, 36]
     ]);
+    assert.deepEqual(stop.scope.here, {start: 32, text: 'inner <- function() browser()'});
     assert.equal((await debugLine('c')).result.error, null);
-    // The nested call still refers to the previous parse, even though
-    // both source references can be named <text>.
+    // Functions from an earlier run keep the lines they had there.
     await run('outer()', 80);
     stop = await read();
-    assert.deepEqual(stop.scope.frames, [
-      {name: 'inner', line: null},
-      {name: 'outer', line: 80}
+    assert.deepEqual(places(stop), [
+      ['inner', 32, 32],
+      ['outer', 34, 34],
+      ['.GlobalEnv', 80, 80]
     ]);
     assert.equal((await debugLine('c')).result.error, null);
     await run('wrapper <- function() {\n  tmp <-\n    inner()\n}\nwrapper(\n)', 12);
     stop = await read();
-    assert.deepEqual(stop.scope.frames, [
-      {name: 'inner', line: null},
-      {name: 'wrapper', line: 16}
+    assert.deepEqual(places(stop), [
+      ['inner', 32, 32],
+      ['wrapper', 13, 14],
+      ['.GlobalEnv', 16, 17]
     ]);
+    // A function typed in the Console names no line, and a file's own path follows it.
     assert.equal((await debugLine('c')).result.error, null);
+    send({owner, console: 'inner <- function() browser()', sourceLine: 5, sourcePath: 'C:/proj/å.R'});
+    while (!(await read()).result);
+    await run('outer()', 90);
+    stop = await read();
+    assert.deepEqual(stop.scope.frames[0], {name: 'inner', path: 'C:/proj/å.R', line: 5, end: 5});
+    assert.equal(stop.scope.frames[2].path, null);
+    assert.equal((await debugLine('c')).result.error, null);
+    await t.test('code built in a folder that is gone keeps the stack and the variables', async () => {
+      await run(
+        'gone <- local({ code <- c("function(z) {", "  browser()", "  z", "}"); ' +
+          'eval(parse(text = code, keep.source = TRUE, srcfile = srcfilecopy("R/gone.R", code, isFile = TRUE))) }); ' +
+          'local({ file <- attr(attr(gone, "srcref"), "srcfile"); file$wd <- file.path(tempdir(), "never") }); gone(7)',
+        1
+      );
+      stop = await read();
+      assert.equal(stop.scope.frames[0].name, 'gone');
+      assert.equal(stop.scope.frames[0].path, null);
+      assert.ok(stop.scope.objects.some((o: {name: string}) => o.name === 'z'));
+      assert.equal((await debugLine('c')).result.error, null);
+      send('rm(gone)');
+      assert.equal((await read()).result.error, null);
+    });
+    await t.test('a breakpoint stops at its own line and the next step follows', async t => {
+      const file = path.join(mkdtempSync(path.join(tmpdir(), 'r4vs-bp-')), 'bp å.R');
+      t.after(() => rmSync(path.dirname(file), {recursive: true, force: true}));
+      writeFileSync(file, '# note\nbp <- function(x) {\n  y <- x + 1\n  y * 2\n}\n');
+      const name = file.replaceAll('\\', '/');
+      send(`source(${JSON.stringify(name)}, keep.source = TRUE, encoding = "UTF-8")`);
+      assert.equal((await read()).result.error, null);
+      send({breakpoints: {path: name, lines: [3]}});
+      assert.deepEqual((await read()).result.breakpoints, [3]);
+      await run('bp(1)', 7);
+      stop = await read();
+      assert.deepEqual(places(stop), [
+        ['bp', 3, 3],
+        ['.GlobalEnv', 7, 7]
+      ]);
+      assert.equal(realpathSync.native(stop.scope.frames[0].path), realpathSync.native(file));
+      assert.deepEqual(stop.scope.here, {start: 2, text: 'bp <- function(x) {\n  y <- x + 1\n  y * 2\n}'});
+      // A call from the prompt that stops further in is where the user stands, not the breakpoint.
+      stop = await debugLine('(function() { nested <- 1; browser(); 0 })()');
+      assert.ok(stop.scope.frames.length > 2);
+      assert.ok(stop.scope.objects.some((o: {name: string}) => o.name === 'nested'));
+      stop = await debugLine('c');
+      assert.equal(places(stop)[0][0], 'bp');
+      while (stop.kind === 'debug' && places(stop)[0][1] === 3) stop = await debugLine('n');
+      assert.deepEqual(places(stop)[0], ['bp', 4, 4]);
+      assert.match((await debugLine('c')).output, /\[1\] 4/);
+    });
     await t.test('manual Stop rolls back SQLite before returning to the same Console', async t => {
       send('cat(requireNamespace("RSQLite", quietly = TRUE))');
       if ((await read()).output !== 'TRUE') return t.skip('Requires RSQLite');
+      send(`library(RSQLite)
+        con <- dbConnect(SQLite(), file.path(tempdir(), "test.sqlite"))
+        dbExecute(con, "ATTACH DATABASE ? AS other", params = list(file.path(tempdir(), "other.sqlite")))
+        dbExecute(con, "CREATE TABLE sums(n INTEGER)")
+        dbExecute(con, "CREATE TABLE other.sums(n INTEGER)")
+        dbExecute(con, "CREATE TEMP TABLE sentinel AS SELECT 42 AS x")
+        dbGetQuery(con, "SELECT load_extension(?, 'sqlite3_r4vs_init')",
+          params = list(getLoadedDLLs()[["r4vsview"]][["path"]]))`);
+      assert.equal((await read()).result.error, null);
+      // CREATE TABLE also writes both journals. Observe only the INSERTs,
+      // otherwise Stop can arrive before the first statement starts.
       const writes = new Map(
         ['test.sqlite-journal', 'other.sqlite-journal'].map(name => [name, Promise.withResolvers<void>()])
       );
       const watcher = watch(dir, (_: string, name: string | null) => writes.get(name!)?.resolve());
-      const timeout = AbortSignal.timeout(10000);
+      const timeout = AbortSignal.any([t.signal, AbortSignal.timeout(10000)]);
       try {
-        send(`library(RSQLite)
-          con <- dbConnect(SQLite(), file.path(tempdir(), "test.sqlite"))
-          dbExecute(con, "ATTACH DATABASE ? AS other", params = list(file.path(tempdir(), "other.sqlite")))
-          dbExecute(con, "CREATE TABLE sums(n INTEGER)")
-          dbExecute(con, "CREATE TABLE other.sums(n INTEGER)")
-          dbExecute(con, "CREATE TEMP TABLE sentinel AS SELECT 42 AS x")
-          dbGetQuery(con, "SELECT load_extension(?, 'sqlite3_r4vs_init')",
-            params = list(getLoadedDLLs()[["r4vsview"]][["path"]]))`);
-        assert.equal((await read()).result.error, null);
         // Distinct journals prove that both writes started within one execution.
         const execution = await run(`for (schema in c("main", "other"))
           tryCatch(dbExecute(con, paste0("INSERT INTO ", schema, ".sums SELECT 0 UNION ALL
@@ -500,6 +574,7 @@ test('real R callbacks bind answers and interrupts to one execution', {timeout: 
             SELECT SUM(x) FROM seq)")), error = function(e) cat(conditionMessage(e), "\\n"))
           invisible(readline("after rollback"))`);
         for (const {promise} of writes.values()) {
+          timeout.throwIfAborted();
           await Promise.race([promise, once(timeout, 'abort').then(() => timeout.throwIfAborted())]);
           const start = performance.now();
           send({execution, owner, interrupt: true});

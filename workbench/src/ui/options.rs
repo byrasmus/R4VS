@@ -124,16 +124,26 @@ impl Ui {
             }
         }
         for (id, name) in SIZES {
-            let value = field(id).value();
-            let value = value.trim();
-            if value == options::get(original, name).unwrap_or_default() {
+            let raw = field(id).value();
+            let raw = raw.trim();
+            let current = options::get(original, name).unwrap_or_default();
+            if raw == current {
+                continue;
+            }
+            let value = raw.replace(',', ".");
+            if value == current {
                 continue;
             }
             if !value.is_empty() && !value.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0) {
                 error = Some("Give the figure size in inches, such as 5 or 3.5.");
                 continue;
             }
-            options::set(&mut text, name, (!value.is_empty()).then_some(value), lines);
+            options::set(
+                &mut text,
+                name,
+                (!value.is_empty()).then_some(value.as_str()),
+                lines,
+            );
         }
         el("chunk-head").set_inner_text(text.trim_end());
         let alert = el("chunk-options-error");
@@ -164,13 +174,13 @@ pub(super) fn close(apply: bool) {
     }
     // A click outside keeps the other choices and tells which one it could not.
     if let Some(error) = error {
-        el("state").set_inner_text(&format!("Not saved: {error}"));
+        set_source_status(&format!("Not saved: {error}"));
     }
     if text == original {
         return;
     }
     let Some((old, new)) = UI.with_borrow(|ui| ui.source.replaced(start, &original, &text)) else {
-        el("state").set_inner_text("The chunk changed. Open its options again");
+        set_source_status("The chunk changed. Open its options again");
         return;
     };
     let new = &text[new];

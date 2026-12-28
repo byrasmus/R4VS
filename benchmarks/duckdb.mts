@@ -1,4 +1,4 @@
-// Pass the disposable output directory of node runtime/build.mts --callback-test.
+// Pass the output directory containing r4vs-runtime, r4vs-embed and r4vsview.
 // The selected R installation needs DBI and duckdb. No persistent database is opened.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
@@ -8,14 +8,13 @@ import path from 'node:path';
 import {readReplies, type Reply} from '../extension/src/reply.ts';
 
 const out = process.argv[2];
-assert.ok(out, 'Pass the directory containing the supervisor and callback probe.');
+assert.ok(out, 'Pass the directory containing the supervisor and embedded R host.');
 const suffix = process.platform === 'win32' ? '.exe' : '';
 const runtime = path.resolve(out, 'r4vs-runtime' + suffix);
-const probe = path.resolve(out, 'embedded' + suffix);
 
-for (const mode of ['standard', 'callback']) {
-  const manual = mode === 'callback';
-  const child = spawn(runtime, manual ? ['--callback-test', probe] : [], {
+for (const origin of ['agent', 'user'] as const) {
+  const manual = origin === 'user';
+  const child = spawn(runtime, [], {
     stdio: ['pipe', 'pipe', 'inherit'],
     windowsHide: true
   });
@@ -32,7 +31,7 @@ for (const mode of ['standard', 'callback']) {
     assert.ok(ready);
     let id = 0;
     function send(command: unknown) {
-      child.stdin.write(JSON.stringify({v, session, id: ++id, command, origin: manual ? 'user' : 'agent'}) + '\n');
+      child.stdin.write(JSON.stringify({v, session, id: ++id, command, origin}) + '\n');
       return id;
     }
     async function run(code: string) {
@@ -49,7 +48,7 @@ for (const mode of ['standard', 'callback']) {
       invisible(dbExecute(con, "CREATE TEMP TABLE sentinel AS SELECT 42 AS x"))
       work <- function() dbGetQuery(con, "SELECT sum(nextval('progress')) AS total FROM range(100000000)")$total
       cat(as.character(packageVersion("duckdb")))`);
-    console.log({mode, version, r: ready.version});
+    console.log({origin, embedded: !!ready.embedded, version, r: ready.version});
     const reset = 'invisible(dbExecute(con, "CREATE OR REPLACE TEMP SEQUENCE progress"))';
     await run(reset);
     const start = performance.now();

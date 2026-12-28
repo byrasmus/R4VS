@@ -1,5 +1,6 @@
-//! Find and replace in Source. Matches are byte ranges into the text itself, which is
-//! never copied or lowercased, so an offset cannot drift where a letter changes length.
+//! Find and replace helpers for Source. Actual matching runs in the browser's Unicode
+//! `RegExp` engine so plain and regular-expression searches share one case-folding and
+//! word-boundary implementation (Unicode Simple Case Folding, matching RStudio and VS Code).
 use std::ops::Range;
 
 #[derive(Default, Clone, PartialEq, Eq)]
@@ -7,23 +8,18 @@ pub struct Query {
     pub needle: String,
     pub case: bool,
     pub word: bool,
+    pub regex: bool,
 }
 
-fn lower(c: char) -> char {
-    let mut all = c.to_lowercase();
-    match (all.next(), all.next()) {
-        (Some(one), None) => one,
-        // İ becomes two characters, and then only itself is the same letter.
-        _ => c,
-    }
-}
-
-fn upper(c: char) -> char {
-    let mut all = c.to_uppercase();
-    match (all.next(), all.next()) {
-        (Some(one), None) => one,
-        _ => c,
-    }
+/// Patterns and scan options for the browser's `RegExp` engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Compiled {
+    pub pattern: String,
+    /// Legacy non-Unicode fallback when a user regex uses escapes `/u` rejects (such as `\-`).
+    pub fallback: Option<String>,
+    pub ignore_case: bool,
+    /// Stay within each line unless a regex explicitly names `\n`.
+    pub per_line: bool,
 }
 
 fn in_word(c: Option<char>) -> bool {
@@ -31,66 +27,91 @@ fn in_word(c: Option<char>) -> bool {
 }
 
 impl Query {
-    /// Every match in order. None overlaps the one before it.
-    pub fn matches(&self, text: &str) -> Vec<Range<usize>> {
-        let mut found = Vec::new();
-        let Some(first) = self.needle.chars().next() else {
-            return found;
-        };
-        // Bytes that can start a match. The rest of the text is only passed over.
-        let forms = if self.case {
-            [first; 3]
-        } else {
-            [first, lower(first), upper(first)]
-        };
-        let [a, b, c] = forms.map(|c| {
-            let mut bytes = [0; 4];
-            c.encode_utf8(&mut bytes);
-            bytes[0]
-        });
-        let bytes = text.as_bytes();
-        let mut from = 0;
-        while let Some(at) = bytes[from..]
-            .iter()
-            .position(|&x| x == a || x == b || x == c)
-        {
-            let at = from + at;
-            from = match self.ends(text, at) {
-                Some(end) => {
-                    found.push(at..end);
-                    end
-                }
-                None => at + 1,
-            };
+    /// Builds the `RegExp` pattern for this query, or `None` when the search text is empty.
+    pub fn compile(&self) -> Option<Compiled> {
+        if self.needle.is_empty() {
+            return None;
         }
-        found
-    }
-
-    // Where a match that starts here ends.
-    fn ends(&self, text: &str, at: usize) -> Option<usize> {
-        let rest = &text[at..];
-        let end = at
-            + if self.case {
-                rest.starts_with(&self.needle)
-                    .then_some(self.needle.len())?
+        let ignore_case = !self.case;
+        if !self.regex {
+            let escaped = literal(&self.needle);
+            // Like RStudio, a sign at the edge of a literal needle needs no word boundary.
+            let left = if self.word && in_word(self.needle.chars().next()) {
+                r"(?<![\p{L}\p{N}_])"
             } else {
-                let mut shown = rest.char_indices();
-                for wanted in self.needle.chars() {
-                    let (_, c) = shown.next()?;
-                    if c != wanted && lower(c) != lower(wanted) {
-                        return None;
-                    }
-                }
-                shown.next().map_or(rest.len(), |(i, _)| i)
+                ""
             };
-        // Like RStudio, a sign at the edge of the needle needs no word boundary.
-        let cut =
-            |inside: Option<char>, outside: Option<char>| !in_word(inside) || !in_word(outside);
-        let whole = !self.word
-            || cut(self.needle.chars().next(), text[..at].chars().next_back())
-                && cut(self.needle.chars().next_back(), text[end..].chars().next());
-        whole.then_some(end)
+            let right = if self.word && in_word(self.needle.chars().next_back()) {
+                r"(?![\p{L}\p{N}_])"
+            } else {
+                ""
+            };
+            return Some(Compiled {
+                pattern: format!("{left}{escaped}{right}"),
+                fallback: None,
+                ignore_case,
+                per_line: false,
+            });
+        }
+        let needle = &self.needle;
+        let pattern = if self.word {
+            // \b does not know æ, ø and å.
+            format!(r"(?<![\p{{L}}\p{{N}}_])(?:{needle})(?![\p{{L}}\p{{N}}_])")
+        } else {
+            needle.clone()
+        };
+        let fallback = Some(if self.word {
+            format!(r"\b(?:{needle})\b")
+        } else {
+            needle.clone()
+        });
+        Some(Compiled {
+            pattern,
+            fallback,
+            ignore_case,
+            per_line: !crosses_lines(needle),
+        })
     }
+}
+
+/// Converts sorted, non-overlapping, non-empty UTF-16 `(start, end)` pairs into UTF-8 byte ranges
+/// into `text`. Returns `None` if `units` has odd length or violates ordering or char boundaries.
+pub fn utf16_ranges(text: &str, units: &[u32], ascii: bool) -> Option<Vec<Range<usize>>> {
+    debug_assert!(!ascii || text.is_ascii());
+    let (pairs, remainder) = units.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    if ascii {
+        let mut prev = 0usize;
+        for &[start, end] in pairs {
+            let (start, end) = (start as usize, end as usize);
+            if start < prev || start >= end || end > text.len() {
+                return None;
+            }
+            prev = end;
+            out.push(start..end);
+        }
+        return Some(out);
+    }
+    let mut chars = text.char_indices();
+    let mut utf16 = 0;
+    let mut next_byte = |target: u32| -> Option<usize> {
+        while utf16 < target {
+            utf16 += chars.next()?.1.len_utf16() as u32;
+        }
+        (utf16 == target).then_some(chars.offset())
+    };
+    for &[start, end] in pairs {
+        let start = next_byte(start)?;
+        let end = next_byte(end)?;
+        if start >= end {
+            return None;
+        }
+        out.push(start..end);
+    }
+    Some(out)
 }
 
 /// The match to go to from a selection, past the end of the text if need be.
@@ -124,8 +145,35 @@ pub fn replace_all<'a>(
     Some((span, new))
 }
 
+/// Computes the UTF-16 caret offset after `replace_all` so the caret never lands on a stale
+/// offset or inside a surrogate pair when replacements change text length.
+pub fn caret_after_replace<'a>(
+    text: &str,
+    matches: &[Range<usize>],
+    with: impl Fn(usize) -> &'a str,
+    caret_byte: usize,
+    caret_utf16: u32,
+) -> u32 {
+    let mut offset = caret_utf16 as isize;
+    for (i, found) in matches.iter().enumerate() {
+        if found.start >= caret_byte {
+            break;
+        }
+        let added = with(i).encode_utf16().count() as isize;
+        if found.end <= caret_byte {
+            let removed = text[found.start..found.end].encode_utf16().count() as isize;
+            offset += added - removed;
+        } else {
+            let before = text[found.start..caret_byte].encode_utf16().count() as isize;
+            offset += added - before;
+            break;
+        }
+    }
+    offset.max(0) as u32
+}
+
 /// Whether a pattern names a line break. In \\n the backslash itself is escaped.
-pub fn crosses_lines(pattern: &str) -> bool {
+fn crosses_lines(pattern: &str) -> bool {
     let mut signs = pattern.chars();
     while let Some(sign) = signs.next() {
         if sign == '\\' && signs.next() == Some('n') {
@@ -179,55 +227,96 @@ pub fn expand(with: &str, groups: &[String]) -> String {
 mod tests {
     use super::*;
 
-    fn found<'a>(text: &'a str, needle: &str, case: bool, word: bool) -> Vec<(usize, &'a str)> {
-        let query = Query {
-            needle: needle.into(),
-            case,
-            word,
-        };
-        let ranges = query.matches(text).into_iter();
-        ranges.map(|r| (r.start, &text[r])).collect()
-    }
-
     #[test]
-    fn matches_point_into_the_original_text() {
-        assert_eq!(
-            found("🌊 Blå BLÅ blå", "blå", false, false),
-            [(5, "Blå"), (10, "BLÅ"), (15, "blå")]
-        );
-        assert_eq!(found("🌊 Blå BLÅ blå", "blå", true, false), [(15, "blå")]);
-        // Letters whose other case is longer or missing.
-        assert_eq!(found("İİ ı i I", "i", false, false), [(8, "i"), (10, "I")]);
-        assert_eq!(found("Straße STRASSE", "ß", false, false), [(4, "ß")]);
-        assert_eq!(
-            found("ØRE øre", "Øre", false, false),
-            [(0, "ØRE"), (5, "øre")]
-        );
-        assert_eq!(found("aaaa", "aa", false, false), [(0, "aa"), (2, "aa")]);
-        assert_eq!(found("x\ny", "\n", false, false), [(1, "\n")]);
-        assert_eq!(found("abc", "", false, false), []);
-        assert_eq!(found("ab", "abc", false, false), []);
-        assert_eq!(found("æøå", "ø", false, false), [(2, "ø")]);
-    }
+    fn compile_builds_escaped_literal_and_rstudio_word_boundaries() {
+        assert_eq!(Query::default().compile(), None);
+        let plain = Query {
+            needle: "f(x)".into(),
+            case: false,
+            word: true,
+            regex: false,
+        }
+        .compile()
+        .unwrap();
+        assert_eq!(plain.pattern, r"(?<![\p{L}\p{N}_])f\(x\)");
+        assert_eq!(plain.fallback, None);
+        assert!(plain.ignore_case);
+        assert!(!plain.per_line);
 
-    #[test]
-    fn whole_words_end_at_signs_and_a_sign_needs_no_boundary() {
-        assert_eq!(
-            found("x xy x_1 (x) æx", "x", false, true),
-            [(0, "x"), (10, "x")]
-        );
-        assert_eq!(found("a <- b", "<-", false, true), [(2, "<-")]);
-        assert_eq!(found("a<-b", "<-", false, true), [(1, "<-")]);
-    }
+        let sign = Query {
+            needle: "<-".into(),
+            case: false,
+            word: true,
+            regex: false,
+        }
+        .compile()
+        .unwrap();
+        assert_eq!(sign.pattern, "<-");
 
-    #[test]
-    fn steps_go_round_and_all_replacements_are_one_edit() {
-        let text = "ab ab ab";
-        let all = Query {
-            needle: "ab".into(),
+        let word = Query {
+            needle: "K".into(),
+            case: false,
+            word: true,
+            regex: false,
+        }
+        .compile()
+        .unwrap();
+        assert_eq!(word.pattern, r"(?<![\p{L}\p{N}_])K(?![\p{L}\p{N}_])");
+
+        let re = Query {
+            needle: "a+b".into(),
+            case: true,
+            word: true,
+            regex: true,
+        }
+        .compile()
+        .unwrap();
+        assert_eq!(re.pattern, r"(?<![\p{L}\p{N}_])(?:a+b)(?![\p{L}\p{N}_])");
+        assert_eq!(re.fallback.as_deref(), Some(r"\b(?:a+b)\b"));
+        assert!(!re.ignore_case);
+        assert!(re.per_line);
+
+        let multiline = Query {
+            needle: r"a\nb".into(),
+            regex: true,
             ..Default::default()
         }
-        .matches(text);
+        .compile()
+        .unwrap();
+        assert!(!multiline.per_line);
+    }
+
+    #[test]
+    fn utf16_ranges_convert_ascii_danish_emoji_and_reject_bad_offsets() {
+        let text = "🌊 Blå K";
+        // 🌊 = 2 UTF-16 units (4 bytes), ' ' = 1, Blå = 3 units (4 bytes), ' ' = 1, K = 1 unit (3 bytes)
+        let ranges = utf16_ranges(text, &[3, 6, 7, 8], false).unwrap();
+        assert_eq!(ranges, [5..9, 10..13]);
+        assert_eq!(&text[ranges[0].clone()], "Blå");
+        assert_eq!(&text[ranges[1].clone()], "K");
+        // Mid-surrogate offset 1 inside 🌊 must be rejected rather than panicking.
+        assert_eq!(utf16_ranges(text, &[1, 2], false), None);
+        assert_eq!(utf16_ranges(text, &[0], false), None);
+        assert_eq!(
+            utf16_ranges("abcd", &[0, 1, 2, 4], true).as_deref(),
+            Some(&[0..1, 2..4][..])
+        );
+        assert_eq!(utf16_ranges("abcd", &[2, 4, 0, 1], true), None);
+        assert_eq!(utf16_ranges("abcd", &[0, 3, 2, 4], true), None);
+        assert_eq!(utf16_ranges("abcd", &[1, 1], true), None);
+        assert_eq!(utf16_ranges("abc", &[2, 4], true), None);
+        assert_eq!(utf16_ranges(text, &[3, 3], false), None);
+        assert_eq!(utf16_ranges(text, &[0, 2, 1, 3], false), None);
+        assert_eq!(
+            utf16_ranges(text, &[0, 2, 2, 8], false).unwrap(),
+            [0..4, 4..13]
+        );
+    }
+
+    #[test]
+    fn steps_go_round_and_all_replacements_adjust_caret() {
+        let text = "ab ab ab";
+        let all = vec![0..2, 3..5, 6..8];
         assert_eq!(step(&all, 0..0, false), Some(0));
         assert_eq!(step(&all, 0..2, false), Some(1));
         assert_eq!(step(&all, 6..8, false), Some(0));
@@ -239,6 +328,16 @@ mod tests {
             Some((3..9, "øre, øre".into()))
         );
         assert_eq!(replace_all(text, &[], |_| "x"), None);
+
+        // Caret after matches that shrink and grow (including emoji surrogate pair).
+        let src = "🌊 aaaa bbbb end";
+        // "aaaa" at 5..9 (u16 3..7), "bbbb" at 10..14 (u16 8..12), "end" starts at byte 15 (u16 13)
+        assert_eq!(
+            caret_after_replace(src, &[5..9, 10..14], |_| "x", 15, 13),
+            7
+        );
+        // Caret inside the first match moves to the end of its replacement.
+        assert_eq!(caret_after_replace(src, &[5..9, 10..14], |_| "🌊", 7, 5), 5);
     }
 
     #[test]

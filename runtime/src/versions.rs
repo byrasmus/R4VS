@@ -5,11 +5,24 @@ use std::cmp::Ordering;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-const NAME: &str = if cfg!(windows) { "Rterm.exe" } else { "R" };
+pub(crate) const NAME: &str = if cfg!(windows) { "Rterm.exe" } else { "R" };
+
+/// The R that starts when no explicit path is configured.
+fn default_r() -> Option<PathBuf> {
+    on_path().or_else(registered)
+}
+
+/// The R selected by command-line argument `arg_index`, then PATH, then the Windows registry.
+pub(crate) fn selected(arg_index: usize) -> Option<PathBuf> {
+    std::env::args_os()
+        .nth(arg_index)
+        .map(PathBuf::from)
+        .or_else(default_r)
+}
 
 #[derive(Serialize, Debug, PartialEq)]
 struct Install {
-    /// Empty when the folder does not name a version, as for an R found only through PATH.
+    /// Empty when R's own files are not beside the executable.
     version: String,
     path: PathBuf,
     /// The R that starts while `r4vs.rPath` is empty.
@@ -21,12 +34,14 @@ struct Install {
 /// Prints the installations as one JSON array, the default first and then newest first.
 /// `selected` is `r4vs.rPath`, listed even when no search finds it.
 pub(crate) fn print(selected: Option<PathBuf>) -> io::Result<()> {
-    let default = on_path().or_else(registered);
+    let default = default_r();
     let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
     };
-    let installs = listing(default, installed(), selected, same, |path| path.is_file());
+    let installs = listing(default, installed(), selected, same, |path| {
+        path.is_file().then(|| version(path))
+    });
     let mut out = io::stdout().lock();
     serde_json::to_writer(&mut out, &installs)?;
     writeln!(out)
@@ -39,16 +54,19 @@ fn listing(
     installed: Vec<PathBuf>,
     selected: Option<PathBuf>,
     same: impl Fn(&Path, &Path) -> bool,
-    exists: impl Fn(&Path) -> bool,
+    version: impl Fn(&Path) -> Option<String>,
 ) -> Vec<Install> {
     let mut installs: Vec<Install> = Vec::new();
     for path in default.iter().chain(&installed).chain(&selected) {
-        if !exists(path) || installs.iter().any(|other| same(&other.path, path)) {
+        if installs.iter().any(|other| same(&other.path, path)) {
             continue;
         }
+        let Some(version) = version(path) else {
+            continue;
+        };
         let is = |other: &Option<PathBuf>| other.as_deref().is_some_and(|other| same(other, path));
         installs.push(Install {
-            version: version(path),
+            version,
             default: is(&default),
             current: if selected.is_some() {
                 is(&selected)
@@ -63,24 +81,149 @@ fn listing(
     installs
 }
 
-/// The R a bare `Rterm.exe` or `R` starts.
+/// The R a bare `Rterm.exe` or `R` starts. A relative entry would name another R in each folder.
 fn on_path() -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|folder| folder.is_absolute())
         .map(|folder| folder.join(NAME))
-        .find(|path| path.is_file())
+        .find(|path| {
+            #[cfg(unix)]
+            if nix::unistd::access(path.as_path(), nix::unistd::AccessFlags::X_OK).is_err() {
+                return false;
+            }
+            path.is_file()
+        })
 }
 
-/// The version an installation folder names: `R-4.6.2` on Windows, `Versions/4.4-arm64` on
-/// macOS and `/opt/R/4.4.2` on Linux. An R found only through PATH may not name one.
+/// Strips Windows `\\?\` verbatim prefixes from canonicalized paths because R's Windows C runtime
+/// (`R_HOME` and DLL lookup) rejects extended-length `\\?\` paths.
+#[cfg(windows)]
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    use std::ffi::OsString;
+    use std::path::{Component, Prefix};
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return path;
+    };
+    let mut out = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => PathBuf::from(format!("{}:", char::from(drive))),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut s = OsString::from(r"\\");
+            s.push(server);
+            s.push(r"\");
+            s.push(share);
+            PathBuf::from(s)
+        }
+        _ => return path,
+    };
+    for component in components {
+        out.push(component.as_os_str());
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    path
+}
+
+/// R's home directory beside `path`, located without starting R. R keeps its home in the folder
+/// above `bin` on Windows and macOS, and in `lib/R` or `lib64/R` beside `bin` on Linux
+/// (R Installation and Administration, 2.4).
+fn home_of(canonical: &Path) -> Option<PathBuf> {
+    canonical
+        .ancestors()
+        .skip(2)
+        .take(2)
+        .flat_map(|root| ["", "lib/R", "lib64/R"].map(|home| root.join(home)))
+        .find(|home| home.join("library/base/DESCRIPTION").is_file())
+}
+
+fn r_version_from_home(home: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(home.join("library/base/DESCRIPTION")).ok()?;
+    let version = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Version:"))?;
+    Some(version.trim().to_owned())
+}
+
+// `r4vs-embed` uses `RSTART_VERSION == 1` (`R_DefParamsEx`), introduced in R 4.2.0.
+// Require R 4.x >= 4.2 so older/newer major ABIs fall back cleanly to the configured executable.
+fn supports_embedded_abi(version: &str) -> bool {
+    let mut parts = version.split('.');
+    parts.next() == Some("4")
+        && parts
+            .next()
+            .and_then(|part| part.parse::<u32>().ok())
+            .is_some_and(|minor| minor >= 2)
+}
+
+// A configured wrapper or a missing executable must never select a nearby R
+// installation by accident. Resolve links before choosing both home and libraries.
+pub(crate) fn embedded_r(executable: &Path) -> Option<(PathBuf, PathBuf)> {
+    if !executable.is_file() {
+        return None;
+    }
+    let name = executable.file_name()?.to_str()?;
+    let name_matches = if cfg!(windows) {
+        name.eq_ignore_ascii_case(NAME)
+    } else {
+        name == NAME
+    };
+    if !name_matches {
+        return None;
+    }
+    let canonical = strip_verbatim(executable.canonicalize().ok()?);
+    let home = home_of(&canonical)?;
+    #[cfg(unix)]
+    if canonical.file_name()? != NAME
+        || canonical.parent()?.file_name()? != "bin"
+        || !home.starts_with(canonical.parent()?.parent()?)
+    {
+        return None;
+    }
+    let ver = r_version_from_home(&home)?;
+    if !supports_embedded_abi(&ver) {
+        return None;
+    }
+    #[cfg(windows)]
+    let dir = {
+        let bin = home.join("bin");
+        let parent = canonical.parent()?;
+        // If the executable lives in a bin/<arch>/ subdirectory (e.g. bin/i386/Rterm.exe),
+        // require that exact architecture subdir to match R_ARCH instead of silently switching.
+        let arch = bin.join(R_ARCH);
+        let candidates = if parent == bin {
+            [Some(arch), Some(bin)]
+        } else if parent.parent() == Some(bin.as_path())
+            && parent.file_name()?.to_str()?.eq_ignore_ascii_case(R_ARCH)
+        {
+            [Some(parent.to_path_buf()), None]
+        } else {
+            return None;
+        };
+        candidates
+            .into_iter()
+            .flatten()
+            .find(|dir| dir.join("R.dll").is_file() && dir.join("Rgraphapp.dll").is_file())?
+    };
+    #[cfg(unix)]
+    let dir = {
+        let lib = home.join("lib");
+        lib.join(std::env::consts::DLL_PREFIX.to_owned() + "R" + std::env::consts::DLL_SUFFIX)
+            .is_file()
+            .then_some(lib)?
+    };
+    Some((home, dir))
+}
+
+/// The version R's own base package states, read without starting R.
 fn version(path: &Path) -> String {
-    path.ancestors()
-        .filter_map(|folder| folder.file_name()?.to_str())
-        .map(|name| name.strip_prefix("R-").unwrap_or(name))
-        .find(|name| name.starts_with(|c: char| c.is_ascii_digit()) && name.contains('.'))
-        // macOS names the architecture after the version, which R itself does not report.
-        .map(|name| name.split('-').next().unwrap_or(name))
+    path.canonicalize()
+        .ok()
+        .and_then(|path| home_of(&path))
+        .and_then(|home| r_version_from_home(&home))
         .unwrap_or_default()
-        .to_owned()
 }
 
 /// Orders `4.10.0` after `4.9.1` by comparing the numbers in the label.
@@ -95,28 +238,21 @@ fn newer(a: &str, b: &str) -> Ordering {
 }
 
 // The Windows installer registers R without adding it to PATH. The user's own installation
-// comes before the machine's, like R's own launchers.
+// comes before the machine's, like R's own launchers. Native Unicode registry calls avoid
+// reg.exe's OEM code page, which corrupts non-ASCII user profile paths.
 #[cfg(windows)]
-pub(crate) fn registered() -> Option<PathBuf> {
-    ["HKCU", "HKLM"].iter().find_map(|hive| {
-        let text = reg(&format!(r"{hive}\SOFTWARE\R-core\R"), false)?;
-        install_paths(&text).into_iter().next().and_then(rterm)
-    })
+fn registered() -> Option<PathBuf> {
+    install_paths(false).into_iter().find_map(rterm)
 }
 
 #[cfg(not(windows))]
-pub(crate) fn registered() -> Option<PathBuf> {
+fn registered() -> Option<PathBuf> {
     None
 }
 
 #[cfg(windows)]
 fn installed() -> Vec<PathBuf> {
-    ["HKCU", "HKLM"]
-        .iter()
-        .filter_map(|hive| reg(&format!(r"{hive}\SOFTWARE\R-core\R"), true))
-        .flat_map(|text| install_paths(&text))
-        .filter_map(rterm)
-        .collect()
+    install_paths(true).into_iter().filter_map(rterm).collect()
 }
 
 #[cfg(target_os = "macos")]
@@ -144,35 +280,50 @@ fn subfolders(root: &str) -> impl Iterator<Item = PathBuf> {
 }
 
 #[cfg(windows)]
-fn reg(key: &str, every_version: bool) -> Option<String> {
-    let mut args = vec!["query", key, "/v", "InstallPath"];
-    if every_version {
-        args.push("/s");
-    }
-    let output = std::process::Command::new("reg").args(args).output().ok()?;
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
-}
+fn install_paths(every_version: bool) -> Vec<PathBuf> {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
 
-/// The `InstallPath` values in `reg query` output, in order.
-#[cfg(any(windows, test))]
-fn install_paths(text: &str) -> Vec<PathBuf> {
-    text.lines()
-        .filter_map(|line| {
-            let (name, value) = line.split_once("REG_SZ")?;
-            (name.trim() == "InstallPath").then(|| PathBuf::from(value.trim()))
-        })
-        .collect()
+    let mut paths = Vec::new();
+    for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let Ok(root) = RegKey::predef(hive).open_subkey_with_flags(r"SOFTWARE\R-core\R", KEY_READ)
+        else {
+            continue;
+        };
+        if let Ok(path) = root.get_value::<std::ffi::OsString, _>("InstallPath") {
+            let path = PathBuf::from(path);
+            if path.is_absolute() {
+                paths.push(path);
+            }
+        }
+        if !every_version {
+            continue;
+        }
+        for name in root.enum_keys().flatten() {
+            if let Ok(sub) = root.open_subkey_with_flags(name, KEY_READ)
+                && let Ok(path) = sub.get_value::<std::ffi::OsString, _>("InstallPath")
+            {
+                let path = PathBuf::from(path);
+                if path.is_absolute() {
+                    paths.push(path);
+                }
+            }
+        }
+    }
+    paths
 }
 
 #[cfg(windows)]
+const R_ARCH: &str = if cfg!(target_arch = "aarch64") {
+    "aarch64"
+} else {
+    "x64"
+};
+
+#[cfg(windows)]
 fn rterm(root: PathBuf) -> Option<PathBuf> {
-    let arch = if cfg!(target_arch = "aarch64") {
-        "aarch64"
-    } else {
-        "x64"
-    };
     let bin = root.join("bin");
-    [bin.join(arch).join(NAME), bin.join(NAME)]
+    [bin.join(R_ARCH).join(NAME), bin.join(NAME)]
         .into_iter()
         .find(|path| path.is_file())
 }
@@ -182,21 +333,163 @@ mod tests {
     use super::*;
 
     #[test]
-    fn versions_come_from_the_installation_folder() {
+    fn versions_come_from_r_itself_wherever_it_is_installed() {
+        let root =
+            std::env::temp_dir().join(format!("r4vs-versions-{:016x}", getrandom::u64().unwrap()));
+        // The folder names lie on purpose. The last R has none of its files beside it.
         let cases = [
-            (r"C:\Program Files\R\R-4.4.2\bin\x64\Rterm.exe", "4.4.2"),
+            ("R-9.9.9/bin/x64/Rterm.exe", "R-9.9.9", "4.4.2"),
+            ("current/bin/Rterm.exe", "current", "4.6.2"),
             (
-                "/Library/Frameworks/R.framework/Versions/4.5-arm64/Resources/bin/R",
-                "4.5",
+                "Versions/4.5-arm64/Resources/bin/R",
+                "Versions/4.5-arm64/Resources",
+                "4.5.1",
             ),
-            ("/opt/R/4.6.2/bin/R", "4.6.2"),
-            ("/usr/bin/R", ""),
+            ("opt/4.3/bin/R", "opt/4.3/lib/R", "4.3.3"),
+            ("usr/bin/R", "usr/lib64/R", "4.1.0"),
+            ("wrapper/4.4.2/bin/R", "", ""),
         ];
-        for (path, expected) in cases {
-            assert_eq!(version(Path::new(path)), expected, "{path}");
+        let mut found = Vec::new();
+        for (path, home, version) in cases {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+            if !home.is_empty() {
+                let base = root.join(home).join("library/base");
+                std::fs::create_dir_all(&base).unwrap();
+                let text = format!("Package: base\nVersion: {version}\nPriority: base\n");
+                std::fs::write(base.join("DESCRIPTION"), text).unwrap();
+            }
+            found.push(super::version(&path));
         }
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, cases.map(|(_, _, version)| version));
         assert_eq!(newer("4.10.0", "4.9.1"), Ordering::Greater);
-        assert_eq!(newer("4.5-arm64", "4.4.2"), Ordering::Greater);
+    }
+
+    #[test]
+    fn embedded_r_requires_the_selected_executable_and_its_libraries() {
+        let root =
+            std::env::temp_dir().join(format!("r4vs-embed-{:016x}", getrandom::u64().unwrap()));
+        let base = root.join("library/base");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("DESCRIPTION"), "Package: base\nVersion: 4.4.2\n").unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join(NAME);
+        std::fs::write(&exe, "").unwrap();
+        let missing_lib = embedded_r(&exe);
+        #[cfg(windows)]
+        let lib = bin.join(R_ARCH);
+        #[cfg(unix)]
+        let lib = root.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        #[cfg(windows)]
+        std::fs::write(lib.join("Rgraphapp.dll"), "").unwrap();
+        std::fs::write(
+            lib.join(std::env::consts::DLL_PREFIX.to_owned() + "R" + std::env::consts::DLL_SUFFIX),
+            "",
+        )
+        .unwrap();
+        let found = embedded_r(&exe);
+        let expected = (
+            strip_verbatim(root.canonicalize().unwrap()),
+            strip_verbatim(lib.canonicalize().unwrap()),
+        );
+        #[cfg(windows)]
+        {
+            // Case-insensitive Rterm.exe on Windows must still resolve embedded mode.
+            let lower = lib.join("rterm.exe");
+            std::fs::write(&lower, "").unwrap();
+            assert_eq!(embedded_r(&lower), Some(expected.clone()));
+            // 32-bit bin/i386/Rterm.exe must never silently resolve to bin/x64/R.dll.
+            let i386 = bin.join("i386");
+            std::fs::create_dir_all(&i386).unwrap();
+            let exe32 = i386.join(NAME);
+            std::fs::write(&exe32, "").unwrap();
+            assert!(embedded_r(&exe32).is_none());
+        }
+        #[cfg(unix)]
+        {
+            let nested = root.join("local/bin/R");
+            std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+            std::fs::write(&nested, "").unwrap();
+            assert!(embedded_r(&nested).is_none());
+            let other = bin.join("other");
+            std::fs::write(&other, "").unwrap();
+            std::fs::remove_file(&nested).unwrap();
+            std::os::unix::fs::symlink(other, &nested).unwrap();
+            assert!(embedded_r(&nested).is_none());
+        }
+        // R < 4.2 or R 5.x must not launch the R 4.x RSTART_VERSION=1 host.
+        std::fs::write(base.join("DESCRIPTION"), "Package: base\nVersion: 4.1.3\n").unwrap();
+        assert!(embedded_r(&exe).is_none());
+        std::fs::write(base.join("DESCRIPTION"), "Package: base\nVersion: 5.0.0\n").unwrap();
+        assert!(embedded_r(&exe).is_none());
+        std::fs::write(base.join("DESCRIPTION"), "Package: base\nVersion: 4.4.2\n").unwrap();
+        let wrapper = bin.join("wrapper");
+        std::fs::rename(&exe, &wrapper).unwrap();
+        let missing_exe = embedded_r(&exe);
+        let wrapped = embedded_r(&wrapper);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, Some(expected));
+        #[cfg(windows)]
+        if let Some((ref h, ref l)) = found {
+            assert!(!h.to_string_lossy().starts_with(r"\\?\"));
+            assert!(!l.to_string_lossy().starts_with(r"\\?\"));
+        }
+        assert!(missing_lib.is_none() && missing_exe.is_none() && wrapped.is_none());
+    }
+
+    #[test]
+    fn embedded_r_matches_live_r_home_and_arch() {
+        let Some(exe) = default_r() else {
+            return;
+        };
+        let Some((home, lib)) = embedded_r(&exe) else {
+            panic!("default R {} should resolve embedded_r", exe.display());
+        };
+        let rscript = exe.with_file_name(if cfg!(windows) {
+            "Rscript.exe"
+        } else {
+            "Rscript"
+        });
+        let output = std::process::Command::new(&rscript)
+            .args([
+                "--vanilla",
+                "-e",
+                "cat(normalizePath(R.home(), winslash = '/'), .Platform$r_arch, sep = '\\n')",
+            ])
+            .output()
+            .expect("Rscript probe");
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        let mut lines = text.lines();
+        let live_home = PathBuf::from(lines.next().unwrap().trim());
+        let live_arch = lines.next().unwrap_or("").trim();
+        assert_eq!(
+            home.canonicalize().unwrap(),
+            live_home.canonicalize().unwrap()
+        );
+        #[cfg(windows)]
+        if !live_arch.is_empty() {
+            assert_eq!(
+                lib.canonicalize().unwrap(),
+                live_home
+                    .join("bin")
+                    .join(live_arch)
+                    .canonicalize()
+                    .unwrap()
+            );
+        }
+        #[cfg(unix)]
+        {
+            let _ = live_arch;
+            assert_eq!(
+                lib.canonicalize().unwrap(),
+                live_home.join("lib").canonicalize().unwrap()
+            );
+        }
     }
 
     #[test]
@@ -219,7 +512,10 @@ mod tests {
             .to_vec(),
             Some(path("/OPT/R/4.4.2/bin/R")),
             same,
-            |p| !p.starts_with("/opt/R/gone"),
+            |p| {
+                let folder = p.parent()?.parent()?.file_name()?.to_str()?;
+                (folder != "gone").then(|| folder.replace("usr", ""))
+            },
         );
         let summary: Vec<_> = listed
             .iter()
@@ -236,19 +532,12 @@ mod tests {
         );
         // A selected R that no search finds is listed and current. Without one, the default is.
         let own = listing(None, vec![], Some(path("/home/ana/r/bin/R")), same, |_| {
-            true
+            Some(String::new())
         });
         assert!(own[0].current && !own[0].default);
-        let plain = listing(Some(path("/usr/bin/R")), vec![], None, same, |_| true);
+        let plain = listing(Some(path("/usr/bin/R")), vec![], None, same, |_| {
+            Some(String::new())
+        });
         assert!(plain[0].current && plain[0].default);
-    }
-
-    #[test]
-    fn reg_output_lists_each_install_path() {
-        let text = "\r\nHKEY_CURRENT_USER\\SOFTWARE\\R-core\\R\r\n    InstallPath    REG_SZ    C:\\Users\\Ana\\R\\R-4.6.2\r\n    Current Version    REG_SZ    4.6.2\r\n\r\nHKEY_CURRENT_USER\\SOFTWARE\\R-core\\R\\4.6.2\r\n    InstallPath    REG_SZ    C:\\Users\\Ana\\R\\R-4.6.2\r\n\r\nEnd of search: 2 match(es) found.\r\n";
-        assert_eq!(
-            install_paths(text),
-            [r"C:\Users\Ana\R\R-4.6.2", r"C:\Users\Ana\R\R-4.6.2"].map(PathBuf::from)
-        );
     }
 }

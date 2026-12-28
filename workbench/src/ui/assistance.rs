@@ -4,6 +4,9 @@ use crate::source::{Card, Function};
 #[derive(Default)]
 pub(super) struct Hints {
     card: Option<Card>,
+    rename_target: Option<usize>,
+    extract_target: Option<(usize, usize, bool)>,
+    pub(super) selection_stack: Vec<(u32, u32)>,
     selected: Option<usize>,
     cursor: Option<(u32, u32)>,
     hover: Option<usize>,
@@ -95,6 +98,8 @@ impl Hints {
 
     pub(super) fn dismiss(&mut self) {
         self.card = None;
+        self.rename_target = None;
+        self.extract_target = None;
         self.selected = None;
         self.hover = None;
         el("hints").set_hidden(true);
@@ -123,7 +128,9 @@ pub(super) fn line_height() -> i32 {
         .ok()
         .flatten()
         .and_then(|css| css.get_property_value("line-height").ok())
-        .and_then(|s| s.trim_end_matches("px").parse().ok())
+        .and_then(|s| s.trim_end_matches("px").parse::<f64>().ok())
+        .filter(|n| n.is_finite())
+        .map(|n| n.round() as i32)
         .unwrap_or(1)
         .max(1)
 }
@@ -199,7 +206,7 @@ impl Ui {
         self.source.live = self
             .objects
             .iter()
-            .filter(|b| !self.partial && b.kind == "closure" && crate::source::identifier(&b.name))
+            .filter(|b| !self.partial && b.kind == "closure" && b.code.is_none())
             .filter_map(|b| {
                 let args = b.preview.as_ref()?.strip_prefix('(')?.strip_suffix(')')?;
                 if args.contains('`') {
@@ -284,12 +291,23 @@ impl Ui {
                 if row > part.start {
                     numbers.push('\n');
                 }
-                numbers.push_str(
-                    &self
-                        .hints
-                        .numbers
-                        .label(row, self.hints.numbered, last, gaps),
-                );
+                let label = self
+                    .hints
+                    .numbers
+                    .label(row, self.hints.numbered, last, gaps);
+                let line_num = row + 1;
+                if self.stopped.is_some_and(|(first, _)| first == line_num) {
+                    numbers.push_str("<svg class='stopped'><use href='#i-stopped'/></svg>");
+                }
+                if self.breakpoints.contains(&line_num) {
+                    write!(
+                        numbers,
+                        "<span class='bp-row' data-bp-line='{line_num}'><i class='bp' aria-hidden='true'></i>{label}</span>"
+                    )
+                    .unwrap();
+                } else {
+                    numbers.push_str(&label);
+                }
                 numbers.extend((1..gaps.height(row)).map(|_| '\n'));
             }
         }
@@ -314,6 +332,15 @@ impl Ui {
         self.space(&gutter, &rows);
         self.draw_matches();
         self.draw_selection();
+        let band = el("stop-line");
+        band.set_hidden(self.stopped.is_none());
+        if let Some((first, last)) = self.stopped {
+            let top = self.hints.gaps.top(first - 1, h);
+            let style = band.style();
+            style.set_property("top", &format!("{top}px")).unwrap();
+            let size = self.hints.gaps.top(last - 1, h) + h - top;
+            style.set_property("height", &format!("{size}px")).unwrap();
+        }
         let (bands, actions) = (el("chunk-bands"), el("chunk-actions"));
         let folds = el("folds");
         folds
@@ -321,7 +348,14 @@ impl Ui {
             .set_property("--left", &format!("{}px", -left))
             .unwrap();
         let gears = el("chunk-gears");
-        for layer in [&bands, &actions, &gears, &folds, &el("chunk-outputs")] {
+        for layer in [
+            &bands,
+            &actions,
+            &gears,
+            &folds,
+            &band,
+            &el("chunk-outputs"),
+        ] {
             layer
                 .style()
                 .set_property("transform", &format!("translateY({}px)", -exact))
@@ -908,6 +942,9 @@ impl Ui {
 
     // The field does not scroll, so the browser has no page to move the caret by.
     fn turn_page(&mut self, down: bool, extend: bool) {
+        if self.source.rows() == 0 {
+            return;
+        }
         let Viewport { height, line, .. } = self.hints.viewport;
         let from = head();
         let row = self.source.row(self.source.byte(from));
@@ -955,6 +992,14 @@ impl Ui {
         }
     }
 
+    /// Brings a line into view and leaves the caret where the user has it.
+    pub(super) fn bring_into_view(&mut self, row: usize) {
+        self.align(row);
+        let line = line_height();
+        let top = self.hints.gaps.top(row, line);
+        self.reveal(top, top + line);
+    }
+
     // The browser scrolls to the native caret, which moves when it passes results.
     fn follow_caret(&mut self, caret: u32) {
         let row = self.source.row(self.source.byte(caret));
@@ -993,7 +1038,7 @@ impl Ui {
                 if matches!(
                     b.kind.as_str(),
                     "closure" | "active binding" | "promise" | "unavailable"
-                ) || !crate::source::identifier(&b.name)
+                ) || b.code.is_some()
                 {
                     continue;
                 }
@@ -1036,6 +1081,48 @@ impl Ui {
         });
     }
 
+    // Positions `#hints` anchored to `byte` using CSSOM only (no inline style attributes).
+    // Returns false when `byte` lies outside the visible viewport.
+    fn place_hints(&self, byte: usize) -> bool {
+        let view = self.hints.viewport;
+        let h = view.line.max(1);
+        let row = self.source.row(byte);
+        let within = self.wrapped_at(byte);
+        let lines = within.map_or(0, |(lines, _)| lines);
+        let top = 6 + self.hints.gaps.top(row, h) + lines * h - view.top;
+        if view.height > 0 && (top + h < 0 || top > view.height) {
+            return false;
+        }
+        let panel = el("hints");
+        let x = view.origin - view.left + within.map_or(0, |(_, left)| left);
+        let below = view.height - top - h;
+        let above = top;
+        let css = panel.style();
+        css.set_property(
+            "max-height",
+            &format!("{}px", (above.max(below) - 6).max(120)),
+        )
+        .unwrap();
+        let (edge, other, y) = if below >= above || view.height == 0 {
+            ("top", "bottom", top + h + 3)
+        } else {
+            ("bottom", "top", view.height - top + 3)
+        };
+        css.remove_property(other).unwrap();
+        css.set_property(edge, &format!("{y}px")).unwrap();
+        let prefix = self.source.text[..byte]
+            .rsplit('\n')
+            .next()
+            .unwrap_or_default();
+        let measure = el("measure");
+        measure.set_text_content(within.is_none().then_some(prefix));
+        measure
+            .style()
+            .set_property("left", &format!("{x}px"))
+            .unwrap();
+        true
+    }
+
     fn show_card(&mut self, byte: usize, hover: bool) {
         self.hints.dismiss();
         if self.hints.composing || !el("conflict").hidden() {
@@ -1074,19 +1161,12 @@ impl Ui {
                 };
             }
         }
-        let view = self.hints.viewport;
-        let h = view.line;
-        let row = self.source.row(byte);
-        let within = self.wrapped_at(byte);
-        let lines = within.map_or(0, |(lines, _)| lines);
-        let top = 6 + self.hints.gaps.top(row, h) + lines * h - view.top;
-        if top + h < 0 || top > view.height {
+        if !self.place_hints(byte) {
             // An input can scroll the caret into view after the input event.
             self.hints.card = Some(card);
             return;
         }
         let panel = el("hints");
-        let x = view.origin - view.left + within.map_or(0, |(_, left)| left);
         let mut html = String::from("<div><div class='hint-head'>");
         let style = if card.warning { "warning" } else { "" };
         write!(
@@ -1166,32 +1246,6 @@ impl Ui {
             .unwrap();
         }
         html.push_str("</div></div>");
-        let below = view.height - top - h;
-        let above = top;
-        let css = panel.style();
-        css.set_property(
-            "max-height",
-            &format!("{}px", (above.max(below) - 6).max(0)),
-        )
-        .unwrap();
-        let (edge, other, y) = if below >= above {
-            ("top", "bottom", top + h + 3)
-        } else {
-            ("bottom", "top", view.height - top + 3)
-        };
-        css.remove_property(other).unwrap();
-        css.set_property(edge, &format!("{y}px")).unwrap();
-        // Let layout anchor the card to the measured text, without a second layout read.
-        let prefix = self.source.text[..byte]
-            .rsplit('\n')
-            .next()
-            .unwrap_or_default();
-        let measure = el("measure");
-        measure.set_text_content(within.is_none().then_some(prefix));
-        measure
-            .style()
-            .set_property("left", &format!("{x}px"))
-            .unwrap();
         panel.set_inner_html(&html);
         panel.set_hidden(false);
         self.hints.hover = hover.then_some(byte);
@@ -1271,6 +1325,155 @@ fn go(at: u32) {
     sheet.set_scroll_top(top - sheet.client_height() / 3);
 }
 
+pub(super) fn go_to_definition() {
+    let (result, fallback_symbol) = UI.with_borrow(|ui| {
+        let byte = ui.source.byte(head());
+        (
+            ui.source.plan_go_to_definition(byte),
+            ui.source.symbol_name_at(byte),
+        )
+    });
+    match result {
+        Ok(crate::source::DefinitionTarget::Local { row, column, .. }) => {
+            set_source_status("");
+            jump(row, column);
+        }
+        Ok(crate::source::DefinitionTarget::External { name, origin, .. }) => {
+            set_source_status(&format!(
+                "'{name}' is defined in {origin} (press F1 for Help)."
+            ));
+        }
+        Err(error) => {
+            if let Some(symbol) = fallback_symbol {
+                set_source_status("");
+                send(Action::ProjectNav {
+                    action: "goToDefinition",
+                    symbol: Some(&symbol),
+                });
+            } else {
+                set_source_status(&error);
+            }
+        }
+    }
+}
+
+pub(super) fn jump_to_matching() {
+    let target = UI.with_borrow(|ui| {
+        let byte = ui.source.byte(head());
+        ui.source
+            .matching_bracket(byte)
+            .map(|dest| ui.source.offset(dest) as u32)
+    });
+    if let Some(offset) = target {
+        set_source_status("");
+        go(offset);
+    } else {
+        set_source_status("Place the cursor next to a bracket to jump to its match.");
+    }
+}
+
+pub(super) fn expand_selection_cmd() {
+    let (start, end) = selection();
+    let next = UI.with_borrow_mut(|ui| {
+        let (from, to) = (ui.source.byte(start), ui.source.byte(end));
+        let range = ui.source.expand_selection(from, to)?;
+        let next_start = ui.source.offset(range.start) as u32;
+        let next_end = ui.source.offset(range.end) as u32;
+        if ui.hints.selection_stack.last() != Some(&(start, end)) {
+            ui.hints.selection_stack.push((start, end));
+        }
+        Some((next_start, next_end))
+    });
+    if let Some((a, b)) = next {
+        focus("script");
+        area("script").set_selection_range(a, b).unwrap();
+    }
+}
+
+pub(super) fn shrink_selection_cmd() {
+    let prev = UI.with_borrow_mut(|ui| ui.hints.selection_stack.pop());
+    if let Some((a, b)) = prev {
+        focus("script");
+        area("script").set_selection_range(a, b).unwrap();
+    }
+}
+
+pub(super) fn open_rename() {
+    let opened = UI.with_borrow_mut(|ui| {
+        if !el("conflict").hidden() {
+            set_source_status("Resolve the Source conflict first.");
+            return false;
+        }
+        let byte = ui.source.byte(head());
+        let plan = match ui.source.plan_rename_in_scope(byte, None) {
+            Ok(plan) => plan,
+            Err(error) => {
+                set_source_status(error);
+                return false;
+            }
+        };
+        set_source_status("");
+        ui.show_byte(byte);
+        ui.source_viewport();
+        ui.hints.dismiss();
+        ui.hints.rename_target = Some(byte);
+        let label = match plan.kind {
+            crate::source::RenameKind::Function => {
+                let calls = plan.sites.len().saturating_sub(1);
+                format!(
+                    "{} · {calls} direct {}",
+                    escape(&plan.name),
+                    if calls == 1 { "call" } else { "calls" }
+                )
+            }
+            crate::source::RenameKind::Local => {
+                let n = plan.sites.len();
+                format!(
+                    "{} · {n} {} in scope",
+                    escape(&plan.name),
+                    if n == 1 { "occurrence" } else { "occurrences" }
+                )
+            }
+        };
+        let mut html = format!("<div><div class='hint-head'><strong>{label}</strong></div><div class='choices'>");
+        for (index, r) in plan.sites.into_iter().enumerate() {
+            let line = ui.source.row(r.start);
+            let column =
+                ui.source.offset(r.start) - ui.source.line_offset(line).unwrap_or_default() as usize;
+            let kind = match (plan.kind, index) {
+                (crate::source::RenameKind::Function, 0) => "Definition",
+                (crate::source::RenameKind::Function, _) => "Call",
+                (crate::source::RenameKind::Local, _) => "Occurrence",
+            };
+            write!(
+                html,
+                "<button data-source-line='{line}' data-column='{column}'>{kind} · line {}, column {}</button>",
+                line + 1,
+                column + 1
+            )
+            .unwrap();
+        }
+        write!(
+            html,
+            "</div><div class='summary'>Only the listed names will change. Check dynamic uses separately.\
+             <div class='hint-head'><input id='new-name' value='{0}' placeholder='New name' aria-label='New name' />\
+             <button id='rename-calls'>Rename</button></div><div role='status' id='rename-error'></div></div></div>",
+            escape(&plan.name)
+        )
+        .unwrap();
+        ui.place_hints(byte);
+        let panel = el("hints");
+        panel.set_inner_html(&html);
+        panel.set_hidden(false);
+        true
+    });
+    if opened {
+        let input = field("new-name");
+        let _ = input.focus();
+        input.select();
+    }
+}
+
 fn find_calls() {
     UI.with_borrow_mut(|ui| {
         let Some(card) = ui.hints.card.as_mut() else { return };
@@ -1297,42 +1500,139 @@ fn find_calls() {
         ));
         el("hints").set_inner_html(&html);
     });
+    let input = field("new-name");
+    let _ = input.focus();
 }
 
-fn rename_calls() {
+pub(super) fn rename_calls() {
     let new = field("new-name").value();
     let edit = UI.with_borrow(|ui| {
-        let (row, name) = ui.hints.card.as_ref().and_then(|c| c.definition.as_ref())?;
         if ui.pending || !el("conflict").hidden() {
             el("rename-error").set_inner_text("Wait for Source to synchronize.");
             return None;
         }
-        let sites = match ui.source.direct_calls(*row, name, Some(&new)) {
-            Ok(sites) => sites,
-            Err(error) => {
-                el("rename-error").set_inner_text(error);
-                return None;
+        let sites = if let Some(byte) = ui.hints.rename_target {
+            match ui.source.plan_rename_in_scope(byte, Some(&new)) {
+                Ok(plan) => plan.sites,
+                Err(error) => {
+                    el("rename-error").set_inner_text(error);
+                    return None;
+                }
+            }
+        } else {
+            let (row, name) = ui.hints.card.as_ref().and_then(|c| c.definition.as_ref())?;
+            match ui.source.direct_calls(*row, name, Some(&new)) {
+                Ok(sites) => sites,
+                Err(error) => {
+                    el("rename-error").set_inner_text(error);
+                    return None;
+                }
             }
         };
-        let from = sites.first()?.start;
-        let mut cursor = from;
-        let mut text = String::new();
-        for site in sites {
-            text.push_str(&ui.source.text[cursor..site.start]);
-            text.push_str(&new);
-            cursor = site.end;
-        }
+        let (from, to, text) = ui.source.apply_rename(&sites, &new)?;
         Some((
             ui.source.offset(from) as u32,
-            ui.source.offset(cursor) as u32,
+            ui.source.offset(to) as u32,
             text,
         ))
     });
     if let Some((from, to, text)) = edit {
+        UI.with_borrow_mut(|ui| ui.hints.dismiss());
         let script = area("script");
         focus("script");
         script.set_selection_range(from, to).unwrap();
-        type_text(&script, &text, "rename this function");
+        type_text(&script, &text, "rename in scope");
+        // `type_text` triggers the input listener which may re-open a signature card at the caret.
+        UI.with_borrow_mut(|ui| ui.hints.dismiss());
+    }
+}
+
+pub(super) fn open_extract(is_function: bool) {
+    let (start, end) = selection();
+    let opened = UI.with_borrow_mut(|ui| {
+        if !el("conflict").hidden() {
+            set_source_status("Resolve the Source conflict first.");
+            return false;
+        }
+        let (from, to) = (ui.source.byte(start), ui.source.byte(end));
+        let heading = if is_function {
+            match ui.source.infer_extract_params(from, to) {
+                Ok(params) if params.is_empty() => "Extract function (no parameters)".to_owned(),
+                Ok(params) => format!("Extract function ({})", escape(&params.join(", "))),
+                Err(error) => {
+                    set_source_status(error);
+                    return false;
+                }
+            }
+        } else {
+            if let Err(error) = ui.source.checked_selection(from, to) {
+                set_source_status(error);
+                return false;
+            }
+            "Extract local variable".to_owned()
+        };
+        set_source_status("");
+        ui.show_byte(from);
+        ui.source_viewport();
+        ui.hints.dismiss();
+        ui.hints.extract_target = Some((from, to, is_function));
+        let (default_name, aria) = if is_function {
+            ("extracted_fn", "New function name")
+        } else {
+            ("value", "New variable name")
+        };
+        let html = format!(
+            "<div><div class='hint-head'><strong>{heading}</strong></div>\
+             <div class='summary'><div class='hint-head'>\
+             <input id='extract-name' value='{default_name}' placeholder='{aria}' aria-label='{aria}' />\
+             <button id='extract-apply'>Extract</button></div>\
+             <div role='status' id='extract-error'></div></div></div>"
+        );
+        ui.place_hints(from);
+        let panel = el("hints");
+        panel.set_inner_html(&html);
+        panel.set_hidden(false);
+        true
+    });
+    if opened {
+        let input = field("extract-name");
+        let _ = input.focus();
+        input.select();
+    }
+}
+
+pub(super) fn apply_extract() {
+    let name = field("extract-name").value();
+    let plan = UI.with_borrow(|ui| {
+        if ui.pending || !el("conflict").hidden() {
+            el("extract-error").set_inner_text("Wait for Source to synchronize.");
+            return None;
+        }
+        let (from, to, is_function) = ui.hints.extract_target?;
+        let res = if is_function {
+            ui.source.plan_extract_function(from, to, &name)
+        } else {
+            ui.source.plan_extract_variable(from, to, &name)
+        };
+        match res {
+            Ok(plan) => Some((plan, is_function)),
+            Err(error) => {
+                el("extract-error").set_inner_text(error);
+                None
+            }
+        }
+    });
+    if let Some((plan, is_function)) = plan {
+        UI.with_borrow_mut(|ui| ui.hints.dismiss());
+        apply_text_plan(
+            plan,
+            if is_function {
+                "extract this function"
+            } else {
+                "extract this variable"
+            },
+        );
+        UI.with_borrow_mut(|ui| ui.hints.dismiss());
     }
 }
 
@@ -1537,6 +1837,7 @@ pub(super) fn mount() {
                 .and_then(|s| ui.source.input(cursor.0, script.text_length(), &s))
                 .or_else(|| ui.source.update(script.value()));
             if let Some(edit) = edit {
+                ui.hints.selection_stack.clear();
                 ui.dirty = Some(ui.dirty.map_or(edit, |prior| prior.then(edit)));
                 ui.move_rows(edit);
                 ui.widen();
@@ -1622,6 +1923,9 @@ pub(super) fn mount() {
         if id == "rename-calls" {
             return rename_calls();
         }
+        if id == "extract-apply" {
+            return apply_extract();
+        }
         if let Some(row) = row_index(&e, "data-source-line") {
             jump(row, row_index(&e, "data-column").unwrap_or_default() as u32);
         } else if let Some(i) = row_index(&e, "data-choice") {
@@ -1653,6 +1957,17 @@ pub(super) fn mount() {
             if let Some(topic) = topic {
                 ask_help(&topic);
             }
+        }
+    });
+    listen(&el("gutter"), "click", |event: MouseEvent| {
+        let line = UI.with_borrow(|ui| {
+            let sheet = el("source-sheet");
+            let y = event.client_y() - sheet.get_bounding_client_rect().top() as i32 - 6;
+            let row = ui.hints.gaps.row_at(y + sheet.scroll_top(), line_height());
+            (row < ui.source.rows()).then_some(row + 1)
+        });
+        if let Some(line) = line {
+            toggle_breakpoint_line(line);
         }
     });
     listen(&el("desk"), "mousedown", |e: MouseEvent| {

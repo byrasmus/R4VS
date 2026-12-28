@@ -313,18 +313,18 @@ mod tests {
             (
                 "julia",
                 "a' #= x\n=# b\"",
-                "a&#39; <c>#= x\n=#</> b<s>\"</>",
+                "a&#39; <c>#= x\n=#</> b<s>&quot;</>",
             ),
             ("bash", "a=${f##*/} b#c; #d", "a=${f##*/} b#c; <c>#d</>"),
             (
                 "bash",
                 "tr '\\' '/' don\\'t \"x\"",
-                "tr <s>&#39;\\&#39;</> <s>&#39;/&#39;</> don\\&#39;t <s>\"x\"</>",
+                "tr <s>&#39;\\&#39;</> <s>&#39;/&#39;</> don\\&#39;t <s>&quot;x&quot;</>",
             ),
             (
                 "julia",
                 "'\"' '\\'' '#' b'*c'",
-                "<s>&#39;\"&#39;</> <s>&#39;\\&#39;&#39;</> <s>&#39;#&#39;</> b&#39;*c&#39;",
+                "<s>&#39;&quot;&#39;</> <s>&#39;\\&#39;&#39;</> <s>&#39;#&#39;</> b&#39;*c&#39;",
             ),
             (
                 "sql",
@@ -337,7 +337,11 @@ mod tests {
                 "<fence>#|</><mark> cap</>:\nx <c>#| a: b</>\n<c>#| c: d</>",
             ),
             ("stan", "real x; // <", "<k>real</> x; <c>// &lt;</>"),
-            ("Rcpp", "int x = '\"';", "<k>int</> x = <s>&#39;\"&#39;</>;"),
+            (
+                "Rcpp",
+                "int x = '\"';",
+                "<k>int</> x = <s>&#39;&quot;&#39;</>;",
+            ),
             (
                 "ojs",
                 "//| echo: false\n`a\n${b}`",
@@ -394,7 +398,7 @@ mod tests {
         paint("python", text, at..text.len(), &mut html);
         assert_eq!(
             html,
-            "<span class=s>def æ\n\"\"\"</span>\n<span class=k>def</span> x"
+            "<span class=s>def æ\n&quot;&quot;&quot;</span>\n<span class=k>def</span> x"
         );
     }
 }

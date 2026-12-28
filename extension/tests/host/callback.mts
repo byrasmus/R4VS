@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import path from 'node:path';
 import * as vscode from 'vscode';
+import {sessionStatus as status, until} from './tools.mts';
 
 // The disposable host drives the same workbench instance as the registered tools.
 const {Workbench} = createRequire(import.meta.url)('../../out/workbench.js');
@@ -23,14 +24,10 @@ export async function run() {
     await vscode.commands.executeCommand('vscode.open', file);
     const ui = await Promise.race([ready.promise, timeout]);
     assert.ok(ui.embedded);
-    const [[panel, doc]] = ui.panels;
-    assert.equal(doc.uri.toString(), file.toString());
-    const status = async () => {
-      const result = await vscode.lm.invokeTool('r4vs_session_status', {input: {}, toolInvocationToken: undefined});
-      const part = result.content[0];
-      assert.ok(part instanceof vscode.LanguageModelTextPart);
-      return JSON.parse(part.value);
-    };
+    // Automatic startup can finish before VS Code registers the Source panel.
+    const source = () => [...ui.panels].find(([, doc]) => doc.uri.toString() === file.toString());
+    await until(source, 'the debugger source opens');
+    const [panel, doc] = source()!;
     const {session} = await status();
     const step = async (stop: string) =>
       vscode.lm.invokeTool('r4vs_debug', {input: {session, stop, action: 'next'}, toolInvocationToken: undefined});
@@ -121,20 +118,20 @@ trial()`;
         assert.equal(doc.getText().replaceAll('\r\n', '\n'), text);
       };
       await replace(code);
-      const version = doc.version;
-      execution = ui.run({owner: ui.nextOwner, console: code, sourceLine: 1}, doc, session, panel);
+      const sourcePath = file.fsPath.replaceAll('\\', '/');
+      execution = ui.run({owner: ui.nextOwner, console: code, sourceLine: 1, sourcePath}, doc, session, panel);
       await expectPrompt('debug');
       const before = await status();
       assert.equal(before.stop, ui.debugStop.stop);
-      assert.equal(ui.debugStop.sourceVersion, version);
       assert.equal(ui.debugStop.sourceChanged, false);
+      const line = () => ui.debugStop.scope.frames[0].line;
+      assert.equal(line(), 2);
       await replace(code.replace('41L', '99L'));
       await assert.rejects(step(before.stop), /original paused Console/);
       const edited = await status();
       assert.notEqual(edited.stop, before.stop);
       assert.equal(ui.debugStop.stop, edited.stop);
       assert.equal(ui.debugStop.sourceChanged, true);
-      assert.equal(ui.debugStop.sourceVersion, version);
       await ui.debugStop.send('n');
       await expectPrompt('debug');
       const stepped = await status();
@@ -145,7 +142,7 @@ trial()`;
       await ui.respond(ui.active, 'c');
       await expectPrompt('debug');
       assert.match(ui.debugStop.output, /original 42/);
-      assert.equal(ui.debugStop.sourceVersion, version);
+      assert.equal(line(), 6);
       await ui.respond(ui.active, 'c');
       assert.equal((await Promise.race([execution, timeout])).error, null);
       const idle = await status();

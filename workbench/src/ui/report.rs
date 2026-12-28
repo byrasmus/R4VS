@@ -9,18 +9,29 @@ struct Written {
 
 #[derive(Deserialize)]
 pub(super) struct Preview {
+    #[serde(rename = "documentKind")]
+    document_kind: Option<Kind>,
+    #[serde(default)]
+    active: Option<bool>,
     #[serde(rename = "version")]
     document: Option<u32>,
-    name: String,
+    #[serde(default)]
+    quarto: bool,
     #[serde(rename = "artifactVersion")]
     version: Option<u32>,
+    #[serde(default)]
     auto: bool,
+    #[serde(default)]
     reuse: bool,
+    #[serde(default)]
     running: bool,
+    #[serde(default)]
     saved: bool,
+    #[serde(default)]
     data: bool,
     #[serde(default)]
     asking: bool,
+    #[serde(default)]
     stale: bool,
     // The file being written, then the latest one written.
     format: Option<String>,
@@ -137,17 +148,64 @@ fn draw(html: &str) {
 impl Preview {
     // A new chunk option becomes a #| line in Quarto, as RStudio writes it.
     pub(super) fn quarto(&self) -> bool {
-        self.name.to_ascii_lowercase().ends_with(".qmd")
+        self.quarto
+    }
+
+    pub(super) fn is_active(&self) -> bool {
+        self.active != Some(false)
+    }
+
+    pub(super) fn is_markdown(&self, kind: Kind) -> bool {
+        self.is_active() && self.document_kind.unwrap_or(kind) == Kind::Markdown
     }
 
     pub(super) fn show(self, pending: bool, kind: Kind) {
+        if self.active == Some(false) {
+            if view_mode() == ViewMode::Pane("viewer") {
+                desk_class("literate", false);
+                desk_class("viewing", false);
+                el("viewer-empty").set_hidden(false);
+                el("report-view").set_hidden(true);
+                el("preview-error").set_hidden(true);
+                el("preview-error").set_text_content(None);
+                el("preview-jump").set_hidden(true);
+                el("preview-open").set_hidden(true);
+                el("preview-cancel").set_hidden(true);
+                el("paper").set_text_content(None);
+                el("paper").set_hidden(true);
+            }
+            return;
+        }
+        let kind = self.document_kind.unwrap_or(kind);
         let page = kind == Kind::Markdown;
+        if view_mode() == ViewMode::Pane("viewer") {
+            desk_class("literate", page);
+            if page {
+                el("viewer-empty").set_hidden(true);
+                el("report-view").set_hidden(false);
+                el("page-zoom").set_hidden(false);
+                el("paper-scroll").set_hidden(false);
+                if self.html.is_none() && self.kind.is_none() {
+                    el("paper").set_text_content(None);
+                    el("paper").set_hidden(true);
+                }
+            } else {
+                el("page-zoom").set_hidden(true);
+                el("paper-scroll").set_hidden(true);
+                el("paper").set_text_content(None);
+                el("paper").set_hidden(true);
+                if !self.running && self.error.is_none() && self.file.is_none() {
+                    el("viewer-empty").set_hidden(false);
+                    el("report-view").set_hidden(true);
+                }
+            }
+        }
         let label = if !page {
             "Compile PDF"
-        } else if self.name.to_ascii_lowercase().ends_with(".rmd") {
-            "Knit"
-        } else {
+        } else if self.quarto {
             "Render"
+        } else {
+            "Knit"
         };
         el("render-label").set_inner_text(label);
         el("auto-label").set_inner_text(&format!("{label} on save"));
@@ -313,14 +371,29 @@ fn caret(ui: &Ui) -> (usize, usize) {
     (ui.source.byte(start), ui.source.byte(end))
 }
 
+// A chunk without an end cannot run, and running only those after it would hide that.
+fn refuses(ui: &Ui, bytes: Range<usize>) -> bool {
+    let refused = ui.source.unclosed(bytes);
+    if refused {
+        set_source_status("Close the unfinished chunk before running the chunks");
+    }
+    refused
+}
+
+fn run_range(ui: &mut Ui, bytes: Range<usize>) {
+    if !refuses(ui, bytes.clone()) {
+        let bodies: Vec<_> = ui.source.evaluated(bytes).collect();
+        ui.run_chunks(bodies);
+    }
+}
+
 pub(super) fn run_above(chunk: Option<u32>) {
     show("console");
     UI.with_borrow_mut(|ui| {
         let at = chunk.map_or_else(|| caret(ui).0, |start| ui.source.byte(start));
         // The chunk holding the caret is not above it.
         let end = ui.source.code(at, at).map_or(at, |body| body.start);
-        let above: Vec<_> = ui.source.evaluated(0..end).collect();
-        ui.run_chunks(above);
+        run_range(ui, 0..end);
     });
 }
 
@@ -330,26 +403,32 @@ pub(super) fn run_below() {
         let at = caret(ui).0;
         // The chunk holding the caret is not below it either, also from its first line.
         let from = ui.source.block(at).map_or(at, |block| block.end);
-        let below: Vec<_> = ui.source.evaluated(from..ui.source.text.len()).collect();
-        ui.run_chunks(below);
+        run_range(ui, from..ui.source.text.len());
     });
 }
 
 pub(super) fn run_all() {
     show("console");
     UI.with_borrow_mut(|ui| {
-        let all: Vec<_> = ui.source.evaluated(0..ui.source.text.len()).collect();
-        ui.run_chunks(all);
+        run_range(ui, 0..ui.source.text.len());
     });
 }
 
 pub(super) fn run_next() {
     show("console");
     let row = UI.with_borrow_mut(|ui| {
-        let from = caret(ui).0 + 1;
+        let at = caret(ui).0;
+        let from = ui.source.text[at..]
+            .chars()
+            .next()
+            .map_or(at, |c| at + c.len_utf8());
         let next = ui.source.evaluated(from..ui.source.text.len()).next();
+        let end = next.map_or(ui.source.text.len(), |start| ui.source.byte(start as u32));
+        if refuses(ui, from..end) {
+            return None;
+        }
         let Some(start) = next else {
-            el("state").set_inner_text("No R chunks below");
+            set_source_status("No R chunks below");
             return None;
         };
         ui.run_chunks([start])
@@ -369,7 +448,7 @@ pub(super) fn insert_chunk(language: &str) {
         ui.source.new_chunk(from, to, language)
     }) else {
         let latex = UI.with_borrow(|ui| ui.source.kind == Kind::Latex);
-        el("state").set_inner_text(if latex {
+        set_source_status(if latex {
             "A LaTeX file has no R chunks"
         } else {
             "Place the cursor in text or in an R chunk"
@@ -377,8 +456,7 @@ pub(super) fn insert_chunk(language: &str) {
         return;
     };
     if type_text(&editor, &text, "insert a chunk") {
-        // Everything before the caret in the new text is ASCII.
-        let at = start + caret as u32;
+        let at = start + text[..caret].encode_utf16().count() as u32;
         editor.set_selection_range(at, at).unwrap();
     }
 }
@@ -488,10 +566,7 @@ pub(super) fn mount() {
             focus("script");
             show("console");
             UI.with_borrow_mut(|ui| ui.run_chunk(start));
-        }
-    });
-    listen(&el("chunk-actions"), "click", |e: MouseEvent| {
-        if let Some(start) = row_index(&e, "data-above") {
+        } else if let Some(start) = row_index(&e, "data-above") {
             focus("script");
             run_above(Some(start as u32));
         }
@@ -574,7 +649,9 @@ pub(super) fn mount() {
     click("outline-toggle", toggle_outline);
     click("preview-jump", || {
         let Some(row) = error_line() else { return };
-        if !UI.with_borrow(|ui| ui.pending) {
+        if !owns_pane("source") {
+            send(Action::GotoLine { line: row });
+        } else if !UI.with_borrow(|ui| ui.pending) {
             assistance::jump(row, 0);
         }
     });

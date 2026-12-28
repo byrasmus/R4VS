@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import {ChildProcessWithoutNullStreams, spawn} from 'node:child_process';
-import {join} from 'node:path';
+import {runtimeBinary} from './runtime';
 
 type Input = {id: string; action: string; data?: string; rows?: number; cols?: number};
 
@@ -11,7 +11,7 @@ export class EmbeddedTerminal {
   constructor(
     private readonly web: vscode.Webview,
     private readonly extension: vscode.Uri,
-    private readonly cwd: vscode.Uri
+    private readonly cwd: () => vscode.Uri | undefined
   ) {}
 
   close(reason: string | null = 'Terminal closed.') {
@@ -26,7 +26,8 @@ export class EmbeddedTerminal {
   handle({id, action, data, rows, cols}: Input, connected: boolean, visible: boolean) {
     if (typeof id !== 'string' || id.length > 64) return;
     if (action === 'open') {
-      if (!connected || !visible || this.current) {
+      const dir = this.cwd();
+      if (!connected || !visible || this.current || !dir || dir.scheme !== 'file') {
         void this.web.postMessage({
           type: 'terminal',
           id,
@@ -34,9 +35,8 @@ export class EmbeddedTerminal {
         });
         return;
       }
-      const binary = process.platform === 'win32' ? 'r4vs-runtime.exe' : 'r4vs-runtime';
-      const child = spawn(join(this.extension.fsPath, 'out', binary), ['--terminal'], {
-        cwd: this.cwd.fsPath,
+      const child = spawn(runtimeBinary(this.extension), ['--terminal'], {
+        cwd: dir.fsPath,
         windowsHide: true,
         stdio: 'pipe'
       });

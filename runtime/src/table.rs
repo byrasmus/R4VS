@@ -1,8 +1,7 @@
 //! Query one borrowed R table. No input survives the call.
 mod rows;
+use crate::collation;
 use crate::window::{Filter, Window};
-use icu_collator::{Collator, options::CollatorOptions};
-use icu_locale_core::Locale;
 use memchr::memmem::Finder;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -24,6 +23,8 @@ pub enum Layout {
 
 #[derive(Default)]
 pub struct Facet {
+    /// Every row counted here, also those no bar or listed value shows.
+    pub rows: usize,
     pub missing: usize,
     pub distinct: usize,
     pub values: Vec<Choice>,
@@ -71,20 +72,22 @@ impl Numbers<'_> {
 
 pub enum Codes<'a> {
     Factor(&'a [i32], Option<u32>),
+    Logical(&'a [i32]),
     Dictionary { rows: Vec<u32>, positions: Vec<u32> },
 }
 
 impl Codes<'_> {
     fn len(&self) -> usize {
         match self {
-            Self::Factor(x, _) => x.len(),
+            Self::Factor(x, _) | Self::Logical(x) => x.len(),
             Self::Dictionary { rows, .. } => rows.len(),
         }
     }
 
     fn at(&self, row: usize) -> u32 {
         match self {
-            Self::Factor(x, _) if x[row] == i32::MIN => MISSING,
+            Self::Factor(x, _) | Self::Logical(x) if x[row] == i32::MIN => MISSING,
+            Self::Logical(x) => x[row] as u32,
             Self::Factor(x, _) => x[row] as u32 - 1,
             Self::Dictionary { rows, .. } => rows[row],
         }
@@ -133,25 +136,34 @@ impl<'a> View<'a> {
         window: &Window,
         locale: &str,
         out: &mut [i32],
-    ) -> Result<(usize, Option<Facet>), String> {
+    ) -> Result<(usize, Vec<Facet>), String> {
         let find = &window.find;
-        let mut facet = None;
+        let mut facets = Vec::new();
         let filtered = !find.search.is_empty() || !find.filters.is_empty();
-        let keep = if filtered || find.facet.is_some() {
-            Some(self.filter_rows(window, &mut facet)?)
+        let keep = if filtered || find.facet.is_some() || !find.summaries.is_empty() {
+            Some(self.filter_rows(window, &mut facets)?)
         } else {
             None
         };
         let keep = keep.as_deref();
+        if let Some(keep) = keep.filter(|_| !find.summaries.is_empty()) {
+            let headers: Result<Vec<_>, String> = find
+                .summaries
+                .par_iter()
+                .map(|&col| Ok(self.column(col)?.facet(keep, None, window.full)))
+                .collect();
+            facets.extend(headers?);
+            return Ok((keep.iter().filter(|&&keep| keep).count(), facets));
+        }
         let count = if let Some(col) = find.sort {
             self.column(col)?.order(find.down, locale, keep, out)?
         } else {
             rows::write_order(0..self.rows, keep, out)
         };
-        Ok((count, facet))
+        Ok((count, facets))
     }
 
-    fn filter_rows(&self, window: &Window, facet: &mut Option<Facet>) -> Result<Vec<bool>, String> {
+    fn filter_rows(&self, window: &Window, facets: &mut Vec<Facet>) -> Result<Vec<bool>, String> {
         let find = &window.find;
         let mut keep = vec![find.search.is_empty(); self.rows];
         if !find.search.is_empty() {
@@ -169,7 +181,7 @@ impl<'a> View<'a> {
         }
         if let Some(col) = find.facet {
             // The panel counts the rows that pass every other filter.
-            *facet = Some(
+            facets.push(
                 self.column(col)?
                     .facet(&keep, own.first().copied(), window.full),
             );
@@ -315,6 +327,21 @@ impl<'a> Column<'a> {
                 filter.name
             ));
         }
+        if filter.exclude {
+            let mut matching = vec![true; keep.len()];
+            self.matches(filter, &mut matching);
+            for (keep, hit) in iter::zip(keep, matching) {
+                *keep &= !hit;
+            }
+        } else {
+            self.matches(filter, keep);
+        }
+        Ok(())
+    }
+
+    fn matches(&self, filter: &Filter, keep: &mut [bool]) {
+        let range = filter.min.is_some() || filter.max.is_some();
+        let choice = !filter.text.is_empty() || !filter.values.is_empty();
         let missing = filter.missing.unwrap_or(!range && !choice);
         let present = filter.missing != Some(true);
         let hits = (!filter.text.is_empty()).then(|| self.containing(&filter.text.to_lowercase()));
@@ -346,11 +373,13 @@ impl<'a> Column<'a> {
                 }
             }
         }
-        Ok(())
     }
 
     fn facet(&self, keep: &[bool], filter: Option<&Filter>, full: bool) -> Facet {
-        let mut facet = Facet::default();
+        let mut facet = Facet {
+            rows: keep.iter().filter(|&&keep| keep).count(),
+            ..Facet::default()
+        };
         let hits = filter
             .filter(|filter| !full && !filter.text.is_empty())
             .map(|filter| self.containing(&filter.text.to_lowercase()));
@@ -404,7 +433,7 @@ impl<'a> Column<'a> {
                     .into_iter()
                     .map(|(_, count, i)| Choice {
                         position: match codes {
-                            Codes::Factor(..) => i as u32,
+                            Codes::Factor(..) | Codes::Logical(_) => i as u32,
                             Codes::Dictionary { positions, .. } => positions[i],
                         },
                         count,
@@ -417,13 +446,13 @@ impl<'a> Column<'a> {
 }
 
 // Many texts written in parallel. Each part holds its texts after one another.
-struct Texts {
+pub(crate) struct Texts {
     size: usize,
     parts: Vec<(Vec<u8>, Vec<usize>)>,
 }
 
 impl Texts {
-    fn new(length: usize, write: impl Fn(usize, &mut Vec<u8>) + Sync) -> Self {
+    pub fn new(length: usize, write: impl Fn(usize, &mut Vec<u8>) + Sync) -> Self {
         let size = length.div_ceil(8 * rayon::current_num_threads()).max(1024);
         let parts = (0..length.div_ceil(size))
             .into_par_iter()
@@ -442,7 +471,7 @@ impl Texts {
         Self { size, parts }
     }
 
-    fn get(&self, i: usize) -> &[u8] {
+    pub fn get(&self, i: usize) -> &[u8] {
         let (text, ends) = &self.parts[i / self.size];
         let i = i % self.size;
         &text[if i == 0 { 0 } else { ends[i - 1] }..ends[i]]
@@ -464,14 +493,25 @@ fn show(value: f64, layout: Layout, text: &mut Vec<u8>) {
         text.extend(if value > 0.0 { "inf" } else { "-inf" }.as_bytes());
     } else if layout == Layout::Number {
         digits(value, text);
+    } else if layout == Layout::Date {
+        let day = value.floor();
+        // Clamp to ±10^9 Gregorian years so civil() never overflows i64.
+        if (-365_242_500_000.0..=365_242_500_000.0).contains(&day) {
+            let (year, month, date) = civil(day as i64);
+            let _ = write!(text, "{year:04}-{month:02}-{date:02}");
+        }
     } else {
-        let day = if layout == Layout::Date { 1.0 } else { 86400.0 };
-        let (year, month, date) = civil((value / day).floor() as i64);
-        let _ = write!(text, "{year:04}-{month:02}-{date:02}");
-        if layout == Layout::Time {
-            let time = value.rem_euclid(day) as u32;
+        let secs = value.floor();
+        // ±10^9 Gregorian years in seconds (exact in f64); integer div/rem avoids 24:00:00.
+        if (-3.155_695_2e16..=3.155_695_2e16).contains(&secs) {
+            let secs = secs as i64;
+            let (year, month, date) = civil(secs.div_euclid(86_400));
+            let time = secs.rem_euclid(86_400) as u32;
             let (hour, minute, second) = (time / 3600, time / 60 % 60, time % 60);
-            let _ = write!(text, " {hour:02}:{minute:02}:{second:02}");
+            let _ = write!(
+                text,
+                "{year:04}-{month:02}-{date:02} {hour:02}:{minute:02}:{second:02}"
+            );
         }
     }
 }
@@ -538,10 +578,17 @@ fn bins<I: Iterator<Item = f64>>(values: impl Fn() -> I) -> Vec<Bin> {
     if min > max {
         return Vec::new();
     }
-    let width = if whole {
-        ((max - min + 1.0) / BINS).ceil()
+    let diff = max - min;
+    if diff == 0.0 {
+        let count = values().count();
+        return vec![Bin { count, min, max }];
+    }
+    // Avoid dividing tiny finite spans by BINS beforehand (which can underflow to 0.0 on
+    // subnormal ranges); scale offset/diff directly instead.
+    let width = if diff.is_finite() {
+        whole.then(|| ((diff + 1.0) / BINS).ceil())
     } else {
-        (max - min) / BINS
+        Some(max / BINS - min / BINS)
     };
     let empty = Bin {
         count: 0,
@@ -550,7 +597,13 @@ fn bins<I: Iterator<Item = f64>>(values: impl Fn() -> I) -> Vec<Bin> {
     };
     let mut bins = vec![empty; BINS as usize];
     for value in values() {
-        let bin = &mut bins[(((value - min) / width) as usize).min(BINS as usize - 1)];
+        let offset = value - min;
+        let ratio = match width {
+            None => (offset / diff) * BINS,
+            Some(width) if offset.is_finite() => offset / width,
+            Some(width) => value / width - min / width,
+        };
+        let bin = &mut bins[(ratio.max(0.0) as usize).min(BINS as usize - 1)];
         bin.count += 1;
         bin.min = bin.min.min(value);
         bin.max = bin.max.max(value);
@@ -568,32 +621,23 @@ fn bins<I: Iterator<Item = f64>>(values: impl Fn() -> I) -> Vec<Bin> {
 // The position of each text in the order of R's language. Texts that order alike share it.
 fn ranks(labels: &[&str], locale: &str) -> Result<Vec<u32>, String> {
     let text = |i: usize| labels[i].as_bytes();
-    let keys = if locale.is_empty() {
-        None
-    } else {
-        // Danish puts capitals first by default. R does not.
-        let locale: Locale = format!("{locale}-u-kf-false")
-            .parse()
-            .unwrap_or(Locale::UNKNOWN);
-        let collator = Collator::try_new((&locale).into(), CollatorOptions::default())
-            .map_err(|error| error.to_string())?;
-        Some(Texts::new(labels.len(), |i, key| {
-            let Ok(()) = collator.write_sort_key_utf8_to(text(i), key);
-        }))
-    };
+    let keys = (!locale.is_empty())
+        .then(|| collation::keys(labels, locale))
+        .transpose()?;
     let key = |i: u32| match &keys {
         Some(keys) => keys.get(i as usize),
         None => text(i as usize),
     };
-    // Keeping the start of each key beside its text avoids most of the memory reads.
-    let mut order: Vec<(u128, u32)> = (0..labels.len() as u32)
+    // Keeping the start of each key beside its text avoids most of the memory reads. Windows keys
+    // take two bytes per letter, and 24 fit in the same space as 16 would.
+    let mut order: Vec<([u64; 3], u32)> = (0..labels.len() as u32)
         .into_par_iter()
         .map(|i| {
-            let mut start = [0; 16];
-            for (to, from) in iter::zip(&mut start, key(i)) {
+            let mut start = [[0; 8]; 3];
+            for (to, from) in iter::zip(start.as_flattened_mut(), key(i)) {
                 *to = *from;
             }
-            (u128::from_be_bytes(start), i)
+            (start.map(u64::from_be_bytes), i)
         })
         .collect();
     order.par_sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| key(a.1).cmp(key(b.1))));
@@ -605,4 +649,372 @@ fn ranks(labels: &[&str], locale: &str) -> Result<Vec<u32>, String> {
         }
     }
     Ok(ranks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::window::Find;
+    use std::collections::BTreeSet;
+
+    fn r_na() -> f64 {
+        f64::from_bits(f64::NAN.to_bits() | 1954)
+    }
+
+    fn formatted(value: f64, layout: Layout) -> String {
+        let mut buf = Vec::new();
+        show(value, layout, &mut buf);
+        String::from_utf8(buf).unwrap()
+    }
+
+    // C prints numbers for R. C libraries disagree on a number exactly between two of 15 digits, so
+    // the test leaves those out. Rust rounds them to even, like glibc and unlike Windows.
+    #[test]
+    fn values_are_written_as_r_writes_them() {
+        let mut seed = 1_u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 11) as f64 / (1_u64 << 53) as f64 - 0.5
+        };
+        let mut numbers = vec![
+            0.0,
+            -0.0,
+            1e15,
+            1e14,
+            1e-4,
+            1e-5,
+            0.1 + 0.2,
+            1e300,
+            5e-324,
+            1e22,
+        ];
+        numbers.extend((0..20_000).map(|i| random() * 10_f64.powi(i % 60 - 30)));
+        numbers.retain(|v| {
+            let exact = format!("{v:.60e}");
+            let digits = exact.split_once('.').unwrap().1.split_once('e').unwrap().0;
+            !(digits[14..].starts_with('5') && digits[15..].bytes().all(|b| b == b'0'))
+        });
+        // About four thousand years on each side of 1970, and seconds within a few thousand years.
+        let days: Vec<_> = (0..20_000).map(|_| (random() * 2.9e6).floor()).collect();
+        let times: Vec<_> = (0..20_000).map(|_| (random() * 1e11).floor()).collect();
+        let layouts = [Layout::Number, Layout::Date, Layout::Time];
+        let ours: Vec<_> = [&numbers, &days, &times]
+            .into_iter()
+            .zip(layouts)
+            .flat_map(|(values, layout)| values.iter().map(move |&v| formatted(v, layout)))
+            .collect();
+        let input: String = [numbers, days, times]
+            .concat()
+            .iter()
+            .map(|v| {
+                format!(
+                    "{v:e}
+"
+                )
+            })
+            .collect();
+        // One line without double quotes, since Rscript on Windows splits anything else.
+        let script = "x <- as.numeric(readLines(file('stdin'))); n <- length(x) - 40000L; d <- x[n + 1:20000]; s <- x[n + 20001:40000];             year <- function(p) sprintf('%04d', p$year + 1900L);             date <- function(p) sprintf('%s-%02d-%02d', year(p), p$mon + 1L, p$mday);             p <- as.POSIXlt(.Date(d)); q <- as.POSIXlt(.POSIXct(s, 'UTC'));             writeLines(c(formatC(x[1:n], digits = 15L, width = 1L, format = 'g'), date(p),             sprintf('%s %02d:%02d:%02d', date(q), q$hour, q$min, as.integer(q$sec))))";
+        let rscript = std::env::var_os("R_HOME").map_or_else(
+            || "Rscript".into(),
+            |home| std::path::PathBuf::from(home).join("bin").join("Rscript"),
+        );
+        let mut r = std::process::Command::new(rscript)
+            .args(["--vanilla", "-e", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        r.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let output = r.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        let theirs: Vec<_> = text.lines().collect();
+        assert_eq!(theirs.len(), ours.len());
+        for (ours, theirs) in ours.iter().zip(theirs) {
+            assert_eq!(ours, theirs);
+        }
+    }
+
+    fn empty_window() -> Window {
+        Window {
+            row: 0,
+            col: 0,
+            full: false,
+            export: None,
+            copy: None,
+            find: Find {
+                sort: None,
+                down: false,
+                search: String::new(),
+                filters: Vec::new(),
+                facet: None,
+                summaries: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn r_na_distinguishes_payload_1954_from_ordinary_nan() {
+        assert!(is_na(r_na()));
+        assert!(!is_na(f64::NAN));
+        assert!(!is_na(f64::INFINITY));
+        assert!(!is_na(0.0));
+        assert_eq!(formatted(r_na(), Layout::Number), "");
+        assert_eq!(formatted(f64::NAN, Layout::Number), "nan");
+        assert_eq!(formatted(f64::INFINITY, Layout::Number), "inf");
+        assert_eq!(formatted(f64::NEG_INFINITY, Layout::Number), "-inf");
+    }
+
+    #[test]
+    fn digits_matches_c_percent_15g_formatting() {
+        for (value, expected) in [
+            (0.0, "0"),
+            (-0.0, "-0"),
+            (42.0, "42"),
+            (-1.5, "-1.5"),
+            (0.0001, "0.0001"),
+            (0.0000999, "9.99e-05"),
+            (1e14, "100000000000000"),
+            (1e15, "1e+15"),
+            (0.1 + 0.2, "0.3"),
+        ] {
+            assert_eq!(formatted(value, Layout::Number), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn civil_and_time_formatting_handle_leap_years_negatives_and_subsecond_boundaries() {
+        assert_eq!(civil(0), (1970, 1, 1));
+        assert_eq!(civil(-1), (1969, 12, 31));
+        assert_eq!(civil(11016), (2000, 2, 29));
+        assert_eq!(civil(19782), (2024, 2, 29));
+        assert_eq!(formatted(0.0, Layout::Date), "1970-01-01");
+        assert_eq!(formatted(0.0, Layout::Time), "1970-01-01 00:00:00");
+        // Negative sub-second timestamp must format as 23:59:59, never 24:00:00.
+        assert_eq!(formatted(-1e-13, Layout::Time), "1969-12-31 23:59:59");
+        assert_eq!(
+            formatted(-86_400.0 - 1e-10, Layout::Time),
+            "1969-12-30 23:59:59"
+        );
+        // Out-of-range finite timestamps must not panic on calendar conversion.
+        assert_eq!(formatted(1e30, Layout::Date), "");
+        assert_eq!(formatted(-1e30, Layout::Time), "");
+    }
+
+    #[test]
+    fn bins_handle_empty_constant_whole_and_extreme_ranges() {
+        assert!(bins(std::iter::empty).is_empty());
+        let constant = bins(|| [1.5, 1.5, 1.5].into_iter());
+        assert_eq!(constant.len(), 1);
+        assert_eq!(
+            (constant[0].count, constant[0].min, constant[0].max),
+            (3, 1.5, 1.5)
+        );
+
+        let whole = bins(|| (1..=40).map(f64::from));
+        assert_eq!(whole.len(), 40);
+        assert!(whole.iter().all(|b| b.count == 1));
+
+        // max - min overflows f64::MAX; extremes must still fall into first and last bins,
+        // and empty middle bins keep finite 0.0 endpoints.
+        let extreme = bins(|| [-1e308, 1e308].into_iter());
+        assert_eq!(extreme.len(), 40);
+        assert_eq!((extreme[0].count, extreme[0].min), (1, -1e308));
+        assert_eq!((extreme[39].count, extreme[39].max), (1, 1e308));
+        assert!(
+            extreme[1..39]
+                .iter()
+                .all(|b| b.count == 0 && b.min == 0.0 && b.max == 0.0)
+        );
+
+        // Subnormal positive spans must not underflow width to 0.0.
+        let tiny =
+            bins(|| [0.0, f64::from_bits(1), f64::from_bits(2), f64::from_bits(3)].into_iter());
+        assert_eq!(tiny.len(), 40);
+        for idx in [0, 13, 26, 39] {
+            assert_eq!(tiny[idx].count, 1, "bin {idx}");
+        }
+    }
+
+    #[test]
+    fn ranks_follow_the_language_of_the_session() {
+        // Windows reads the language from the C runtime, as R sets it there.
+        #[cfg(windows)]
+        {
+            unsafe extern "C" {
+                fn setlocale(
+                    category: i32,
+                    name: *const std::ffi::c_char,
+                ) -> *const std::ffi::c_char;
+            }
+            // SAFETY: A valid name, and no other test reads or sets the language.
+            assert!(!unsafe { setlocale(1, c"Danish_Denmark.utf8".as_ptr()) }.is_null());
+        }
+        let labels = ["Åse", "åse", "aase", "Øl", "øl", "Zebra", "zebra"];
+        // Outside Windows no language is set here, and the C runtime then compares bytes.
+        for how in ["da-DK"]
+            .into_iter()
+            .chain(cfg!(windows).then_some("strcoll"))
+        {
+            let plain = ranks(&labels, how).unwrap();
+            // Danish puts ø and å after z.
+            assert!(
+                plain[5].max(plain[6]) < plain[3].min(plain[4]),
+                "zebra < øl"
+            );
+            assert!(plain[3].max(plain[4]) < plain[0].min(plain[1]), "øl < åse");
+            // Windows puts small letters first, and ICU capitals in Danish.
+            for (small, capital) in [(1, 0), (4, 3), (6, 5)] {
+                assert_eq!(plain[small] < plain[capital], how == "strcoll");
+            }
+            // A key longer than the first guess, and texts that differ only at the end.
+            let long = "å".repeat(5000);
+            let (a, b) = (format!("{long}a"), format!("{long}b"));
+            assert_eq!(ranks(&[&b, "", &a, &b], how).unwrap(), [2, 0, 1, 2]);
+        }
+        // strxfrm, which R's order comes from without ICU outside Windows, agrees on Windows too.
+        let long = "å".repeat(5000);
+        let texts = ["", "abe", "Zebra", "øl", "Åse", &long];
+        let keys = collation::transformed(&texts).unwrap();
+        #[cfg(windows)]
+        assert!((1..texts.len()).all(|i| keys.get(i - 1) <= keys.get(i)));
+        #[cfg(unix)]
+        for (i, pair) in texts.windows(2).enumerate() {
+            assert_eq!(keys.get(i).cmp(keys.get(i + 1)), pair[0].cmp(pair[1]));
+        }
+        // Byte order when locale is empty.
+        let ascii = ranks(&["b", "A", "a"], "").unwrap();
+        assert_eq!(ascii, [2, 0, 1]);
+    }
+
+    #[test]
+    fn view_query_filters_sorts_searches_and_facets_across_column_types() {
+        let nums = [2.0, -0.0, r_na(), f64::NAN, -1.0, f64::INFINITY];
+        let words = ["Øl", "abe", "Åse", "øl", "Abe", ""];
+        let factor_codes = [1, 2, i32::MIN, 3, 1, 2]; // level 2 (index 1) is explicit NA
+        let mut columns = HashMap::new();
+        columns.insert(
+            0,
+            Column::new(
+                Some("num"),
+                Layout::Number,
+                Data::Number {
+                    values: Numbers::Real(&nums),
+                    clock: None,
+                },
+            ),
+        );
+        columns.insert(
+            1,
+            Column::new(
+                Some("word"),
+                Layout::Text,
+                Data::Text {
+                    labels: words.to_vec(),
+                    codes: Codes::Dictionary {
+                        rows: (0..6).collect(),
+                        positions: (0..6).collect(),
+                    },
+                },
+            ),
+        );
+        columns.insert(
+            2,
+            Column::new(
+                Some("fac"),
+                Layout::Factor,
+                Data::Text {
+                    labels: vec!["low", "", "high"],
+                    codes: Codes::Factor(&factor_codes, Some(1)),
+                },
+            ),
+        );
+        let view = View { rows: 6, columns };
+        let mut out = [0; 6];
+
+        // Numeric descending puts NA/NaN at the end and preserves tie order.
+        let mut w = empty_window();
+        w.find.sort = Some(0);
+        w.find.down = true;
+        let (count, facets) = view.query(&w, "", &mut out).unwrap();
+        assert_eq!(count, 6);
+        assert!(facets.is_empty());
+        assert_eq!(out, [6, 1, 2, 5, 3, 4]);
+
+        // Range filter + facet on another column: facet includes rows passing other filters.
+        let mut w = empty_window();
+        w.find.filters = vec![
+            Filter {
+                col: 0,
+                name: "num".into(),
+                min: Some(-1.0),
+                max: Some(2.0),
+                text: String::new(),
+                values: BTreeSet::new(),
+                missing: None,
+                exclude: false,
+            },
+            Filter {
+                col: 2,
+                name: "fac".into(),
+                min: None,
+                max: None,
+                text: String::new(),
+                values: BTreeSet::from(["low".into()]),
+                missing: None,
+                exclude: false,
+            },
+        ];
+        w.find.facet = Some(2);
+        let (count, facets) = view.query(&w, "", &mut out).unwrap();
+        assert_eq!(&out[..count], [1, 5]);
+        let facet = &facets[0];
+        // Rows passing num in [-1, 2] are indices 0 (low), 1 (explicit NA), 4 (low) -> 2 low + 1 missing.
+        assert_eq!((facet.distinct, facet.missing), (1, 1));
+        assert_eq!(facet.values.len(), 1);
+        assert_eq!((facet.values[0].position, facet.values[0].count), (0, 2));
+
+        // Excluding the same choice keeps exactly the other rows, missing ones included.
+        w.find.facet = None;
+        w.find.filters[1].exclude = true;
+        let (count, _) = view.query(&w, "", &mut out).unwrap();
+        assert_eq!(&out[..count], [2]);
+
+        // Headers count the rows every filter keeps, in the order they were asked for.
+        w.find.filters[1].exclude = false;
+        w.find.summaries = vec![2, 0];
+        let (count, facets) = view.query(&w, "", &mut out).unwrap();
+        assert_eq!((count, facets.len()), (2, 2));
+        assert_eq!((facets[0].distinct, facets[0].missing), (1, 0));
+        assert_eq!(facets[1].bins.iter().map(|bin| bin.count).sum::<usize>(), 2);
+
+        // Search across columns matches case-insensitively on Unicode, and numeric search
+        // matches NaN while skipping R NA (payload 1954).
+        let mut w = empty_window();
+        w.find.search = "ØL".into();
+        let (count, _) = view.query(&w, "", &mut out).unwrap();
+        assert_eq!(&out[..count], [1, 4]);
+        let mut w = empty_window();
+        w.find.search = "na".into();
+        let (count, _) = view.query(&w, "", &mut out).unwrap();
+        assert_eq!(&out[..count], [4]);
+
+        // Column name mismatch refuses the stale filter cleanly.
+        let mut w = empty_window();
+        w.find.filters = vec![Filter {
+            col: 0,
+            name: "renamed".into(),
+            min: Some(0.0),
+            max: None,
+            text: String::new(),
+            values: BTreeSet::new(),
+            missing: None,
+            exclude: false,
+        }];
+        let Err(err) = view.query(&w, "", &mut out) else {
+            panic!("expected stale filter error");
+        };
+        assert!(err.contains("changed"));
+    }
 }

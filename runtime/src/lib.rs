@@ -1,13 +1,55 @@
 //! Synchronous entry points for the registered R routines in view.c.
+mod collation;
+mod export;
 mod image;
 mod share;
 mod table;
 mod window;
 
 use serde::Deserialize;
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, c_char, c_void};
+use std::io::{self, BufWriter, Write};
 use std::slice;
+use std::sync::OnceLock;
 use table::{Bin, Choice, Codes, Column, Data, Facet, Layout, Numbers, View};
+
+pub(crate) type ReadChars =
+    unsafe extern "C" fn(*const c_void, *const i32, usize, usize, *mut *const c_char);
+pub(crate) const CHAR_BATCH: usize = 256;
+
+// Process-lifetime Rayon pool. r4vsview is never unloaded (view.c), so this static
+// intentionally never drops (avoiding Windows DllMain thread-join deadlock). r4vs_query
+// is called only from the parent R session loop, never from a Unix fork() child.
+fn query_pool() -> Result<&'static rayon::ThreadPool, String> {
+    static POOL: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .build()
+            .map_err(|e| e.to_string())
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+pub(crate) fn valid_marker(marker: &str) -> bool {
+    marker.len() == 32 && marker.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn single_line_object(header: &str) -> bool {
+    header.starts_with('{') && header.ends_with('}') && !header.contains(['\n', '\r'])
+}
+
+pub(crate) fn deliver_frame<W: Write>(
+    out: W,
+    write: impl FnOnce(&mut BufWriter<W>) -> io::Result<()>,
+) -> i32 {
+    // Once output starts only a complete frame keeps the channel usable.
+    // Disarm BufWriter's drop flush even on a failed write or panic.
+    let mut pipe = BufWriter::with_capacity(64 * 1024, out);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(&mut pipe)));
+    let _ = pipe.into_parts();
+    if matches!(result, Ok(Ok(()))) { 1 } else { -1 }
+}
 
 #[repr(C)]
 struct Input {
@@ -17,7 +59,8 @@ struct Input {
     real: *const f64,
     integer: *const i32,
     clock: *const f64,
-    strings: *const *const c_char,
+    strings: *const c_void,
+    read_chars: Option<ReadChars>,
     size: usize,
 }
 
@@ -26,10 +69,12 @@ struct Request {
     table: window::Window,
 }
 
-// SAFETY: view.c constructs descriptors only for rooted R vectors of the checked
-// lengths. The descriptor and every referenced buffer live through this call.
-// No R API or callback runs while Rust borrows them. No borrow enters the cache.
-unsafe fn column(input: &Input, rows: usize, facet: Option<u32>) -> Result<Column<'_>, String> {
+// SAFETY: view.c constructs descriptors only for stabilized, rooted R vectors
+// of the checked lengths. The descriptor and every referenced buffer live
+// through this call. `column()` runs synchronously on the R main thread before
+// Rayon work starts; `read_chars` invokes only non-allocating `CHAR()` on those
+// rooted `STRSXP` elements. No borrow enters the cache or escapes the call.
+unsafe fn column(input: &Input, rows: usize, listed: bool) -> Result<Column<'_>, String> {
     if input.kind == 4 && input.size != rows {
         return Err("Invalid column descriptor".into());
     }
@@ -42,7 +87,7 @@ unsafe fn column(input: &Input, rows: usize, facet: Option<u32>) -> Result<Colum
         2 => Layout::Date,
         3 => Layout::Time,
         4 => Layout::Text,
-        5 => Layout::Factor,
+        5 | 6 => Layout::Factor,
         _ => return Err("Invalid column type".into()),
     };
     if rows > 0 {
@@ -58,7 +103,7 @@ unsafe fn column(input: &Input, rows: usize, facet: Option<u32>) -> Result<Colum
             return Err("Invalid column buffer".into());
         }
     }
-    if input.size > 0 && (input.strings.is_null() || !input.strings.is_aligned()) {
+    if input.size > 0 && (input.strings.is_null() || input.read_chars.is_none()) {
         return Err("Invalid text buffer".into());
     }
     let integers = || {
@@ -69,46 +114,75 @@ unsafe fn column(input: &Input, rows: usize, facet: Option<u32>) -> Result<Colum
         }
     };
     let data = if matches!(layout, Layout::Text | Layout::Factor) {
-        let strings = if input.size == 0 {
-            &[][..]
+        let mut labels = Vec::with_capacity(if layout == Layout::Factor || !listed {
+            input.size
         } else {
-            unsafe { slice::from_raw_parts(input.strings, input.size) }
-        };
-        let mut labels = Vec::new();
+            0
+        });
         let mut codes = Vec::with_capacity(if layout == Layout::Text { rows } else { 0 });
         let mut positions = Vec::new();
         let mut missing_level = None;
+        // foldhash avoids SipHash overhead on 1M-row string dictionaries (1.37–1.63x faster than std).
         let mut dictionary = hashbrown::HashMap::new();
-        for (position, &ptr) in strings.iter().enumerate() {
-            if ptr.is_null() {
-                if layout == Layout::Factor {
-                    if missing_level.replace(labels.len() as u32).is_some() {
-                        return Err("Duplicate missing factor level".into());
+        if let Some(read) = input.read_chars.filter(|_| input.size > 0) {
+            let mut batch = [std::ptr::null::<c_char>(); CHAR_BATCH];
+            let mut start = 0;
+            while start < input.size {
+                let count = (input.size - start).min(CHAR_BATCH);
+                // SAFETY: view.c roots the STRSXP of length input.size for the whole query.
+                unsafe {
+                    read(
+                        input.strings,
+                        std::ptr::null(),
+                        start,
+                        count,
+                        batch.as_mut_ptr(),
+                    )
+                };
+                for (offset, &ptr) in batch[..count].iter().enumerate() {
+                    let position = start + offset;
+                    if ptr.is_null() {
+                        if layout == Layout::Factor {
+                            if missing_level.replace(labels.len() as u32).is_some() {
+                                return Err("Duplicate missing factor level".into());
+                            }
+                            labels.push("");
+                        } else {
+                            codes.push(u32::MAX);
+                        }
+                        continue;
                     }
-                    labels.push("");
-                } else {
-                    codes.push(u32::MAX);
+                    // SAFETY: CHAR(SEXP) points into rooted R string storage valid for 'a.
+                    let text = unsafe { CStr::from_ptr(ptr) }
+                        .to_str()
+                        .map_err(|e| e.to_string())?;
+                    if layout == Layout::Factor {
+                        labels.push(text);
+                    } else if !listed {
+                        // Only a summary needs distinct labels. Sorting groups equal keys itself.
+                        codes.push(labels.len() as u32);
+                        labels.push(text);
+                    } else {
+                        codes.push(*dictionary.entry(text).or_insert_with(|| {
+                            positions.push(position as u32);
+                            labels.push(text);
+                            labels.len() as u32 - 1
+                        }));
+                    }
                 }
-                continue;
-            }
-            let text = unsafe { CStr::from_ptr(ptr) }
-                .to_str()
-                .map_err(|e| e.to_string())?;
-            if layout == Layout::Factor {
-                labels.push(text);
-            } else if facet != Some(input.col) {
-                // Only a facet needs distinct labels. Sorting groups equal keys itself.
-                codes.push(labels.len() as u32);
-                labels.push(text);
-            } else {
-                codes.push(*dictionary.entry(text).or_insert_with(|| {
-                    positions.push(position as u32);
-                    labels.push(text);
-                    labels.len() as u32 - 1
-                }));
+                start += count;
             }
         }
-        let codes = if layout == Layout::Factor {
+        let codes = if input.kind == 6 {
+            let values = integers();
+            if labels.len() != 2
+                || missing_level.is_some()
+                || values.iter().any(|&v| !matches!(v, 0 | 1 | i32::MIN))
+            {
+                return Err("Invalid logical column".into());
+            }
+            Codes::Logical(values)
+        } else if layout == Layout::Factor {
             let values = integers();
             if values
                 .iter()
@@ -146,22 +220,42 @@ unsafe fn column(input: &Input, rows: usize, facet: Option<u32>) -> Result<Colum
     Ok(Column::new(name, layout, data))
 }
 
+#[cfg(test)]
+pub(crate) unsafe extern "C" fn test_read_chars(
+    items: *const c_void,
+    order: *const i32,
+    start: usize,
+    count: usize,
+    out: *mut *const c_char,
+) {
+    let values = items.cast::<*const c_char>();
+    for j in 0..count {
+        let index = if order.is_null() {
+            start + j
+        } else {
+            (unsafe { *order.add(start + j) } - 1) as usize
+        };
+        unsafe { *out.add(j) = *values.add(index) };
+    }
+}
+
 #[test]
-fn factor_query_borrows_codes_and_labels() {
+fn factor_and_text_queries_borrow_labels_across_batches() {
     let codes = [1, i32::MIN, 1];
     let labels = [c"abc".as_ptr()];
-    let input = Input {
+    let mut input = Input {
         col: 0,
         kind: 5,
         name: c"x".as_ptr(),
         real: std::ptr::null(),
         integer: codes.as_ptr(),
         clock: std::ptr::null(),
-        strings: labels.as_ptr(),
+        strings: labels.as_ptr().cast(),
+        read_chars: Some(test_read_chars),
         size: labels.len(),
     };
     // SAFETY: local buffers and static labels outlive the column.
-    let borrowed = unsafe { column(&input, codes.len(), None) }.unwrap();
+    let borrowed = unsafe { column(&input, codes.len(), false) }.unwrap();
     let Data::Text {
         codes: Codes::Factor(slice, None),
         labels: names,
@@ -171,6 +265,72 @@ fn factor_query_borrows_codes_and_labels() {
     };
     assert_eq!(slice.as_ptr(), codes.as_ptr());
     assert_eq!(names[0].as_ptr(), labels[0].cast());
+
+    let logical = [0, 1, i32::MIN];
+    let names = [c"FALSE".as_ptr(), c"TRUE".as_ptr()];
+    let flags = Input {
+        kind: 6,
+        integer: logical.as_ptr(),
+        strings: names.as_ptr().cast(),
+        size: names.len(),
+        ..input
+    };
+    // SAFETY: the stabilized logical vector and both R labels outlive this query.
+    let borrowed = unsafe { column(&flags, logical.len(), false) }.unwrap();
+    let Data::Text {
+        codes: Codes::Logical(values),
+        ..
+    } = borrowed.data
+    else {
+        panic!()
+    };
+    assert_eq!(values.as_ptr(), logical.as_ptr());
+
+    // Missing reader callback is rejected instead of dereferencing null.
+    input.read_chars = None;
+    assert!(unsafe { column(&input, codes.len(), false) }.is_err());
+
+    // Multi-batch text column (> CHAR_BATCH) borrows every original string and tracks positions.
+    let total = CHAR_BATCH * 2 + 17;
+    let mut many = vec![c"alpha".as_ptr(); total];
+    many[0] = std::ptr::null();
+    many[CHAR_BATCH] = c"beta".as_ptr();
+    many[total - 1] = c"gamma".as_ptr();
+    let text_input = Input {
+        col: 0,
+        kind: 4,
+        name: c"t".as_ptr(),
+        real: std::ptr::null(),
+        integer: std::ptr::null(),
+        clock: std::ptr::null(),
+        strings: many.as_ptr().cast(),
+        read_chars: Some(test_read_chars),
+        size: many.len(),
+    };
+    let text_col = unsafe { column(&text_input, many.len(), true) }.unwrap();
+    let Data::Text {
+        codes: Codes::Dictionary { rows, positions },
+        labels: dict,
+    } = text_col.data
+    else {
+        panic!()
+    };
+    assert_eq!(rows.len(), total);
+    assert_eq!(rows[0], u32::MAX);
+    assert_eq!(dict, ["alpha", "beta", "gamma"]);
+    assert_eq!(positions, [1, CHAR_BATCH as u32, (total - 1) as u32]);
+    assert_eq!(dict[1].as_ptr(), many[CHAR_BATCH].cast());
+}
+
+#[test]
+fn deliver_frame_catches_panics_without_flushing_partial_bytes() {
+    let mut out = Vec::new();
+    let status = deliver_frame(&mut out, |pipe| {
+        pipe.write_all(b"partial")?;
+        panic!("boom");
+    });
+    assert_eq!(status, -1);
+    assert!(out.is_empty());
 }
 
 #[test]
@@ -184,13 +344,14 @@ fn numeric_query_borrows_the_input_and_writes_the_callers_indices() {
         integer: std::ptr::null(),
         clock: std::ptr::null(),
         strings: std::ptr::null(),
+        read_chars: None,
         size: 0,
     };
     let mut indices = [0; 5];
     let mut report = Report::default();
     // SAFETY: the three buffers are disjoint, initialized and live for both calls.
     unsafe {
-        let borrowed = column(&input, values.len(), None).unwrap();
+        let borrowed = column(&input, values.len(), false).unwrap();
         let Data::Number {
             values: Numbers::Real(slice),
             ..
@@ -212,8 +373,25 @@ fn numeric_query_borrows_the_input_and_writes_the_callers_indices() {
         assert_eq!(count, 5);
         assert!(report.owner.is_null());
         assert_eq!(indices, [5, 2, 3, 1, 4]);
+        // Interior NUL bytes in diagnostics are stripped instead of collapsing report.error to "".
+        let mut bad_report = Report::default();
+        let bad = r4vs_query(
+            cr#"{"table":{"row":0,"col":0,"sort":null,"down":false,"search":"","filters":[{"col":0,"name":"a\u0000b","text":"","values":[]}]}}"#
+                .as_ptr(),
+            c"".as_ptr(),
+            &input,
+            1,
+            indices.as_mut_ptr(),
+            values.len(),
+            &mut bad_report,
+        );
+        assert_eq!(bad, -1);
+        assert!(!bad_report.error.is_null());
+        let msg = CStr::from_ptr(bad_report.error).to_str().unwrap();
+        assert_eq!(msg, "Column ab changed. Clear its filter to continue.");
+        r4vs_release(&mut bad_report);
         input.real = std::ptr::null();
-        assert!(column(&input, values.len(), None).is_err());
+        assert!(column(&input, values.len(), false).is_err());
     }
 }
 
@@ -222,14 +400,27 @@ fn numeric_query_borrows_the_input_and_writes_the_callers_indices() {
 #[repr(C)]
 #[derive(Default)]
 struct Report {
-    owner: *mut Facet,
+    owner: *mut Summaries,
+    items: *const Summary,
+    count: usize,
+    error: *mut c_char,
+}
+
+// The views borrow the heap storage of the facets beside them, which never moves.
+struct Summaries {
+    _facets: Vec<Facet>,
+    views: Vec<Summary>,
+}
+
+#[repr(C)]
+struct Summary {
     choices: *const Choice,
     listed: usize,
     bins: *const Bin,
     spans: usize,
+    rows: usize,
     missing: usize,
     distinct: usize,
-    error: *mut c_char,
 }
 
 // SAFETY: view.c calls this exactly once on the same invocation's zero-initialized report.
@@ -270,32 +461,38 @@ unsafe extern "C" fn r4vs_query(
                 columns: Default::default(),
             };
             for input in unsafe { slice::from_raw_parts(inputs, n) } {
-                view.columns.insert(input.col, unsafe {
-                    column(input, rows, request.table.find.facet)?
-                });
+                let find = &request.table.find;
+                let listed = find.facet == Some(input.col) || find.summaries.contains(&input.col);
+                view.columns
+                    .insert(input.col, unsafe { column(input, rows, listed)? });
             }
             let out = if rows == 0 {
                 &mut [][..]
             } else {
                 unsafe { slice::from_raw_parts_mut(indices, rows) }
             };
-            // Join every worker before returning control to R.
-            let (count, facet) = rayon::ThreadPoolBuilder::new()
-                .build_scoped(
-                    |worker| worker.run(),
-                    |pool| pool.install(|| view.query(&request.table, locale, out)),
-                )
-                .map_err(|e| e.to_string())??;
-            if let Some(facet) = facet {
-                let facet = Box::new(facet);
-                *report = Report {
+            // Structured fork-join inside install() guarantees every worker finishes
+            // borrowing R storage before control returns to C.
+            let (count, facets) =
+                query_pool()?.install(|| view.query(&request.table, locale, out))?;
+            if !facets.is_empty() {
+                let views = facets.iter().map(|facet| Summary {
                     choices: facet.values.as_ptr(),
                     listed: facet.values.len(),
                     bins: facet.bins.as_ptr(),
                     spans: facet.bins.len(),
+                    rows: facet.rows,
                     missing: facet.missing,
                     distinct: facet.distinct,
-                    owner: Box::into_raw(facet),
+                });
+                let owner = Box::new(Summaries {
+                    views: views.collect(),
+                    _facets: facets,
+                });
+                *report = Report {
+                    items: owner.views.as_ptr(),
+                    count: owner.views.len(),
+                    owner: Box::into_raw(owner),
                     error: std::ptr::null_mut(),
                 };
             }
@@ -307,8 +504,16 @@ unsafe extern "C" fn r4vs_query(
             let error = failure
                 .ok()
                 .and_then(Result::err)
-                .unwrap_or_else(|| "Rust viewer query failed".into());
-            report.error = std::ffi::CString::new(error).unwrap_or_default().into_raw();
+                .unwrap_or_else(|| "Rust viewer query failed".into())
+                .replace('\0', "");
+            let message = if error.is_empty() {
+                "Rust viewer query failed".into()
+            } else {
+                error
+            };
+            report.error = std::ffi::CString::new(message)
+                .expect("NUL bytes removed")
+                .into_raw();
             -1
         }
     }

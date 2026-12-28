@@ -4,7 +4,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setImmediate} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
-import build from '../build.mts';
+import {buildRustAsync} from '../build.mts';
 import format from './format.mts';
 
 const cwd = join(import.meta.dirname, '../..');
@@ -22,26 +22,20 @@ function revision() {
   };
 }
 
-function cargo(...args: string[]) {
-  console.log('cargo', ...args);
-  execFileSync('cargo', args, {cwd, stdio: 'inherit'});
-}
-
-function test(out: string, ...args: string[]): Promise<void> {
-  console.log('node', ...args);
+function run(bin: string, args: string[], env = process.env): Promise<void> {
+  console.log(bin === process.execPath ? 'node' : bin, ...args);
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, args, {
-      cwd,
-      stdio: 'inherit',
-      env: {...process.env, R4VS_TEST_OUT: out}
-    });
+    const child = spawn(bin, args, {cwd, stdio: 'inherit', env});
     child.on('error', reject);
     child.on('close', (code, signal) => {
       if (code === 0) resolve();
-      else reject(new Error(`${args[0]} failed (${signal || code})`));
+      else reject(new Error(`${args[0] || bin} failed (${signal || code})`));
     });
   });
 }
+
+const cargo = (...args: string[]) => run('cargo', args);
+const test = (out: string, ...args: string[]) => run(process.execPath, args, {...process.env, R4VS_TEST_OUT: out});
 
 async function check() {
   const {base, head, tree} = revision();
@@ -62,30 +56,54 @@ async function check() {
     );
     const ui = code.some(
       file =>
-        !file.startsWith('runtime/src/') &&
+        // The workbench build reads this one too.
+        (!file.startsWith('runtime/src/') || file === 'runtime/src/reference.R') &&
         !file.startsWith('runtime/tests/') &&
         file !== 'runtime/view.c' &&
+        file !== 'runtime/embedded.c' &&
         file !== 'extension/tests/session.test.mts' &&
         file !== 'extension/tests/shiny.test.mts' &&
-        file !== 'extension/tests/build.test.mts'
+        file !== 'extension/tests/build.test.mts' &&
+        file !== 'extension/tests/jobs.test.mts'
     );
-    format(true);
-    cargo('clippy', '--locked', '--workspace', '--all-targets', '--', '-D', 'warnings');
-    cargo('clippy', '--locked', '-p', 'r4vs-workbench', '--target', 'wasm32-unknown-unknown', '--', '-D', 'warnings');
-    cargo('test', '--locked', '--workspace', '--quiet');
     let interrupted = false;
     const interrupt = () => {
       interrupted = true;
     };
-    execFileSync(process.execPath, [tsc, '-p', 'extension/tsconfig.tools.json'], {cwd, stdio: 'inherit'});
     const out = mkdtempSync(join(tmpdir(), 'r4vs-pr-'));
     process.on('SIGINT', interrupt);
     try {
+      // Keep Cargo commands serialized on target/ while formatting and TypeScript run alongside them.
+      const rustTrack = (async () => {
+        await cargo('fmt', '--all', '--check');
+        await cargo('clippy', '--locked', '--workspace', '--all-targets', '--', '-D', 'warnings');
+        await cargo(
+          'clippy',
+          '--locked',
+          '-p',
+          'r4vs-workbench',
+          '--target',
+          'wasm32-unknown-unknown',
+          '--',
+          '-D',
+          'warnings'
+        );
+        await cargo('test', '--locked', '--workspace', '--quiet');
+      })();
+      const prep = await Promise.allSettled([
+        rustTrack,
+        format(true, {rust: false}),
+        run(process.execPath, [tsc, '-p', 'extension/tsconfig.tools.json']),
+        run(process.execPath, [tsc, '-p', 'extension/tsconfig.json', '--outDir', out])
+      ]);
+      for (const result of prep) if (result.status === 'rejected') throw result.reason;
+      if (interrupted) throw new Error('PR check interrupted.');
       console.log('Building isolated test files...');
-      build(out, {runtime, ui});
+      await buildRustAsync(out, {runtime, ui});
+      if (interrupted) throw new Error('PR check interrupted.');
       const playwright = fileURLToPath(import.meta.resolve('@playwright/test/cli'));
       const groups = [];
-      if (runtime) groups.push(test(out, '--test', 'extension/tests/*.test.mts'));
+      if (runtime) groups.push(test(out, '--test', 'extension/tests/*.test.mts', 'runtime/tests/embedded.mts'));
       if (ui)
         groups.push(
           test(out, playwright, 'test', '--config', 'extension/tests/ui/playwright.config.mts', '--forbid-only')

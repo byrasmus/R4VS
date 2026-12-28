@@ -6,17 +6,26 @@ Thank you for your interest in R4VS. The project is an early engineering preview
 
 - Follow the [build instructions](#build-from-source) below.
 - Keep each change to one coherent, observable outcome, and match the scope of testing to the changed behavior.
-- Prefer deleting or reusing code over adding layers. Remove superseded paths in the same change.
+- [Check what we can reuse](#reuse-before-implementation) before writing code. Remove superseded paths in the same change.
 - Performance-sensitive work belongs in the Rust runtime or workbench. TypeScript bridges the VS Code API.
 - Every feature must work both by hand and through native GitHub Copilot tools in the same live R session.
 - Use synthetic data only, in code, tests, issues and screenshots.
 
+## Reuse before implementation
+
+**Build or extend a custom solution only when the demonstrated benefit outweighs the additional risk of defects and the cost of maintaining it.** If the evidence is inconclusive, reuse the existing solution where it meets the requirements. Otherwise keep the gap open and test the uncertain part in isolation.
+
+1. **Find the best alternative.** Never hand-write a keyword list, pattern or parser before trying to get the answer from the language or tool that owns it, live or generated at build time. Start with existing R4VS operations. Check relevant public VS Code APIs, standard libraries, R, Quarto, knitr and maintained packages. Compare them against the same requirements, including supported hosts, privacy, licensing and dependency costs. Use RStudio as a reference for interaction and shortcuts.
+2. **Name the gap before coding.** Show the user action the best alternative cannot support, a reproducible failure or a measured cost. Cite the API limitation, example or measurement. A preference for a language or an assumed speedup is insufficient.
+3. **Own only the missing behavior.** Keep one operation and one owner of its state across buttons, shortcuts and Copilot. For example, a missing RStudio shortcut usually needs a binding to an existing operation. It rarely needs a new implementation of the operation.
+4. **Verify the gain and the risk.** Compare the same input and action against the reference where available. For speed claims, measure the complete action on the same workload. Add a regression test for the most likely new failure and check recovery. Record the evidence, remaining risks and maintenance burden in the review.
+
 ## Build from source
 
-You need stable Rust with Cargo, the platform linker and the `wasm32-unknown-unknown` target, wasm-bindgen CLI 0.2.130, Node.js 24.2 or later with npm, Microsoft VS Code 1.142 or later, and R with the `jsonlite` package. The wasm-bindgen CLI must match the version pinned in [the workbench manifest](workbench/Cargo.toml).
+You need stable Rust with Cargo, the platform linker and the `wasm32-unknown-unknown` target, wasm-bindgen CLI 0.2.130, Node.js 24.2 or later with npm, Microsoft VS Code 1.142 or later, and R with the `jsonlite` and `knitr` packages. The build takes the pattern of a chunk header from knitr. The wasm-bindgen CLI must match the version pinned in [the workbench manifest](workbench/Cargo.toml).
 
 1. Install R. The runtime searches PATH, then the location registered by the R installer on Windows. To use another version, set an absolute executable path in the machine setting `r4vs.rPath`.
-2. Check that `Rscript --vanilla -e "library(jsonlite)"` succeeds. Install missing packages yourself in the intended R library. The extension never changes it.
+2. Check that `Rscript --vanilla -e "library(jsonlite); library(knitr)"` succeeds. Install missing packages yourself in the intended R library. The extension never changes it.
 3. Build from the repository root. The data viewer library is compiled against the matching 64-bit R headers and R shared library. Use MSVC Build Tools with Windows SDK (winsqlite3ext.h) on Windows or `R CMD SHLIB` with SQLite development headers (sqlite3ext.h) on Unix (untested so far). Put `Rscript` and `R` on PATH or set `R_HOME`. The build places the runtime and viewer library together in `extension/out`.
 
 ```sh
@@ -80,7 +89,7 @@ git fetch origin main
 npm --prefix extension run check:pr
 ```
 
-The check requires the branch to contain the fetched main commit. It checks the complete diff, including staged files. Prose changes need a separate link and rendering review. Code runs rustfmt, Prettier and styler formatting checks, native and Wasm Clippy, workspace tests and TypeScript compilation. Workbench-only changes run Playwright, runtime source changes run the R group, and shared or unfamiliar changes run both in parallel. The check builds in temporary storage using Cargo's cache and leaves the running extension alone. R tests require jsonlite, ggplot2, shiny and local loopback access. UI tests require Playwright Chromium and the reviewed local baselines.
+The check requires the branch to contain the fetched main commit. It checks the complete diff, including staged files. Prose changes need a separate link and rendering review. Code runs rustfmt, Prettier and styler formatting checks, native and Wasm Clippy, workspace tests and TypeScript compilation. Workbench-only changes run Playwright, runtime source changes run the R group, and shared or unfamiliar changes run both in parallel. The check builds in temporary storage using Cargo's cache and leaves the running extension alone. R tests need local loopback access and the packages installed by the [Check workflow](.github/workflows/check.yml), including the database drivers, import readers and Plumber. UI tests require Playwright Chromium and the reviewed local baselines.
 
 Install the Rust `rustfmt` component and the R package `styler` (`install.packages("styler")`) alongside the extension development dependencies. With Cargo and Rscript available, run `npm --prefix extension run format` to format Rust, JavaScript, TypeScript, HTML, CSS, JSON, YAML and R source, including Quarto fixtures. Run `npm --prefix extension run format:check` to verify formatting without writing files. Styler preserves R tokens and checks the parsed expression. The formatters run on repository source and exclude ignored files. VS Code formats web sources and Rust on save when the recommended Prettier and rust-analyzer extensions are installed.
 
@@ -88,17 +97,58 @@ The [Check workflow](.github/workflows/check.yml) runs the same command automati
 
 Run the checks that cover your change, for example `npm --prefix extension test` for the Node tests, `cargo test` for Rust and the Extension Host tests for VS Code behavior. The Playwright pixel comparisons in `extension/tests/ui` read reviewed baselines from a local, untracked folder and are a maintainer-only check for now.
 
+### Interrupt long SQLite computations
+
+In the standard R4VS Console, opt in once on a trusted RSQLite connection named `con` that already allows extension loading. This replaces any existing SQLite progress handler on that connection until disconnect. Skip this if another tool needs that handler.
+
+```r
+DBI::dbGetQuery(con, "SELECT load_extension(?, 'sqlite3_r4vs_init')",
+                params = list(getLoadedDLLs()[["r4vsview"]][["path"]]))
+```
+
+Use Console Interrupt or cancel the running Copilot tool. Wait for R to respond and check the transaction state before continuing. SQLite can roll back a transaction. The progress handler covers SQLite VM work. A lock wait can keep R busy even after Stop.
+
+### Interrupt a SQLite lock wait
+
+For a connection you control, RSQLite can return to R between lock retries. This is a separate opt-in that replaces the connection's busy handler or numeric timeout. Skip it if another tool manages that policy. It works without loading a SQLite extension.
+
+```r
+RSQLite::sqliteSetBusyHandler(con, function(attempt) {
+  if (attempt >= 150L) return(0L)
+  Sys.sleep(0.01)
+  1L
+})
+```
+
+This example waits 10 ms between retries for up to 150 retries per lock encounter. RSQLite can report `database is locked` for both an interrupt and an exhausted retry budget. Check the transaction and the affected rows before deciding whether to retry. To remove the handler, run `RSQLite::sqliteSetBusyHandler(con, NULL)`. Reapply any previous policy explicitly.
+
 ## Pull requests
 
 Open a pull request against `main` and fill in the template. Describe the user-visible outcome, what was deleted or reused, the commands you ran with their results, and any platforms or risks you could not verify. Pull requests are merged by squash.
 
 ## Independent review brief
 
-Every feature, including small changes, requires independent confirmation that it fits the planned architecture before completion, PR submission or merge.
+Before committing a feature, ask a fresh [`r4vs_reviewer`](.codex/agents/r4vs_reviewer.toml) to apply this brief. If named agents are unavailable, give the same brief to a fresh read-only subagent or an independent person. Supply the base commit, complete diff (including new files), intended outcome, acceptance criteria, applicable project rules and test evidence. The author cannot approve their own work.
 
-> Compare each feature with the stated outcome and the [architecture decisions](docs/ARCHITECTURE.md). Trace component responsibilities, data flow and shared UI/Copilot operations. Cite the decision and code supporting each verdict. Withhold approval if evidence is missing or the implementation conflicts with the plan. Recheck corrections.
->
-> Review the intended outcome and the complete diff against the stated base, read-only. Trace one happy path and one failure from UI to R and back. Identify deletable code and tests, stale callers, unsafe assumptions, workflow regressions and missing evidence. Prioritize user-visible harm. Give file, location, reproducer and smallest fix for each material finding. State what you did not verify. Do not edit files or run CI.
+**Reviewer instructions.** Work read-only. Do not edit files, run CI or delegate the review. Inspect the complete change against the stated base. For each changed implementation, answer the following questions independently.
+
+1. **Should this code exist?** Try deletion first. Apply [Reuse before implementation](#reuse-before-implementation). Name the best alternative, verify its limitation and weigh the demonstrated user benefit against new failure modes and long-term upkeep. Challenge unnecessary dependencies, duplicated state and obsolete callers.
+2. **Could something else give the answer?** Be uncompromising here. Make your own list of every special case the change adds or extends, or leaves in a function it changes: keyword and name lists, patterns, prefixes, text matching, hand-written parsers, version checks and branches for single names. Do not rely on the author's list. For each one ask whether the language, its parser, an installed package, the tool, a public API or a maintained library can supply the answer live, at build time or as a correction afterwards. Run a read-only probe when that can settle it. Report a table with the special case, the possible owner, the probe or source you checked, and `KEEP` or `REPLACE`. `KEEP` needs a demonstrated limitation or measurement and a test against the owner. Speed, simplicity, habit or RStudio parity without evidence is not enough. One `REPLACE` makes the verdict `REUSE`, and one case without evidence makes it `INSUFFICIENT EVIDENCE`. Never reduce either to a nit or a follow-up. An older case elsewhere in a changed file must have a row in the roadmap.
+3. **Does it fit the product?** Check the requirements and [architecture decisions](docs/ARCHITECTURE.md). Trace a successful action and a failure through the affected components. Check ownership, data copies, permissions, stale targets, recovery and whether the UI and Copilot use the same operation where applicable.
+4. **What proves it?** Check the comparison with the relevant reference, regression coverage and evidence for the affected platforms. Verify performance claims against the same end-to-end workload. Identify missing or redundant tests and state what remains unverified. Passing tests alone cannot justify custom code.
+
+Give one verdict per feature or reviewed block. Cite the reviewed revision or diff, relevant decision, code locations and evidence. For each blocking finding give the consequence, a reproducer or supporting evidence, and the smallest fix.
+
+| Verdict | Meaning |
+| --- | --- |
+| `APPROVED` | Required evidence supports the change and its benefits justify the remaining risk and upkeep. |
+| `DELETE` | The behavior survives removal or serves no current requirement. |
+| `REUSE` | An existing solution meets the requirements at lower overall risk. |
+| `SIMPLIFY` | Necessary behavior can be kept with materially less complexity. |
+| `REWORK` | Correctness, architecture or another requirement is violated. |
+| `INSUFFICIENT EVIDENCE` | A required comparison, test or other proof is missing. Specify what would resolve it. |
+
+Only `APPROVED` clears independent review. Without a reviewer, review stays pending. The author fixes findings and reruns affected checks. The reviewer rechecks the revised diff and evidence before approval. Record the reviewer, findings, corrections and final verdict in the review record. Every feature, however small, needs approval before completion, PR submission or merge.
 
 ## License of contributions
 

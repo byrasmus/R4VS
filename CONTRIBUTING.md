@@ -128,7 +128,7 @@ Open a pull request against `main` and fill in the template. Describe the user-v
 
 ## Independent review brief
 
-Before committing a feature, ask a fresh [`r4vs_reviewer`](.codex/agents/r4vs_reviewer.toml) to apply this brief. If named agents are unavailable, give the same brief to a fresh read-only subagent or an independent person. Supply the base commit, complete diff (including new files), intended outcome, acceptance criteria, applicable project rules and test evidence. The author cannot approve their own work.
+Before committing a feature, ask an independent read-only reviewer (another person or a fresh read-only agent) to apply this brief. Supply the base commit, complete diff (including new files), intended outcome, acceptance criteria, applicable project rules and test evidence. The author cannot approve their own work.
 
 **Reviewer instructions.** Work read-only. Do not edit files, run CI or delegate the review. Inspect the complete change against the stated base. For each changed implementation, answer the following questions independently.
 

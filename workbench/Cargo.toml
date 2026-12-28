@@ -9,7 +9,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-r4vs-report = { path = "../runtime/report" }
+r4vs-report = { path = "../report" }
 pulldown-cmark = { version = "0.13.6", default-features = false }
 wasm-bindgen = "=0.2.130"
 serde = { version = "1", features = ["derive"] }
@@ -21,5 +21,5 @@ web-sys = { version = "0.3", features = [
 ] }
 
 [dev-dependencies]
-r4vs-report = { path = "../runtime/report" }
+r4vs-report = { path = "../report" }
 pulldown-cmark = { version = "0.13.6", default-features = false }

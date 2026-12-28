@@ -14,7 +14,13 @@ use std::io;
 use std::path::Path;
 use std::process::{self, Child, Stdio};
 
-const HELPER: &str = concat!(include_str!("reference.R"), "\n", include_str!("session.R"));
+const HELPER: &str = concat!(
+    include_str!("reference.R"),
+    "\n",
+    include_str!("profile.R"),
+    "\n",
+    include_str!("session.R")
+);
 
 // What the R child runs. The argument after these flags may name the R executable.
 enum Program {

@@ -22,7 +22,7 @@ jobs:
       - name: Check top-level layout
         run: |
           $allowed = @(
-            '.claude', '.codex', '.gitattributes', '.github', '.gitignore',
+            '.gitattributes', '.github', '.gitignore',
             '.prettierrc.json', '.vscode', 'Cargo.lock', 'Cargo.toml',
             'CONTRIBUTING.md', 'LICENSE', 'README.md', 'SECURITY.md',
             'benchmarks', 'docs', 'extension', 'fixtures', 'report', 'runtime', 'workbench'
